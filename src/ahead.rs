@@ -20,6 +20,8 @@ use crate::CHANNELS;
 
 /// Frames decoded at a time within a burst.
 const CHUNK_FRAMES: usize = 8192;
+/// How long the fade is that ends a source that was cut short.
+const CUT_FADE_MS: usize = 12;
 
 /// How the buffer is sized.
 #[derive(Clone, Copy, Debug)]
@@ -138,7 +140,7 @@ impl DecodeAhead {
         let for_worker = shared.clone();
         let handle = thread::Builder::new()
             .name("rustyamp-decode".into())
-            .spawn(move || work(tx, for_worker, open, capacity - refill_below))
+            .spawn(move || work(tx, for_worker, open, capacity - refill_below, rate))
             .expect("a thread can be started");
         Self {
             rx,
@@ -331,7 +333,7 @@ impl Drop for DecodeAhead {
     }
 }
 
-fn work<F>(mut tx: Producer<f32>, shared: Arc<Shared>, open: F, start_when_free: usize)
+fn work<F>(mut tx: Producer<f32>, shared: Arc<Shared>, open: F, start_when_free: usize, rate: u32)
 where
     F: FnOnce() -> Result<Box<dyn PcmSource>, Error>,
 {
@@ -356,7 +358,13 @@ where
             return;
         }
     };
-    let mut scratch = vec![0.0f32; CHUNK_FRAMES * CHANNELS];
+    // The newest few milliseconds are kept back until more has come, so
+    // that a source that turns out to have been cut short (a download
+    // that dropped) can be faded out and not end on a click.
+    let hold = (rate as usize * CUT_FADE_MS / 1000).max(1);
+    let mut scratch = vec![0.0f32; (hold + CHUNK_FRAMES) * CHANNELS];
+    // Frames kept back, at the start of `scratch`.
+    let mut held = 0usize;
     let mut seen_gen = 0u64;
     let mut pushed = 0u64;
     let mut at_end = false;
@@ -370,6 +378,7 @@ where
         if gen != seen_gen {
             seen_gen = gen;
             let to = shared.seek_to.load(Ordering::Acquire);
+            held = 0;
             shared.cut_short.store(false, Ordering::Release);
             at_end = !source.seek(to);
             shared.ended.store(false, Ordering::Release);
@@ -383,7 +392,7 @@ where
             continue;
         }
         let free = tx.slots();
-        if at_end || (!filling && free < start_when_free) || free < CHANNELS {
+        if at_end || (!filling && free < start_when_free) || free < (hold + 1) * CHANNELS {
             filling = false;
             shared.parked.store(true, Ordering::Release);
             thread::park();
@@ -394,18 +403,35 @@ where
             }
             continue;
         }
-        let want = (free / CHANNELS).min(CHUNK_FRAMES);
-        let got = source.read(&mut scratch[..want * CHANNELS]);
-        if let Ok(chunk) = tx.write_chunk_uninit(got * CHANNELS) {
-            chunk.fill_from_iter(scratch[..got * CHANNELS].iter().copied());
-        }
-        pushed += (got * CHANNELS) as u64;
-        if got < want {
-            at_end = true;
+        let want = (free / CHANNELS - held).min(CHUNK_FRAMES);
+        let got = source.read(&mut scratch[held * CHANNELS..(held + want) * CHANNELS]);
+        let have = held + got;
+        let ending = got < want;
+        let mut cut_short = None;
+        if ending {
             // An end that came too soon is said, not passed over.
             let trouble = source.trouble();
             shared.gaps.store(trouble.gaps, Ordering::Relaxed);
-            if let Some(error) = trouble.cut_short {
+            cut_short = trouble.cut_short;
+        }
+        if cut_short.is_some() {
+            let fade = have.min(hold);
+            let from = have - fade;
+            for (i, frame) in scratch[from * CHANNELS..have * CHANNELS].chunks_exact_mut(CHANNELS).enumerate() {
+                let gain = (fade - 1 - i) as f32 / fade as f32;
+                frame.iter_mut().for_each(|s| *s *= gain);
+            }
+        }
+        let push = if ending { have } else { have.saturating_sub(hold) };
+        if let Ok(chunk) = tx.write_chunk_uninit(push * CHANNELS) {
+            chunk.fill_from_iter(scratch[..push * CHANNELS].iter().copied());
+        }
+        scratch.copy_within(push * CHANNELS..have * CHANNELS, 0);
+        held = have - push;
+        pushed += (push * CHANNELS) as u64;
+        if ending {
+            at_end = true;
+            if let Some(error) = cut_short {
                 if let Ok(mut slot) = shared.error.lock() {
                     *slot = Some(error);
                 }
@@ -420,6 +446,49 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A steady level that stops before its time, and says so.
+    struct CutShort {
+        left: usize,
+        whole: bool,
+    }
+
+    impl PcmSource for CutShort {
+        fn read(&mut self, out: &mut [f32]) -> usize {
+            let n = (out.len() / CHANNELS).min(self.left);
+            out[..n * CHANNELS].fill(0.5);
+            self.left -= n;
+            n
+        }
+
+        fn trouble(&self) -> Trouble {
+            let cut = (self.left == 0 && !self.whole).then(|| Error::new(ErrorKind::Io, "the connection dropped"));
+            Trouble { gaps: 0, cut_short: cut }
+        }
+    }
+
+    #[test]
+    fn a_source_that_is_cut_short_ends_in_a_fade_and_a_whole_one_does_not() {
+        for (frames, whole) in [(30_000, false), (30_000, true), (8_192, false), (100, false), (16_384, true)] {
+            let source = Box::new(CutShort { left: frames, whole });
+            let mut ahead = DecodeAhead::wrap(48_000, AheadOptions::default(), source);
+            let mut out = vec![0.0f32; 40_000 * CHANNELS];
+            let got = ahead.read(&mut out);
+            assert_eq!(got, frames, "every frame is delivered");
+            let left: Vec<f32> = out[..got * CHANNELS].chunks(CHANNELS).map(|f| f[0]).collect();
+            if whole {
+                assert!(left.iter().all(|&s| s == 0.5));
+                assert_eq!(ahead.error(), None);
+                continue;
+            }
+            let fade = 576.min(frames);
+            assert!(left[..frames - fade].iter().all(|&s| s == 0.5), "untouched before the fade");
+            assert!(left[frames - fade..].windows(2).all(|w| w[1] < w[0]), "then down all the way");
+            assert_eq!(left[frames - 1], 0.0);
+            assert!(0.5 - left[frames - fade] <= 0.5 / fade as f32 + 1e-6, "starting from where it was");
+            assert_eq!(ahead.error().map(|e| e.kind), Some(ErrorKind::Io));
+        }
+    }
 
     /// Counts frames: frame `n` holds `n` on the left and `-n` on the right.
     struct Counter {

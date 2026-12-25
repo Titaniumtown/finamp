@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use crate::ahead::{AheadOptions, AheadProbe, DecodeAhead};
 use crate::cache::TrackAnalysis;
-use crate::decode::FileSource;
+use crate::decode::{ByteSource, FileSource, TrackDecoder};
 use crate::dsp::Limiter;
 use crate::error::{Error, ErrorKind};
 use crate::fades::{plan_join, FadeSettings, JoinTrack};
@@ -43,6 +43,9 @@ const REPORT_HOLD_AFTER: Duration = Duration::from_millis(250);
 /// Opens a track as a source at the given sample rate.
 pub type Opener = Arc<dyn Fn(u32) -> Result<Box<dyn PcmSource>, Error> + Send + Sync>;
 
+/// Opens a track's bytes.
+pub type BytesOpener = Arc<dyn Fn() -> Result<Box<dyn ByteSource>, Error> + Send + Sync>;
+
 /// One entry in the play queue.
 #[derive(Clone)]
 pub struct QueueItem {
@@ -66,6 +69,20 @@ impl QueueItem {
         let open: Opener = Arc::new(move |rate| {
             let source = FileSource::open(&path, rate).map_err(|e| Error::from(e).about(path.display()))?;
             Ok(Box::new(source) as Box<dyn PcmSource>)
+        });
+        Self { id, open, analysis: None, tag: TrackTag::default(), level: LevelFacts::default() }
+    }
+
+    /// A track whose bytes come from wherever `open` gets them: memory,
+    /// the cache, or a download still in progress (see
+    /// [`crate::growing`]). `open` is called for each reader of the track
+    /// (playing it, analysing it, playing it again). `extension` is a
+    /// hint for telling the format, as in a file's name.
+    pub fn bytes(id: u64, open: BytesOpener, extension: Option<&str>) -> Self {
+        let extension = extension.map(str::to_string);
+        let open: Opener = Arc::new(move |rate| {
+            let track = TrackDecoder::open(open()?, extension.as_deref())?;
+            Ok(Box::new(FileSource::new(track, rate)?) as Box<dyn PcmSource>)
         });
         Self { id, open, analysis: None, tag: TrackTag::default(), level: LevelFacts::default() }
     }

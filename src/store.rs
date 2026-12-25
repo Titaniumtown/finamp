@@ -99,24 +99,149 @@ pub struct Health {
 
 /// A checksum of `data`: for catching damage, not tampering.
 fn checksum(data: &[u8]) -> u64 {
-    // Eight bytes at a time, each mixed in by a multiply and a fold.
+    let mut sum = Summer::new(data.len() as u64);
+    sum.add(data);
+    sum.finish()
+}
+
+/// [`checksum`] of data that comes a piece at a time. Every piece but the
+/// last must be a multiple of eight bytes long.
+struct Summer(u64);
+
+impl Summer {
     const K: u64 = 0x9e37_79b9_7f4a_7c15;
-    let mix = |h: u64, v: u64| {
-        let m = u128::from(h ^ v) * u128::from(K);
+
+    fn mix(h: u64, v: u64) -> u64 {
+        let m = u128::from(h ^ v) * u128::from(Self::K);
         (m as u64) ^ ((m >> 64) as u64)
-    };
-    let mut h = mix(K, data.len() as u64);
-    let mut words = data.chunks_exact(8);
-    for w in &mut words {
-        h = mix(h, u64::from_le_bytes(w.try_into().unwrap_or([0; 8])));
     }
-    let rest = words.remainder();
-    if !rest.is_empty() {
-        let mut last = [0u8; 8];
-        last[..rest.len()].copy_from_slice(rest);
-        h = mix(h, u64::from_le_bytes(last));
+
+    /// `len`: how long all the data is.
+    fn new(len: u64) -> Self {
+        Self(Self::mix(Self::K, len))
     }
-    mix(h, K)
+
+    fn add(&mut self, piece: &[u8]) {
+        // Eight bytes at a time, each mixed in by a multiply and a fold.
+        let mut words = piece.chunks_exact(8);
+        for w in &mut words {
+            self.0 = Self::mix(self.0, u64::from_le_bytes(w.try_into().unwrap_or([0; 8])));
+        }
+        let rest = words.remainder();
+        if !rest.is_empty() {
+            let mut last = [0u8; 8];
+            last[..rest.len()].copy_from_slice(rest);
+            self.0 = Self::mix(self.0, u64::from_le_bytes(last));
+        }
+    }
+
+    fn finish(self) -> u64 {
+        Self::mix(self.0, Self::K)
+    }
+}
+
+/// Reads at a place in a file without moving anything shared.
+pub(crate) fn read_at(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::FileExt::read_at(file, buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::FileExt::seek_read(file, buf, offset)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        use std::io::{Seek, SeekFrom};
+        let mut file = file;
+        file.seek(SeekFrom::Start(offset))?;
+        file.read(buf)
+    }
+}
+
+/// Writes all of `data` at a place in a file.
+pub(crate) fn write_at(file: &File, mut offset: u64, mut data: &[u8]) -> std::io::Result<()> {
+    while !data.is_empty() {
+        #[cfg(unix)]
+        let n = std::os::unix::fs::FileExt::write_at(file, data, offset)?;
+        #[cfg(windows)]
+        let n = std::os::windows::fs::FileExt::seek_write(file, data, offset)?;
+        #[cfg(not(any(unix, windows)))]
+        let n = {
+            use std::io::{Seek, SeekFrom};
+            let mut file = file;
+            file.seek(SeekFrom::Start(offset))?;
+            file.write(data)?
+        };
+        if n == 0 {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        offset += n as u64;
+        data = &data[n..];
+    }
+    Ok(())
+}
+
+/// An entry being written a piece at a time, in any order: a download.
+/// It is not in the cache until [`Namespace::seal`] puts it there.
+pub(crate) struct Unsealed {
+    pub file: File,
+    pub path: PathBuf,
+    /// Where the data begins in the file; the header goes before it.
+    pub data_start: u64,
+}
+
+/// The data of a whole entry, read from its file as wanted, for entries
+/// too large to hold in memory.
+pub struct EntryFile {
+    file: File,
+    data_start: u64,
+    len: u64,
+}
+
+impl EntryFile {
+    /// How long the data is.
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Reads data from `offset`. Returns how much was read; none at the end.
+    pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        let room = self.len.saturating_sub(offset).min(buf.len() as u64) as usize;
+        if room == 0 {
+            return Ok(0);
+        }
+        read_at(&self.file, self.data_start + offset, &mut buf[..room])
+    }
+}
+
+/// Makes the names of temporary files differ within one program.
+static SERIAL: AtomicU64 = AtomicU64::new(0);
+
+/// The checksum of `len` bytes of a file from `start`.
+fn sum_of(file: &File, start: u64, len: u64) -> std::io::Result<u64> {
+    let mut sum = Summer::new(len);
+    let mut block = vec![0u8; 1 << 16];
+    let mut done = 0u64;
+    while done < len {
+        // Whole blocks, so that every piece but the last is a multiple of eight.
+        let want = (len - done).min(block.len() as u64) as usize;
+        let mut got = 0;
+        while got < want {
+            let n = read_at(file, start + done + got as u64, &mut block[got..want])?;
+            if n == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            got += n;
+        }
+        sum.add(&block[..want]);
+        done += want as u64;
+    }
+    Ok(sum.finish())
 }
 
 fn hash(key: &str, seed: u64) -> u64 {
@@ -181,6 +306,104 @@ impl Namespace {
         Some(data)
     }
 
+    /// Opens an entry to read as wanted, without loading it: for audio.
+    /// Marks it as just used. The length is checked and the data is not:
+    /// to check that too, use [`Namespace::verify`].
+    pub fn open(&self, key: &str) -> Option<EntryFile> {
+        let file = File::open(self.path(key)).ok()?;
+        let head = header(self.version, key);
+        let mut start = vec![0u8; head.len() + SEAL];
+        if read_at(&file, 0, &mut start).ok()? != start.len() || !start.starts_with(&head) {
+            return None;
+        }
+        let len = u64::from_le_bytes(start[head.len()..head.len() + 8].try_into().ok()?);
+        let data_start = start.len() as u64;
+        if file.metadata().ok()?.len() != data_start + len {
+            drop(file);
+            let _ = fs::remove_file(self.path(key));
+            self.damaged.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let _ = file.set_modified(SystemTime::now());
+        Some(EntryFile { file, data_start, len })
+    }
+
+    /// Reads an entry through and says whether it is whole. `None` when
+    /// there is no such entry. One that is not whole is removed.
+    pub fn verify(&self, key: &str) -> Option<bool> {
+        let path = self.path(key);
+        let file = File::open(&path).ok()?;
+        let head = header(self.version, key);
+        let mut start = vec![0u8; head.len() + SEAL];
+        if read_at(&file, 0, &mut start).ok()? != start.len() || !start.starts_with(&head) {
+            return None;
+        }
+        let word = |at: usize| u64::from_le_bytes(start[at..at + 8].try_into().unwrap_or([0; 8]));
+        let (len, sum) = (word(head.len()), word(head.len() + 8));
+        let whole = file.metadata().is_ok_and(|m| m.len() == start.len() as u64 + len)
+            && sum_of(&file, start.len() as u64, len).is_ok_and(|found| found == sum);
+        if !whole {
+            drop(file);
+            let _ = fs::remove_file(&path);
+            self.damaged.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(whole)
+    }
+
+    /// Starts an entry that will be written a piece at a time.
+    pub(crate) fn begin(&self, key: &str) -> std::io::Result<Unsealed> {
+        let final_path = self.path(key);
+        let parent = final_path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+        let made = fs::create_dir_all(parent).and_then(|()| {
+            let path = final_path.with_extension(format!(
+                "{}-{}.{TMP_EXT}",
+                std::process::id(),
+                SERIAL.fetch_add(1, Ordering::Relaxed)
+            ));
+            let file = File::options().read(true).write(true).create_new(true).open(&path)?;
+            Ok(Unsealed { file, path, data_start: (header(self.version, key).len() + SEAL) as u64 })
+        });
+        if made.is_err() {
+            self.write_failures.fetch_add(1, Ordering::Relaxed);
+        }
+        made
+    }
+
+    /// Puts a finished piece-at-a-time entry of `len` bytes of data into
+    /// the cache under `key`. Returns false, and removes it, if that
+    /// could not be done.
+    pub(crate) fn seal(&self, key: &str, entry: &Unsealed, len: u64) -> bool {
+        let sealed = (|| -> std::io::Result<()> {
+            entry.file.set_len(entry.data_start + len)?;
+            let sum = sum_of(&entry.file, entry.data_start, len)?;
+            let mut head = header(self.version, key);
+            head.extend_from_slice(&len.to_le_bytes());
+            head.extend_from_slice(&sum.to_le_bytes());
+            write_at(&entry.file, 0, &head)?;
+            entry.file.sync_data()?;
+            fs::rename(&entry.path, self.path(key))
+        })();
+        if sealed.is_err() {
+            let _ = fs::remove_file(&entry.path);
+            self.write_failures.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        self.wrote(len);
+        true
+    }
+
+    /// Counts what was written and sweeps when it has been enough.
+    fn wrote(&self, bytes: u64) {
+        if let Some(budget) = self.budget {
+            // Sweeping scans the directory, so do it only after a fair
+            // amount has been written, not on every put.
+            let since = self.written.fetch_add(bytes, Ordering::Relaxed) + bytes;
+            if since >= (budget / 16).max(1) {
+                self.sweep();
+            }
+        }
+    }
+
     /// What has gone wrong since the namespace was opened.
     pub fn health(&self) -> Health {
         Health {
@@ -206,7 +429,6 @@ impl Namespace {
             self.write_failures.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        static SERIAL: AtomicU64 = AtomicU64::new(0);
         let tmp = path.with_extension(format!(
             "{}-{}.{TMP_EXT}",
             std::process::id(),
@@ -226,14 +448,7 @@ impl Namespace {
             self.write_failures.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        if let Some(budget) = self.budget {
-            // Sweeping scans the directory, so do it only after a fair
-            // amount has been written, not on every put.
-            let since = self.written.fetch_add(data.len() as u64, Ordering::Relaxed) + data.len() as u64;
-            if since >= (budget / 16).max(1) {
-                self.sweep();
-            }
-        }
+        self.wrote(data.len() as u64);
         true
     }
 

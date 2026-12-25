@@ -62,6 +62,17 @@ impl ByteSource for FileBytes {
     }
 }
 
+/// A whole track in the cache.
+impl ByteSource for crate::store::EntryFile {
+    fn len(&self) -> Option<u64> {
+        Some(crate::store::EntryFile::len(self))
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        crate::store::EntryFile::read_at(self, offset, buf)
+    }
+}
+
 /// A track held in memory.
 pub struct MemoryBytes(pub Arc<[u8]>);
 
@@ -116,11 +127,36 @@ impl ByteSource for SharedBytes {
 pub(crate) struct Cursor {
     source: Box<dyn ByteSource>,
     at: u64,
+    /// The next question about the length is answered "unknown".
+    shy: std::sync::atomic::AtomicBool,
+    /// Every question about the length is.
+    hidden: bool,
 }
 
+/// Tags at the very end of a file (ID3v1, APE) are within this of it.
+const TAIL_TAGS: u64 = 1024;
+
 impl Cursor {
-    pub fn new(source: Box<dyn ByteSource>) -> Self {
-        Self { source, at: 0 }
+    /// A cursor that never says how long the file is. A reader given
+    /// this plays the file from its start like any other, but does not
+    /// go to its end to see how long the track is, and cannot seek.
+    pub fn without_length(source: Box<dyn ByteSource>) -> Self {
+        Self { source, at: 0, shy: std::sync::atomic::AtomicBool::new(false), hidden: true }
+    }
+
+    /// For handing to the format probe. The probe's first act, when it
+    /// is told how long the file is, is to look for tags at its end. For
+    /// a file that is still arriving that look is a request to the far
+    /// end of it, and another to come back, before a note is played. So
+    /// when the end is not there yet, the first question about the
+    /// length, which is the probe's, goes unanswered; the format reader
+    /// that asks next is told. Tags at the end of such a file go unread.
+    pub fn for_probing(source: Box<dyn ByteSource>) -> Self {
+        let end_missing = source.len().is_some_and(|len| {
+            let tail = len.min(TAIL_TAGS);
+            source.ready(len - tail) < tail
+        });
+        Self { source, at: 0, shy: std::sync::atomic::AtomicBool::new(end_missing), hidden: false }
     }
 }
 
@@ -137,7 +173,7 @@ impl Seek for Cursor {
         let target = match to {
             SeekFrom::Start(n) => Some(n),
             SeekFrom::Current(d) => self.at.checked_add_signed(d),
-            SeekFrom::End(d) => match self.source.len() {
+            SeekFrom::End(d) => match self.source.len().filter(|_| !self.hidden) {
                 Some(len) => len.checked_add_signed(d),
                 None => return Err(io::Error::new(io::ErrorKind::Unsupported, "length unknown")),
             },
@@ -158,6 +194,9 @@ impl MediaSource for Cursor {
     }
 
     fn byte_len(&self) -> Option<u64> {
+        if self.hidden || self.shy.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
         self.source.len()
     }
 }

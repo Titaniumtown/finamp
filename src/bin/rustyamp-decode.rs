@@ -16,11 +16,31 @@ use rustyamp::leveling::LoudnessMeter;
 use rustyamp::source::PcmSource;
 use rustyamp::CHANNELS;
 
+/// A file that says none of it is there yet, as one still being
+/// downloaded would: the decoder then opens it the way it opens those,
+/// without waiting for its far end.
+struct Arriving(rustyamp::decode::FileBytes);
+
+impl rustyamp::decode::ByteSource for Arriving {
+    fn len(&self) -> Option<u64> {
+        self.0.len()
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read_at(offset, buf)
+    }
+
+    fn ready(&self, _offset: u64) -> u64 {
+        0
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut file = None;
     let (mut out, mut rate, mut seek, mut limit) = (None, None, None, u64::MAX);
     let mut measure = false;
+    let mut arriving = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut value = || it.next().ok_or(format!("{a} needs a value"));
@@ -30,6 +50,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--seek" => seek = Some(value()?.parse::<u64>()?),
             "--frames" => limit = value()?.parse::<u64>()?,
             "--loudness" => measure = true,
+            "--as-arriving" => arriving = true,
             _ => file = Some(a.clone()),
         }
     }
@@ -39,7 +60,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => None,
     };
     let started = Instant::now();
-    let mut track = TrackDecoder::open_file(Path::new(&file))?;
+    let mut track = if arriving {
+        let bytes = rustyamp::decode::FileBytes::open(Path::new(&file))?;
+        TrackDecoder::open(Box::new(Arriving(bytes)), Path::new(&file).extension().and_then(|e| e.to_str()))?
+    } else {
+        TrackDecoder::open_file(Path::new(&file))?
+    };
     let info = track.info().clone();
     let mut frames = 0u64;
     let mut meter = measure.then(|| LoudnessMeter::new(rate.unwrap_or(info.rate)));

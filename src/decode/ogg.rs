@@ -12,7 +12,26 @@ use super::input::ByteSource;
 
 /// How much of the file is looked at.
 const SCAN_BYTES: usize = 128 * 1024;
+
 const MAX_PAGES: usize = 64;
+
+/// What the Ogg reader reads at the end of a file to learn how long the
+/// track is: the largest page there can be.
+const END_SCAN_BYTES: u64 = 65_307;
+
+/// Whether this is an Ogg file whose end has not arrived yet. Opening
+/// such a file the ordinary way waits for some 64 kB from its far end
+/// before the first note: seconds of music, at the bit rates Ogg is used
+/// for.
+pub fn end_not_there(source: &mut dyn ByteSource) -> bool {
+    let mut magic = [0u8; 4];
+    let Some(len) = source.len() else { return false };
+    let tail = len.min(END_SCAN_BYTES);
+    if source.ready(len - tail) >= tail {
+        return false;
+    }
+    matches!(source.read_at(0, &mut magic), Ok(4)) && &magic == b"OggS"
+}
 
 /// Whether page positions in this file cannot be trusted. False for
 /// anything that is not Ogg.

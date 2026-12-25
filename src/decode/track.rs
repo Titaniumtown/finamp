@@ -95,6 +95,16 @@ pub struct TrackDecoder {
     /// A codec or container reader failed in a way it should not have;
     /// nothing more is asked of it.
     broken: bool,
+    /// The reader was started without a look at the end of the file (see
+    /// `ogg::end_not_there`): the length is not known and it cannot seek.
+    unscanned: bool,
+    /// The end of the last packet, which the container called padding.
+    /// Padding is only ever at the end of a track: if another packet
+    /// follows, this was audio and is played; if none does, it is dropped.
+    /// Only used while `unscanned`, when where the track ends is not known.
+    doubted: Vec<f32>,
+    /// A packet read to find that out, for the next turn.
+    stashed: Option<Packet>,
     /// Packets that would not decode and were played as silence.
     gaps: u64,
     /// Why the track ended before its end, if it did.
@@ -119,9 +129,18 @@ impl TrackDecoder {
             .unwrap_or_else(|_| Err(DecodeError::Unsupported("the file could not be read".into())))
     }
 
-    /// A container reader at the start of the file.
-    fn reader(bytes: &SharedBytes, extension: Option<&str>) -> Result<Box<dyn FormatReader>, DecodeError> {
-        let stream = MediaSourceStream::new(Box::new(Cursor::new(Box::new(bytes.clone()))), Default::default());
+    /// A container reader at the start of the file. `to_the_end`: whether
+    /// it may go to the end of the file to see how long the track is;
+    /// without that it starts sooner on a file that is still arriving,
+    /// and cannot seek.
+    fn reader(
+        bytes: &SharedBytes,
+        extension: Option<&str>,
+        to_the_end: bool,
+    ) -> Result<Box<dyn FormatReader>, DecodeError> {
+        let source = Box::new(bytes.clone());
+        let cursor = if to_the_end { Cursor::for_probing(source) } else { Cursor::without_length(source) };
+        let stream = MediaSourceStream::new(Box::new(cursor), Default::default());
         let mut hint = Hint::new();
         if let Some(ext) = extension {
             hint.with_extension(ext);
@@ -137,10 +156,16 @@ impl TrackDecoder {
 
     fn open_inner(mut source: Box<dyn ByteSource>, extension: Option<&str>) -> Result<Self, DecodeError> {
         let mp4 = super::mp4::gapless(source.as_mut());
-        let loose = super::ogg::loose_positions(source.as_mut());
+        // An Ogg file still arriving is started on without its end, and
+        // without the look through its first pages for positions that
+        // cannot be trusted: both are seconds of music to wait for. The
+        // end is looked at when a seek first needs it, and untrustworthy
+        // positions are dealt with as they come (see `fill`).
+        let unscanned = super::ogg::end_not_there(source.as_mut());
+        let loose = !unscanned && super::ogg::loose_positions(source.as_mut());
         let mp3_guess = super::mp3::length_is_a_guess(source.as_mut());
         let bytes = SharedBytes::new(source);
-        let mut format = Self::reader(&bytes, extension)?;
+        let mut format = Self::reader(&bytes, extension, !unscanned)?;
         let unsupported = |m: &str| DecodeError::Unsupported(m.into());
         let track = format.default_track(TrackType::Audio).ok_or_else(|| unsupported("no audio track"))?;
         let params = track
@@ -255,6 +280,9 @@ impl TrackDecoder {
             landing: false,
             ended: false,
             broken: false,
+            unscanned,
+            doubted: Vec::new(),
+            stashed: None,
             gaps: 0,
             failure: None,
         };
@@ -338,7 +366,14 @@ impl TrackDecoder {
         if let Some(e) = why {
             message = format!("{message}: {e}");
         }
-        self.failure = Some(Error::new(if failed_read { ErrorKind::Io } else { ErrorKind::Damaged }, message));
+        let kind = match why {
+            // A byte source's own account of what went wrong, if it gave one.
+            Some(SymError::IoError(e)) if failed_read => {
+                e.get_ref().and_then(|inner| inner.downcast_ref::<Error>()).map_or(ErrorKind::Io, |ours| ours.kind)
+            }
+            _ => ErrorKind::Damaged,
+        };
+        self.failure = Some(Error::new(kind, message));
     }
 
     /// Continues from `frame`. The audio that follows is what decoding from
@@ -365,6 +400,24 @@ impl TrackDecoder {
         let Some(first) = self.first else {
             return Ok(());
         };
+        if self.unscanned {
+            // Now the end is needed: a reader that has seen it takes over.
+            let format = Self::reader(&self.bytes, self.extension.as_deref(), true)?;
+            let track = format.default_track(TrackType::Audio).filter(|t| t.id == self.track_id);
+            let Some(track) = track else {
+                return Err(DecodeError::Unsupported("the file changed".into()));
+            };
+            if self.info.frames.is_none() {
+                // The Ogg reader counts an Opus encoder's lead-in as audio.
+                self.info.frames = track.num_frames.filter(|n| *n > 0).map(|n| n.saturating_sub(self.lead));
+            }
+            self.format = format;
+            self.unscanned = false;
+            self.doubted.clear();
+            self.stashed = None;
+            // The look through the first pages that was put off at the start.
+            self.loose |= super::ogg::loose_positions(&mut self.bytes.clone());
+        }
         if !self.length_guessed && self.info.frames.is_some_and(|total| frame >= total) {
             // At or past the end there is nothing to decode.
             self.pos = self.info.frames.unwrap_or(frame);
@@ -381,7 +434,7 @@ impl TrackDecoder {
         // everything up to the target.
         if self.loose {
             // Start over and count.
-            let format = Self::reader(&self.bytes, self.extension.as_deref())?;
+            let format = Self::reader(&self.bytes, self.extension.as_deref(), true)?;
             if format.default_track(TrackType::Audio).map(|t| t.id) != Some(self.track_id) {
                 return Err(DecodeError::Unsupported("the file changed".into()));
             }
@@ -481,9 +534,15 @@ impl TrackDecoder {
 
     fn fill(&mut self) -> bool {
         loop {
-            let packet = match self.format.next_packet() {
+            let next = match self.stashed.take() {
+                Some(packet) => Ok(Some(packet)),
+                None => self.format.next_packet(),
+            };
+            let packet = match next {
                 Ok(Some(p)) => p,
                 Ok(None) => {
+                    // What the last packet called padding was padding.
+                    self.doubted.clear();
                     self.note_early_end(None);
                     return false;
                 }
@@ -491,6 +550,7 @@ impl TrackDecoder {
                     if self.trace {
                         eprintln!("reader: {e}");
                     }
+                    self.doubted.clear();
                     self.note_early_end(Some(&e));
                     return false;
                 }
@@ -498,9 +558,45 @@ impl TrackDecoder {
             if packet.track_id != self.track_id {
                 continue;
             }
+            if !self.doubted.is_empty() {
+                // A packet after one that claimed to end in padding: that
+                // was audio, then, and the file's positions are not to
+                // be relied on.
+                self.loose = true;
+                self.stashed = Some(packet);
+                self.block.clear();
+                self.block.append(&mut self.doubted);
+                let frames = self.block.len() / CHANNELS;
+                let early = (self.skip as usize).min(frames);
+                self.block.drain(..early * CHANNELS);
+                self.skip -= early as u64;
+                if self.block.is_empty() {
+                    continue;
+                }
+                self.pos += (self.block.len() / CHANNELS) as u64;
+                return true;
+            }
             let mut packet = packet;
-            self.distrust_early_end_trim(&mut packet);
+            let mut doubtful = 0;
+            if self.unscanned {
+                // Where the track ends is not known, so whether this is
+                // the last packet is not either: its padding is decoded
+                // and set aside until the next packet, or the end, tells.
+                let trim = packet.trim_end.get();
+                if trim > 0 {
+                    packet.dur = (packet.dur.get().saturating_add(trim)).into();
+                    packet.trim_end = 0u64.into();
+                    doubtful = self.frames_of(trim as i64).max(0) as usize;
+                }
+            } else {
+                self.distrust_early_end_trim(&mut packet);
+            }
             self.decode(&packet);
+            if doubtful > 0 {
+                let keep = (self.block.len() / CHANNELS).saturating_sub(doubtful);
+                self.doubted.extend_from_slice(&self.block[keep * CHANNELS..]);
+                self.block.truncate(keep * CHANNELS);
+            }
             let frames = self.block.len() / CHANNELS;
             if self.trace {
                 eprintln!(

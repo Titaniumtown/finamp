@@ -28,6 +28,12 @@
 //! and wakeups per second, per thread. `--for SECS` stops after that long.
 //! `--no-analysis` skips analysis, so tracks join without fades. `--paused`
 //! pauses after two seconds and stays paused.
+//!
+//! `--slow-download KB` plays each file as if it were being downloaded at
+//! that many kilobytes a second while it plays: the bytes are handed to
+//! the engine at that speed, in the order the engine needs them, with
+//! each new request costing `--request-ms` (default 80). At the end it
+//! says how many requests each track took.
 
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Arc;
@@ -50,6 +56,8 @@ mod meter;
 static HEAP: heap::Counting = heap::Counting;
 #[path = "shared/mod.rs"]
 mod shared;
+#[path = "shared/slow.rs"]
+mod slow;
 
 /// The count of allocations at the last report.
 static ALLOCATIONS_BEFORE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -92,7 +100,7 @@ fn main() -> Result<(), shared::Error> {
     if let Some(bytes) = std::env::var("RUSTYAMP_HEAP_TRACE").ok().and_then(|v| v.parse().ok()) {
         heap::trace_from(bytes);
     }
-    let options = shared::options(&["--output", "--for", "--report", "--analysis"])?;
+    let options = shared::options(&["--output", "--for", "--report", "--analysis", "--slow-download", "--request-ms"])?;
     let extra = |name: &str| options.extra.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str());
     let run_for: Option<f64> = extra("--for").map(str::parse).transpose()?;
     let report_every: Option<f64> = extra("--report").map(str::parse).transpose()?;
@@ -117,8 +125,30 @@ fn main() -> Result<(), shared::Error> {
     };
     let rate = output.rate();
 
-    let mut items: Vec<QueueItem> =
-        options.tracks.iter().enumerate().map(|(i, path)| QueueItem::file(i as u64, path.clone())).collect();
+    let slow_kb: Option<u64> = extra("--slow-download").map(str::parse).transpose()?;
+    let request_ms: u64 = extra("--request-ms").map(str::parse).transpose()?.unwrap_or(80);
+    let mut downloads = Vec::new();
+    let mut scratch_cache = None;
+    let mut items: Vec<QueueItem> = match slow_kb {
+        None => options.tracks.iter().enumerate().map(|(i, path)| QueueItem::file(i as u64, path.clone())).collect(),
+        Some(kb) => {
+            use rustyamp::decode::ByteSource;
+            let dir = std::env::temp_dir().join(format!("rustyamp-play-download-{}", std::process::id()));
+            let audio = Arc::new(Store::new(&dir).namespace("audio", 1, None));
+            scratch_cache = Some(dir);
+            let speed = slow::Speed { per_request: Duration::from_millis(request_ms), ..slow::Speed::of(kb * 1000) };
+            let mut items = Vec::new();
+            for (i, path) in options.tracks.iter().enumerate() {
+                let data: Arc<[u8]> = std::fs::read(path)?.into();
+                let (filler, bytes) = rustyamp::growing::grow(&audio, &path.to_string_lossy(), Some(data.len() as u64))?;
+                let progress = Arc::new(slow::Progress::default());
+                downloads.push((i, data.len(), progress.clone(), slow::download_watched(data, filler, speed, progress)));
+                let open: rustyamp::player::BytesOpener = Arc::new(move || Ok(Box::new(bytes.reader()) as Box<dyn ByteSource>));
+                items.push(QueueItem::bytes(i as u64, open, path.extension().and_then(|e| e.to_str())));
+            }
+            items
+        }
+    };
     let background = match extra("--analysis").unwrap_or("first") {
         "first" => false,
         "background" if options.tail.is_none() => true,
@@ -187,7 +217,11 @@ fn main() -> Result<(), shared::Error> {
         let patience = Duration::from_millis(if waiting > 0 { 50 } else { 1000 });
         match player.events().recv_timeout(patience) {
             Ok(PlayerEvent::NowPlaying { index, .. }) => {
-                eprintln!("now playing {}", name(index));
+                if slow_kb.is_some() {
+                    eprintln!("now playing {} after {:.2} s", name(index), started.elapsed().as_secs_f32());
+                } else {
+                    eprintln!("now playing {}", name(index));
+                }
                 if let (Some(tail), true) = (options.tail, index == last && last > 0) {
                     stop_at = Some(Instant::now() + Duration::from_secs_f32(tail));
                 }
@@ -229,6 +263,21 @@ fn main() -> Result<(), shared::Error> {
     // Let what is buffered play out.
     if stop_at.is_none() {
         std::thread::sleep(Duration::from_millis(1200));
+    }
+    drop(player);
+    for (i, len, progress, download) in downloads {
+        use std::sync::atomic::Ordering::Relaxed;
+        eprintln!(
+            "{}: {} of {} kB in {} requests{}",
+            name(i),
+            progress.bytes.load(Relaxed) / 1000,
+            len / 1000,
+            progress.requests.load(Relaxed),
+            if download.is_finished() { ", done" } else { ", still downloading" }
+        );
+    }
+    if let Some(dir) = scratch_cache {
+        let _ = std::fs::remove_dir_all(dir);
     }
     Ok(())
 }
