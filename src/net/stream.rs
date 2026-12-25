@@ -364,6 +364,23 @@ impl StreamTrack {
         Some(Stocked { _feed: feed })
     }
 
+    /// Whether [`StreamTrack::stock`] has anything to fetch: `None` if
+    /// not, now or later (it is in the cache, or there is no file to
+    /// fetch); `Some(false)` if not as things are (the network is paid
+    /// for by the byte, its budget is spent, or the limit is below the
+    /// file); `Some(true)` if so.
+    pub fn stockable(&self) -> Option<bool> {
+        let shared = &self.shared;
+        let file = (0..shared.spec.variants.len()).find(|&i| {
+            let v = &shared.spec.variants[i];
+            v.cache_key.is_some() && matches!(v.delivery, Delivery::File(_))
+        })?;
+        if (0..=file).any(|i| shared.cached(i)) {
+            return None;
+        }
+        Some(!shared.net.metered() && !shared.net.over_budget() && shared.allowed(file))
+    }
+
     /// The track for [`crate::analyzer::Analyzer`], as `id`: read from
     /// the cache, in the best quality that is whole there. `None` while
     /// none is; [`StreamEvent::Kept`] says when one has come. Analysing

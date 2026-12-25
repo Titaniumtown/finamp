@@ -288,7 +288,12 @@ caps what may be used on the network in hand.
   `Waiting`, and `Kept` when a file is whole in the cache.
 
 `StreamTrack::stock` fetches a track into the cache for later, behind
-everything else and not on a network paid for by the byte.
+everything else and not on a network paid for by the byte. It waits
+while a quality made on request is arriving. The shared library uses it
+for the tracks after the next ones, and for tracks that were played in
+less than the file itself: those are fetched as the file when the limit,
+the network and its budget allow, one at a time, so that the next time
+they are the real thing.
 `StreamTrack::analysis` gives the analyzer the track from the cache
 only: analysing never fetches.
 

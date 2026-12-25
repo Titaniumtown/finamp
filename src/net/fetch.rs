@@ -165,6 +165,9 @@ impl Net {
     /// it: each comes sooner than it would side by side, and the fetching
     /// is over in one go.
     fn my_turn(&self, control: &Control) -> bool {
+        if control.background.load(Ordering::Acquire) && self.0.timed_active.load(Ordering::Acquire) > 0 {
+            return false;
+        }
         let now = self.clock();
         let mine = control.rank(now);
         let mut turns = self.turns().lock().unwrap_or_else(|p| p.into_inner());
@@ -1001,6 +1004,15 @@ async fn timed(net: Net, request: Request, filler: Arc<Filler>, control: Arc<Con
         }
     };
     let mut body = Body::new(&net, begun.response, 0, None);
+    struct Arriving<'a>(&'a Net);
+    impl Drop for Arriving<'_> {
+        fn drop(&mut self) {
+            self.0 .0.timed_active.fetch_sub(1, Ordering::AcqRel);
+            self.0.turns_changed();
+        }
+    }
+    net.0.timed_active.fetch_add(1, Ordering::AcqRel);
+    let _arriving = Arriving(&net);
     loop {
         let chunk = tokio::select! {
             chunk = body.response.chunk() => chunk,
@@ -1287,6 +1299,31 @@ mod tests {
         assert!(!net.over_budget());
         net.set_budget("cellular", None);
         assert!(!net.over_budget() && net.ceiling().is_none());
+    }
+
+    #[test]
+    fn what_is_fetched_for_later_waits_for_a_quality_made_on_request() {
+        let rig = rig("later-waits");
+        let data = bytes(400_000);
+        rig.server.file("/f", data.clone());
+        let made = data.clone();
+        rig.server.made("/t", move |_| made.to_vec());
+        rig.server.set_rate(100_000);
+        let timed = Feed::timed(&rig.net, &rig.cache, "t", false, Request::get(rig.server.url("/t"))).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let later = Feed::ranged(&rig.net, &rig.cache, "f", true, Request::get(rig.server.url("/f"))).unwrap();
+        later.control.background.store(true, Ordering::Release);
+        later.control.wake();
+        std::thread::sleep(Duration::from_millis(2000));
+        let (playing, waiting) = (timed.filler.have_bytes(), later.filler.have_bytes());
+        assert!(playing > 150_000 && waiting < 40_000, "{playing} of what plays, {waiting} of what is for later");
+        assert!(read_all(timed.reader(), 0).unwrap() == data[..]);
+        // And goes on when that is done.
+        let started = Instant::now();
+        while !later.filler.is_whole() && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(later.filler.is_whole());
     }
 
     fn rig_parallel(name: &str) -> Rig {

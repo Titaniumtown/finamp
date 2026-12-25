@@ -217,6 +217,10 @@ struct Inner {
     metered: AtomicBool,
     /// Bytes fetched over the network in use that are not yet in `networks`.
     uncounted: AtomicU64,
+    /// Qualities made on request that are arriving now. They take no
+    /// part in the turns files take, and what is fetched for later
+    /// waits for them.
+    pub(crate) timed_active: std::sync::atomic::AtomicU32,
     /// Bytes left of the budget of the network in use; `i64::MAX`
     /// without one.
     budget_left: std::sync::atomic::AtomicI64,
@@ -278,6 +282,7 @@ impl Net {
             offline: AtomicBool::new(false),
             metered: AtomicBool::new(false),
             uncounted: AtomicU64::new(0),
+            timed_active: std::sync::atomic::AtomicU32::new(0),
             budget_left: std::sync::atomic::AtomicI64::new(i64::MAX),
             on_budget: Mutex::new(None),
             online_again: Notify::new(),

@@ -195,6 +195,20 @@ if session:
     say(quality and quality["name"].startswith("opus"), f"under a limit, a lesser quality is asked for: {quality}")
     command(handle, op="ceiling", bits=None)
 
+    # A track heard in less than the file itself is fetched as the file later.
+    wait.seen = len(events)
+    command(handle, op="ceiling", bits=96000)
+    command(handle, op="set_queue", items=[item(40, tracks[4])], index=0, position_ms=0)
+    quality = wait(lambda e: e["event"] == "quality" and e["id"] == 40)
+    say(quality and quality["name"].startswith("opus"), f"under a limit a track plays in a lesser quality: {quality and quality['name']}")
+    time.sleep(2.0)
+    command(handle, op="stop")
+    say(wait(lambda e: e["event"] == "kept" and e["id"] == 40 and e["name"] == "original", 4.0) is None,
+        "and the file itself is not fetched while the limit stands")
+    command(handle, op="ceiling")
+    kept = wait(lambda e: e["event"] == "kept" and e["id"] == 40 and e["name"] == "original", 40.0)
+    say(kept, "once the limit is lifted the file itself is fetched, for the next time")
+
     # A budget for a network.
     command(handle, op="budget", id="cellular", bytes=5_000_000_000, period="2026-12")
     cell = [n for n in query(handle, q="usage")["networks"] if n["id"] == "cellular"]

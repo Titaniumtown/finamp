@@ -151,9 +151,63 @@ struct Study {
     /// is all in the cache, which may be some time after it is handed
     /// over.
     streams: Mutex<HashMap<u64, StreamTrack>>,
+    better: Mutex<Better>,
+}
+
+/// Tracks that were played in less than the file itself, which is
+/// fetched when there is a chance to: the next time they are the real
+/// thing, and fade as well as the rest.
+#[derive(Default)]
+struct Better {
+    wanted: std::collections::VecDeque<(u64, StreamTrack)>,
+    /// The one being fetched.
+    active: Option<(u64, Stocked)>,
 }
 
 impl Study {
+    /// `id` was played in a lesser quality.
+    fn want_better(&self, id: u64) {
+        let track = self.streams.lock().ok().and_then(|streams| streams.get(&id).cloned());
+        let (Some(track), Ok(mut better)) = (track, self.better.lock()) else { return };
+        if better.wanted.iter().any(|(wanted, _)| *wanted == id) || better.active.as_ref().is_some_and(|a| a.0 == id) {
+            return;
+        }
+        if better.wanted.len() >= 32 {
+            better.wanted.pop_front();
+        }
+        better.wanted.push_back((id, track));
+        drop(better);
+        self.fetch_better(None);
+    }
+
+    /// Starts on the next of them, if none is being fetched and things
+    /// allow. `kept`: this one is in the cache now.
+    fn fetch_better(&self, kept: Option<u64>) {
+        // Not waited for: starting a fetch can lead back here.
+        let Ok(mut better) = self.better.try_lock() else { return };
+        if kept.is_some() && better.active.as_ref().map(|a| a.0) == kept {
+            better.active = None;
+        }
+        if better.active.is_some() {
+            return;
+        }
+        while let Some((id, track)) = better.wanted.pop_front() {
+            match track.stockable() {
+                None => continue,
+                Some(false) => {
+                    better.wanted.push_front((id, track));
+                    return;
+                }
+                Some(true) => {
+                    if let Some(stocked) = track.stock(false) {
+                        better.active = Some((id, stocked));
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     fn submit(&self, job: AnalysisJob) {
         if let Ok(analyzer) = self.analyzer.lock() {
             analyzer.submit(job, Urgency::Soon);
@@ -301,7 +355,7 @@ impl Handle {
                 }
             })
             .map_err(|e| e.to_string())?;
-        let study = Arc::new(Study { analyzer: Mutex::new(analyzer), streams: Mutex::new(HashMap::new()) });
+        let study = Arc::new(Study { analyzer: Mutex::new(analyzer), streams: Mutex::new(HashMap::new()), better: Mutex::default() });
         let incoming = player.take_events();
         let told = ears.clone();
         let events = std::thread::Builder::new()
@@ -370,9 +424,16 @@ impl Handle {
         let options = StreamOptions {
             listener: Some(Arc::new(move |event| {
                 ears.tell(match event {
-                    StreamEvent::Playing { name, seconds, why: reason, cached, .. } => json!({
-                        "event": "quality", "id": id, "name": name, "why": why(reason), "seconds": seconds, "cached": cached,
-                    }),
+                    StreamEvent::Playing { variant, name, seconds, why: reason, cached } => {
+                        if variant > 0 && !cached {
+                            if let Some(study) = study.upgrade() {
+                                study.want_better(id);
+                            }
+                        }
+                        json!({
+                            "event": "quality", "id": id, "name": name, "why": why(reason), "seconds": seconds, "cached": cached,
+                        })
+                    }
                     StreamEvent::Waiting { seconds } => json!({"event": "waiting", "id": id, "seconds": seconds}),
                     StreamEvent::Kept { name, .. } => {
                         // All of it is here: it can be analysed now.
@@ -381,6 +442,7 @@ impl Handle {
                             if let Some(job) = track.and_then(|track| track.analysis(id)) {
                                 study.submit(job);
                             }
+                            study.fetch_better(Some(id));
                         }
                         json!({"event": "kept", "id": id, "name": name})
                     }
@@ -508,7 +570,10 @@ impl Handle {
             "seek" => self.player.seek(frames(&command["position_ms"], self.player.rate())),
             "next" => self.player.next(),
             "stop" => self.player.stop(),
-            "ceiling" => self.net()?.net.set_ceiling(command["bits"].as_u64().map(|b| b as u32)),
+            "ceiling" => {
+                self.net()?.net.set_ceiling(command["bits"].as_u64().map(|b| b as u32));
+                self.study.fetch_better(None);
+            }
             "fades" => {
                 let mut fades = FadeSettings::default();
                 match command["mode"].as_str() {
@@ -543,6 +608,7 @@ impl Handle {
                 if let Some(server) = self.server.as_ref() {
                     server.net.set_network(self.network.clone());
                 }
+                self.study.fetch_better(None);
             }
             "budget" => {
                 let id = text(&command["id"]).ok_or("a budget for no network")?;
