@@ -31,7 +31,13 @@
 //! "position_ms": 0}`, `{"op": "set_upcoming", "items": […]}`,
 //! `{"op": "precache", "items": […], "even_if_metered": false}` (fetch
 //! these into the cache for later, behind everything being played; the
-//! list replaces the one before), `{"op": "pause"}`, `{"op": "resume"}`, `{"op": "seek", "position_ms":
+//! list replaces the one before), `{"op": "budget", "id": "cellular",
+//! "bytes": 2000000000, "period": "2026-12"}` (how much may be fetched
+//! over that network in the period named; another name starts the count
+//! again; without `bytes` it is lifted. Spent, tracks come at no more
+//! than 96 kbit/s there and nothing is fetched ahead; the event
+//! `budget_spent` says when), `{"op": "pause"}`, `{"op": "resume"}`,
+//! `{"op": "seek", "position_ms":
 //! 0}`, `{"op": "next"}`, `{"op": "stop"}`, `{"op": "ceiling", "bits":
 //! 128000}` (or null), `{"op": "network", "id": "wifi:home", "online":
 //! true, "metered": false, "bits": null}` (what the device is connected
@@ -85,7 +91,7 @@ use rustyamp::analyzer::{AnalysisJob, Analyzer, AnalyzerEvent, Urgency};
 use rustyamp::fades::{FadeMode, FadeSettings};
 use rustyamp::net::jellyfin::{Jellyfin, JellyfinTrack, LADDER};
 use rustyamp::net::stream::{Delivery, Stocked, StreamEvent, StreamOptions, StreamSpec, StreamTrack, Variant, Why};
-use rustyamp::net::{Net, NetOptions, Network, Request};
+use rustyamp::net::{Budget, Net, NetOptions, Network, Request};
 use rustyamp::output::{ManualOutput, Output};
 use rustyamp::player::{Player, PlayerEvent, PlayerOptions, QueueItem};
 use rustyamp::store::{Namespace, Store};
@@ -173,6 +179,7 @@ pub struct Handle {
     network: Network,
     /// Tracks being fetched for later: see the "precache" command.
     stocked: Vec<Stocked>,
+    lasting: Value,
     server: Option<Server>,
     ears: Arc<Ears>,
     events: Option<JoinHandle<()>>,
@@ -191,7 +198,25 @@ fn headers(value: &Value) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
-fn server(config: &Value, memory: &Arc<Namespace>, network: &Network) -> Result<Server, String> {
+/// What of the first configuration holds for every one after it.
+fn lasting(config: &Value) -> Value {
+    json!({"trusted_certificates": config["trusted_certificates"], "user_agent": config["user_agent"]})
+}
+
+fn server(
+    config: &Value,
+    lasting: &Value,
+    memory: &Arc<Namespace>,
+    network: &Network,
+    ears: &Arc<Ears>,
+) -> Result<Server, String> {
+    let mut config = if config.is_object() { config.clone() } else { json!({}) };
+    for key in ["trusted_certificates", "user_agent"] {
+        if config.get(key).is_none_or(Value::is_null) && !lasting[key].is_null() {
+            config[key] = lasting[key].clone();
+        }
+    }
+    let config = &config;
     let jellyfin = config.get("jellyfin").filter(|j| j.is_object()).map(|j| Jellyfin {
         server: text(&j["server"]).unwrap_or_default(),
         token: text(&j["token"]).unwrap_or_default(),
@@ -213,6 +238,8 @@ fn server(config: &Value, memory: &Arc<Namespace>, network: &Network) -> Result<
     }
     let net = Net::new(options).map_err(|e| e.to_string())?;
     net.set_network(network.clone());
+    let told = ears.clone();
+    net.on_budget(move |id| told.tell(json!({"event": "budget_spent", "network": id})));
     let ladder = match config["ladder"].as_array() {
         Some(rungs) => rungs.iter().filter_map(|r| r.as_u64()).map(|r| r as u32).collect(),
         None => LADDER.to_vec(),
@@ -304,7 +331,7 @@ impl Handle {
         let memory = Arc::new(store.namespace("net", 1, None));
         let network = Network::default();
         let server = if config.get("jellyfin").is_some() || config.get("headers").is_some() {
-            Some(server(config, &memory, &network)?)
+            Some(server(config, &lasting(config), &memory, &network, &ears)?)
         } else {
             None
         };
@@ -317,6 +344,7 @@ impl Handle {
             network,
             stocked: Vec::new(),
             server,
+            lasting: lasting(config),
             ears,
             events: Some(events),
             stopped,
@@ -325,7 +353,7 @@ impl Handle {
 
     fn net(&mut self) -> Result<&Server, String> {
         if self.server.is_none() {
-            self.server = Some(server(&Value::Null, &self.memory, &self.network)?);
+            self.server = Some(server(&Value::Null, &self.lasting, &self.memory, &self.network, &self.ears)?);
         }
         Ok(self.server.as_ref().expect("just made"))
     }
@@ -407,7 +435,14 @@ impl Handle {
                 };
                 let networks: Vec<Value> = networks
                     .into_iter()
-                    .map(|n| json!({"id": n.id, "bytes": n.bytes, "bits_per_second": n.bits_per_second}))
+                    .map(|n| {
+                        json!({
+                            "id": n.id, "bytes": n.bytes, "bits_per_second": n.bits_per_second,
+                            "budget_bytes": n.budget.as_ref().map(|b| b.bytes),
+                            "period": n.budget.as_ref().map(|b| b.period.clone()),
+                            "period_bytes": n.period_bytes,
+                        })
+                    })
                     .collect();
                 let kept = self.cache.usage();
                 Ok(json!({
@@ -491,7 +526,13 @@ impl Handle {
                 }
                 self.player.set_fades(fades.sanitized());
             }
-            "configure" => self.server = Some(server(command, &self.memory, &self.network)?),
+            "configure" => {
+                // What the old one counted is written down for the new.
+                if let Some(old) = self.server.as_ref() {
+                    old.net.remember();
+                }
+                self.server = Some(server(command, &self.lasting, &self.memory, &self.network, &self.ears)?);
+            }
             "network" => {
                 self.network = Network {
                     id: text(&command["id"]),
@@ -502,6 +543,14 @@ impl Handle {
                 if let Some(server) = self.server.as_ref() {
                     server.net.set_network(self.network.clone());
                 }
+            }
+            "budget" => {
+                let id = text(&command["id"]).ok_or("a budget for no network")?;
+                let budget = match command["bytes"].as_u64() {
+                    Some(bytes) => Some(Budget { bytes, period: text(&command["period"]).unwrap_or_default() }),
+                    None => None,
+                };
+                self.net()?.net.set_budget(&id, budget);
             }
             other => return Err(format!("no command called {other}")),
         }

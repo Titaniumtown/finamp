@@ -195,6 +195,15 @@ if session:
     say(quality and quality["name"].startswith("opus"), f"under a limit, a lesser quality is asked for: {quality}")
     command(handle, op="ceiling", bits=None)
 
+    # A budget for a network.
+    command(handle, op="budget", id="cellular", bytes=5_000_000_000, period="2026-12")
+    cell = [n for n in query(handle, q="usage")["networks"] if n["id"] == "cellular"]
+    say(cell and cell[0]["budget_bytes"] == 5_000_000_000 and cell[0]["period"] == "2026-12" and cell[0]["period_bytes"] == 0,
+        f"a network is given a budget, counted from then: {cell}")
+    command(handle, op="budget", id="cellular")
+    cell = [n for n in query(handle, q="usage")["networks"] if n["id"] == "cellular"]
+    say(cell and cell[0]["budget_bytes"] is None, "and it is lifted")
+
     # Fetching for later.
     wait.seen = len(events)
     command(handle, op="network", id="cellular", online=True, metered=True)

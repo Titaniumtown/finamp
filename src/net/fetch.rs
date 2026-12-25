@@ -46,6 +46,10 @@ pub(crate) struct Control {
     /// Fetched for later and not for playing: it goes after everything
     /// else.
     pub background: AtomicBool,
+    /// What a second of the file is in bytes, when whoever plays it
+    /// knows: for fetching by the burst on a network paid for by the
+    /// byte. 0 when not known.
+    pub rate: AtomicU64,
     /// Where the fetch that serves the readers is: see [`helper`].
     main_next: AtomicU64,
     /// How many helpers there are, and whether they are wanted.
@@ -84,6 +88,7 @@ impl Control {
             ahead_limit: AtomicU64::new(0),
             urgent: AtomicU64::new(1 << 20),
             background: AtomicBool::new(false),
+            rate: AtomicU64::new(0),
             main_next: AtomicU64::new(0),
             helpers: AtomicU32::new(0),
             helping: AtomicBool::new(false),
@@ -222,7 +227,7 @@ impl Feed {
 
     /// Whether the fetch has ended without all of it: it failed.
     pub fn failed(&self) -> bool {
-        self.control.over.load(Ordering::Acquire) && !self.filler.is_whole()
+        self.filler.failure().is_some() || (self.control.over.load(Ordering::Acquire) && !self.filler.is_whole())
     }
 }
 
@@ -598,6 +603,7 @@ mod help {
                 && !control.background.load(Ordering::Acquire)
                 && !control.hold.load(Ordering::Acquire)
                 && control.ahead_limit.load(Ordering::Relaxed) == 0
+                && !net.over_budget()
                 && net.my_turn(control);
             if !wanted {
                 control.helping.store(false, Ordering::Release);
@@ -734,13 +740,14 @@ mod help {
                 let quiet = net.options().quiet_timeout;
                 let Ok(Ok(Some(mut data))) = timeout(quiet, body.response.chunk()).await else { return };
                 data.truncate((piece.end - body.next).min(data.len() as u64) as usize);
+                // Counted before it is handed on: whoever reads it may look at once.
+                net.count(data.len());
                 if filler.write(body.next, &data).is_err() {
                     return;
                 }
                 body.next += data.len() as u64;
                 control.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
                 net.meter().arrived(data.len());
-                net.count(data.len());
             }
             if body.next < piece.end {
                 return;
@@ -763,6 +770,8 @@ async fn ranged(net: Net, request: Request, filler: Arc<Filler>, control: Arc<Co
     let mut validator: Option<HeaderValue> = filler.validator().and_then(|v| HeaderValue::from_str(&v).ok());
     let mut failures = 0u32;
     let mut progress = Instant::now();
+    // Between bursts: see `NetOptions::metered_burst`.
+    let mut resting = false;
     loop {
         if control.orphan.load(Ordering::Acquire) && filler.readers() <= 1 {
             let whole = filler.len().unwrap_or(u64::MAX) as f64;
@@ -796,8 +805,19 @@ async fn ranged(net: Net, request: Request, filler: Arc<Filler>, control: Arc<Co
             return;
         };
         let awaited = filler.awaited();
-        let limit = control.ahead_limit.load(Ordering::Relaxed);
-        let far = limit > 0 && gap.start > filler.read_end().saturating_add(limit);
+        // How far ahead of the readers it is fetched: as far as it was
+        // told; or, on a network paid for by the byte, a burst's worth,
+        // and after that nothing until little is left.
+        let told = control.ahead_limit.load(Ordering::Relaxed);
+        let per_second = control.rate.load(Ordering::Relaxed) as f64;
+        let burst = net.options().metered_burst.filter(|_| net.metered() && per_second > 0.0 && told == 0);
+        let (limit, low) = match burst {
+            Some((most, least)) => ((most * per_second) as u64, (least.min(most) * per_second) as u64),
+            None => (told, told),
+        };
+        let reach = if resting { low } else { limit };
+        let far = limit > 0 && gap.start > filler.read_end().saturating_add(reach);
+        resting = far;
         let held = control.hold.load(Ordering::Acquire) || far;
         control.set_wanting(!held, &net);
         let urgent = !control.background.load(Ordering::Acquire)
@@ -891,13 +911,14 @@ async fn ranged(net: Net, request: Request, filler: Arc<Filler>, control: Arc<Co
                 if let Some(len) = filler.len() {
                     data.truncate(len.saturating_sub(open.next).min(data.len() as u64) as usize);
                 }
+                // Counted before it is handed on: whoever reads it may look at once.
+                net.count(data.len());
                 if filler.write(open.next, &data).is_err() {
                     return;
                 }
                 open.next += data.len() as u64;
                 control.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
                 net.meter().arrived(data.len());
-                net.count(data.len());
                 failures = 0;
                 progress = Instant::now();
                 control.main_next.store(open.next, Ordering::Release);
@@ -992,13 +1013,14 @@ async fn timed(net: Net, request: Request, filler: Arc<Filler>, control: Arc<Con
         };
         match chunk {
             Ok(Some(data)) => {
+                // Counted before it is handed on: whoever reads it may look at once.
+                net.count(data.len());
                 if filler.write(body.next, &data).is_err() {
                     return;
                 }
                 body.next += data.len() as u64;
                 control.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
                 net.meter().arrived(data.len());
-                net.count(data.len());
             }
             Ok(None) => {
                 if begun.total.is_some_and(|total| body.next < total) {
@@ -1174,6 +1196,97 @@ mod tests {
         assert_eq!(read_all(feed.reader(), 0).unwrap(), &data[..]);
         let usage = net.usage();
         assert_eq!((usage[0].id.as_str(), usage[0].bytes), ("home", 600_000), "{usage:?}");
+    }
+
+    #[test]
+    fn on_a_network_paid_for_by_the_byte_a_track_comes_in_bursts() {
+        let rig = rig("bursts");
+        let data = bytes(2_000_000);
+        rig.server.file("/a", data.clone());
+        rig.server.set_rate(2_000_000);
+        // At 10 kB to the second: 120 s is 1.2 MB, 30 s is 300 kB.
+        rig.net.set_network(crate::net::Network { id: Some("cellular".into()), metered: true, ..Default::default() });
+        let feed = Feed::ranged(&rig.net, &rig.cache, "a", true, Request::get(rig.server.url("/a"))).unwrap();
+        feed.control.rate.store(10_000, Ordering::Relaxed);
+        let mut reader = feed.reader();
+        let mut buf = vec![0u8; 50_000];
+        let mut at = 0u64;
+        let mut read_to = |to: u64, at: &mut u64| {
+            while *at < to {
+                let n = reader.read_at(*at, &mut buf).unwrap();
+                *at += n as u64;
+            }
+        };
+        read_to(50_000, &mut at);
+        std::thread::sleep(Duration::from_millis(1500));
+        let first = feed.filler.have_bytes();
+        assert!((1_200_000..1_400_000).contains(&first), "the first burst: {first}");
+        // Played on, but not to where little is left: nothing more is fetched.
+        read_to(600_000, &mut at);
+        std::thread::sleep(Duration::from_millis(2500));
+        assert_eq!(feed.filler.have_bytes(), first, "it rests");
+        let requests = feed.control.requests.load(Ordering::Relaxed);
+        // Down to 30 s: the next burst, which here is the rest of it.
+        read_to(1_000_000, &mut at);
+        std::thread::sleep(Duration::from_millis(3000));
+        assert_eq!(feed.filler.have_bytes(), 2_000_000);
+        assert_eq!(feed.control.requests.load(Ordering::Relaxed), requests + 1);
+        // On another kind of network it is all fetched at once.
+        rig.server.file("/b", data.clone());
+        rig.net.set_network(crate::net::Network { id: Some("home".into()), ..Default::default() });
+        let feed = Feed::ranged(&rig.net, &rig.cache, "b", true, Request::get(rig.server.url("/b"))).unwrap();
+        feed.control.rate.store(10_000, Ordering::Relaxed);
+        let mut reader = feed.reader();
+        reader.read_at(0, &mut buf).unwrap();
+        std::thread::sleep(Duration::from_millis(2000));
+        assert_eq!(feed.filler.have_bytes(), 2_000_000);
+    }
+
+    #[test]
+    fn a_budget_that_is_spent_lowers_the_ceiling_until_its_period_is_another() {
+        let dir = std::env::temp_dir().join(format!("rustyamp-fetch-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::new(dir);
+        let cache = Arc::new(store.namespace("audio", 1, None));
+        let memory = Arc::new(store.namespace("net", 1, None));
+        let server = Server::start();
+        let data = bytes(300_000);
+        server.file("/a", data.clone());
+        let cellular = || crate::net::Network { id: Some("cellular".into()), metered: true, ..Default::default() };
+        let budget = |bytes: u64, period: &str| Some(crate::net::Budget { bytes, period: period.into() });
+        {
+            let net = Net::new(NetOptions { memory: Some(memory.clone()), ..NetOptions::default() }).unwrap();
+            let spent = Arc::new(Mutex::new(Vec::new()));
+            let told = spent.clone();
+            net.on_budget(move |id| told.lock().unwrap().push(id.to_string()));
+            net.set_network(cellular());
+            net.set_budget("cellular", budget(500_000, "december"));
+            net.set_ceiling(Some(320_000));
+            assert!(!net.over_budget());
+            let feed = Feed::ranged(&net, &cache, "a", false, Request::get(server.url("/a"))).unwrap();
+            assert!(read_all(feed.reader(), 0).unwrap() == data[..]);
+            assert_eq!((net.over_budget(), net.ceiling()), (false, Some(320_000)));
+            let feed = Feed::ranged(&net, &cache, "b", false, Request::get(server.url("/a"))).unwrap();
+            assert!(read_all(feed.reader(), 0).unwrap() == data[..]);
+            assert_eq!((net.over_budget(), net.ceiling()), (true, Some(96_000)));
+            assert_eq!(*spent.lock().unwrap(), ["cellular"]);
+            // Only there.
+            net.set_network(crate::net::Network { id: Some("home".into()), ..Default::default() });
+            assert_eq!((net.over_budget(), net.ceiling()), (false, Some(320_000)));
+        }
+        // It is remembered; and another period starts the count again.
+        let net = Net::new(NetOptions { memory: Some(memory), ..NetOptions::default() }).unwrap();
+        net.set_network(cellular());
+        assert!(net.over_budget());
+        let usage = net.usage();
+        let cell = usage.iter().find(|n| n.id == "cellular").unwrap();
+        assert_eq!((cell.period_bytes, cell.budget.clone()), (600_000, budget(500_000, "december")));
+        net.set_budget("cellular", budget(500_000, "december"));
+        assert!(net.over_budget());
+        net.set_budget("cellular", budget(500_000, "january"));
+        assert!(!net.over_budget());
+        net.set_budget("cellular", None);
+        assert!(!net.over_budget() && net.ceiling().is_none());
     }
 
     fn rig_parallel(name: &str) -> Rig {

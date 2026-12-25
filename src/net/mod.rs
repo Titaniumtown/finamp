@@ -75,6 +75,15 @@ pub struct NetOptions {
     pub parallel_from: f64,
     /// with at least this many bytes still to come.
     pub parallel_least: u64,
+    /// On a network paid for by the byte a track is fetched this many
+    /// seconds ahead of what plays, as fast as it comes, and then left
+    /// until only the second figure is left: the radio sleeps in
+    /// between, and a track that is skipped has cost at most the first.
+    /// `None` fetches the whole track there too.
+    pub metered_burst: Option<(f64, f64)>,
+    /// The most a track is fetched at, in bits a second, on a network
+    /// whose [`Budget`] is spent.
+    pub budget_ceiling: u32,
 }
 
 /// Whether a server answers over HTTP/3.
@@ -121,13 +130,39 @@ pub struct NetworkUse {
     pub bytes: u64,
     /// What it carried when it was last measured.
     pub bits_per_second: Option<f64>,
+    pub budget: Option<Budget>,
+    /// Bytes fetched over it in the budget's period.
+    pub period_bytes: u64,
 }
 
 #[derive(Default)]
 struct Networks {
     now: Network,
     /// By id: bytes fetched, and the speed last measured.
-    known: std::collections::BTreeMap<String, (u64, Option<f64>)>,
+    known: std::collections::BTreeMap<String, Known>,
+}
+
+/// What is kept of one network.
+#[derive(Default, Clone)]
+struct Known {
+    /// Bytes fetched over it, ever.
+    bytes: u64,
+    /// The speed last measured.
+    speed: Option<f64>,
+    budget: Option<Budget>,
+    /// What `bytes` was when the budget's period began.
+    period_from: u64,
+}
+
+/// How much may be fetched over a network in a stretch of time that the
+/// application names: "2026-12", say, for a month. Naming another
+/// starts the count again. Once it is spent, tracks are fetched at no
+/// more than [`NetOptions::budget_ceiling`] there and nothing is
+/// fetched for later, until the period is another or the budget more.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Budget {
+    pub bytes: u64,
+    pub period: String,
 }
 
 /// What networks without a name are counted under.
@@ -148,6 +183,8 @@ impl Default for NetOptions {
             parallel: 2,
             parallel_from: 5_000_000.0,
             parallel_least: 8 << 20,
+            metered_burst: Some((120.0, 30.0)),
+            budget_ceiling: 96_000,
         }
     }
 }
@@ -180,6 +217,11 @@ struct Inner {
     metered: AtomicBool,
     /// Bytes fetched over the network in use that are not yet in `networks`.
     uncounted: AtomicU64,
+    /// Bytes left of the budget of the network in use; `i64::MAX`
+    /// without one.
+    budget_left: std::sync::atomic::AtomicI64,
+    #[allow(clippy::type_complexity)]
+    on_budget: Mutex<Option<Box<dyn Fn(&str) + Send + Sync>>>,
     online_again: Notify,
     serial: AtomicU64,
     since: std::time::Instant,
@@ -218,7 +260,7 @@ impl Net {
             .recv()
             .map_err(|_| Error::new(ErrorKind::Other, "the network thread did not start"))??;
         let remembered = Networks { known: recall(options.memory.as_deref()), ..Networks::default() };
-        Ok(Self(Arc::new(Inner {
+        let net = Self(Arc::new(Inner {
             handle,
             client,
             meter: Meter::new(options.told_bits_per_second),
@@ -236,13 +278,17 @@ impl Net {
             offline: AtomicBool::new(false),
             metered: AtomicBool::new(false),
             uncounted: AtomicU64::new(0),
+            budget_left: std::sync::atomic::AtomicI64::new(i64::MAX),
+            on_budget: Mutex::new(None),
             online_again: Notify::new(),
             serial: AtomicU64::new(1),
             since: std::time::Instant::now(),
             stop: Mutex::new(Some(stop_tx)),
             thread_id: thread.thread().id(),
             thread: Mutex::new(Some(thread)),
-        })))
+        }));
+        net.0.budgeted();
+        Ok(net)
     }
 
     pub fn meter(&self) -> &Meter {
@@ -302,10 +348,43 @@ impl Net {
     }
 
     pub fn ceiling(&self) -> Option<u32> {
-        match self.0.ceiling.load(Ordering::Relaxed) {
+        let set = match self.0.ceiling.load(Ordering::Relaxed) {
             0 => None,
             limit => Some(limit as u32),
+        };
+        if self.over_budget() {
+            return Some(set.map_or(self.0.options.budget_ceiling, |set| set.min(self.0.options.budget_ceiling)));
         }
+        set
+    }
+
+    /// Whether the budget of the network in use is spent.
+    pub fn over_budget(&self) -> bool {
+        self.0.budget_left.load(Ordering::Relaxed) <= 0
+    }
+
+    /// Sets, changes or with `None` lifts the budget of the network
+    /// called `id`. It is kept from one run to the next.
+    pub fn set_budget(&self, id: &str, budget: Option<Budget>) {
+        self.settle();
+        {
+            let mut networks = self.0.networks.lock().unwrap_or_else(|p| p.into_inner());
+            let known = networks.known.entry(id.to_string()).or_default();
+            if budget.as_ref().map(|b| &b.period) != known.budget.as_ref().map(|b| &b.period) {
+                known.period_from = known.bytes;
+            }
+            known.budget = budget;
+        }
+        self.0.budgeted();
+        self.remember();
+        // What was held back or let through by the old one is looked at again.
+        self.turns_changed();
+    }
+
+    /// Has `call` called, with the network's name, when a budget is
+    /// spent. It is called on the network's own thread: it must not wait.
+    pub fn on_budget(&self, call: impl Fn(&str) + Send + Sync + 'static) {
+        *self.0.on_budget.lock().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(call));
     }
 
     /// The device has moved to another network: what was measured of
@@ -327,7 +406,7 @@ impl Net {
             let same = networks.now.id == network.id && network.told_bits_per_second.is_none();
             if !same {
                 // What it carried the last time, unless told otherwise.
-                let remembered = network.id.as_ref().and_then(|id| networks.known.get(id)).and_then(|known| known.1);
+                let remembered = network.id.as_ref().and_then(|id| networks.known.get(id)).and_then(|known| known.speed);
                 self.0.meter.reset(network.told_bits_per_second.or(remembered));
                 self.0.parallel_helps.store(0, Ordering::Release);
             }
@@ -335,6 +414,7 @@ impl Net {
             (self.0.offline.swap(!network.online, Ordering::AcqRel), same)
         };
         self.0.metered.store(network.metered, Ordering::Release);
+        self.0.budgeted();
         if network.online && (was_offline || !same) {
             // Connections over HTTP/3 are carried over to the new
             // network, and looked at to see that they came through.
@@ -403,6 +483,18 @@ impl Net {
     /// Counts bytes fetched, for [`Net::usage`].
     pub(crate) fn count(&self, bytes: usize) {
         self.0.uncounted.fetch_add(bytes as u64, Ordering::Relaxed);
+        if self.0.budget_left.load(Ordering::Relaxed) != i64::MAX {
+            let before = self.0.budget_left.fetch_sub(bytes as i64, Ordering::AcqRel);
+            if before > 0 && before <= bytes as i64 {
+                let id = {
+                    let networks = self.0.networks.lock().unwrap_or_else(|p| p.into_inner());
+                    networks.now.id.clone().unwrap_or_else(|| UNNAMED.to_string())
+                };
+                if let Some(call) = self.0.on_budget.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+                    call(&id);
+                }
+            }
+        }
     }
 
     fn settle(&self) {
@@ -417,7 +509,13 @@ impl Net {
         networks
             .known
             .iter()
-            .map(|(id, &(bytes, bits_per_second))| NetworkUse { id: id.clone(), bytes, bits_per_second })
+            .map(|(id, known)| NetworkUse {
+                id: id.clone(),
+                bytes: known.bytes,
+                bits_per_second: known.speed,
+                budget: known.budget.clone(),
+                period_bytes: known.bytes.saturating_sub(known.period_from),
+            })
             .collect()
     }
 
@@ -441,6 +539,18 @@ impl Net {
 }
 
 impl Inner {
+    /// Works out what is left of the budget of the network in use.
+    fn budgeted(&self) {
+        let networks = self.networks.lock().unwrap_or_else(|p| p.into_inner());
+        let id = networks.now.id.as_deref().unwrap_or(UNNAMED);
+        let left = networks.known.get(id).and_then(|known| {
+            let budget = known.budget.as_ref()?;
+            let used = known.bytes.saturating_sub(known.period_from) + self.uncounted.load(Ordering::Acquire);
+            Some((budget.bytes as i64).saturating_sub(used as i64).min(i64::MAX - 1))
+        });
+        self.budget_left.store(left.unwrap_or(i64::MAX), Ordering::Release);
+    }
+
     /// Puts what has been fetched and measured to the network's name.
     fn settle(&self) {
         let mut networks = self.networks.lock().unwrap_or_else(|p| p.into_inner());
@@ -449,9 +559,9 @@ impl Inner {
         // Only what was measured: a figure that was told is not learnt.
         let measured = self.meter.speed().filter(|speed| speed.age.is_some()).map(|speed| speed.bits_per_second);
         if bytes > 0 || measured.is_some() {
-            let known = networks.known.entry(id).or_insert((0, None));
-            known.0 += bytes;
-            known.1 = measured.or(known.1);
+            let known = networks.known.entry(id).or_default();
+            known.bytes += bytes;
+            known.speed = measured.or(known.speed);
         }
     }
 
@@ -462,7 +572,15 @@ impl Inner {
         let known: serde_json::Map<String, serde_json::Value> = networks
             .known
             .iter()
-            .map(|(id, (bytes, speed))| (id.clone(), serde_json::json!({"bytes": bytes, "bits_per_second": speed})))
+            .map(|(id, known)| {
+                let mut kept = serde_json::json!({"bytes": known.bytes, "bits_per_second": known.speed});
+                if let Some(budget) = &known.budget {
+                    kept["budget"] = serde_json::json!({
+                        "bytes": budget.bytes, "period": budget.period, "from": known.period_from,
+                    });
+                }
+                (id.clone(), kept)
+            })
             .collect();
         let text = serde_json::Value::Object(known).to_string();
         // Nothing new is nothing to write: the disk is left asleep.
@@ -473,13 +591,24 @@ impl Inner {
 }
 
 /// Reads back what [`Net::remember`] wrote.
-fn recall(memory: Option<&crate::store::Namespace>) -> std::collections::BTreeMap<String, (u64, Option<f64>)> {
+fn recall(memory: Option<&crate::store::Namespace>) -> std::collections::BTreeMap<String, Known> {
     let stored = memory.and_then(|memory| memory.get(MEMORY_KEY));
     let parsed: Option<serde_json::Value> = stored.and_then(|bytes| serde_json::from_slice(&bytes).ok());
     let Some(serde_json::Value::Object(known)) = parsed else { return Default::default() };
     known
         .into_iter()
-        .map(|(id, value)| (id, (value["bytes"].as_u64().unwrap_or(0), value["bits_per_second"].as_f64())))
+        .map(|(id, value)| {
+            let budget = value["budget"]["bytes"].as_u64().zip(value["budget"]["period"].as_str()).map(|(bytes, period)| {
+                Budget { bytes, period: period.to_string() }
+            });
+            let known = Known {
+                bytes: value["bytes"].as_u64().unwrap_or(0),
+                speed: value["bits_per_second"].as_f64(),
+                budget,
+                period_from: value["budget"]["from"].as_u64().unwrap_or(0),
+            };
+            (id, known)
+        })
         .collect()
 }
 

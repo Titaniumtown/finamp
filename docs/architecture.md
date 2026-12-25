@@ -245,6 +245,16 @@ arrive. A program makes one `Net` and hands it to its tracks.
   in the cache with a note of which bytes it has and what the server
   called the file. The next fetch of that file takes it up, and reads
   nothing from it until the server has shown the file is the same.
+* On a network paid for by the byte a track is not fetched whole at
+  once: two minutes past the listener, as fast as they come, then
+  nothing until thirty seconds are left. The radio sleeps in between,
+  and a track that is skipped has cost two minutes at most. (A quality
+  made on request comes as the server sends it, all at once.)
+* `Net::set_budget` gives a network so many bytes for a period the
+  application names. Spent, tracks are fetched there at no more than
+  96 kbit/s and nothing is fetched for later; the application is told
+  once. It is kept between runs with the rest of what is known of the
+  network.
 * `meter.rs`: the link's speed, from everything that arrives; time only
   counts while something is being received. The lower of a 2 s and an
   8 s average is believed.

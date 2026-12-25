@@ -343,7 +343,7 @@ impl StreamTrack {
     /// `even_if_metered`, the network is paid for by the byte.
     pub fn stock(&self, even_if_metered: bool) -> Option<Stocked> {
         let shared = &self.shared;
-        if shared.net.metered() && !even_if_metered {
+        if (shared.net.metered() && !even_if_metered) || shared.net.over_budget() {
             return None;
         }
         let variant = (0..shared.spec.variants.len()).find(|&i| {
@@ -642,6 +642,7 @@ fn prepare_inner(
                 feed.control.ahead_limit.store(limit.max(64 * 1024), Ordering::Relaxed);
             }
             let bytes_per_second = measured.unwrap_or(nominal);
+            feed.control.rate.store(bytes_per_second as u64, Ordering::Relaxed);
             // Twenty seconds of it are fetched whatever else is going on.
             feed.control.urgent.store(((20.0 * bytes_per_second) as u64).max(256 * 1024), Ordering::Relaxed);
             let (made, head) = (false, Vec::new());
