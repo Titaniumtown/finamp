@@ -17,6 +17,11 @@ pub struct Gapless {
     pub frames: Option<u64>,
     /// The clock `lead` and `frames` count in, in ticks per second.
     pub timescale: u32,
+    /// Whether `frames` is where the audio ends, to be cut there. False
+    /// when it was added up from a file's fragments: that is how long
+    /// the track is, but the decoder's own end is kept, as it is when
+    /// such a file is played while it arrives and has no length yet.
+    pub exact: bool,
 }
 
 /// Boxes nested deeper than this are not followed.
@@ -35,11 +40,18 @@ struct Walk<'a> {
     smpb: Option<String>,
     /// The length of a file stored in fragments, on the movie's clock.
     fragments_duration: Option<u64>,
+    /// The file is stored in fragments.
+    fragmented: bool,
+    /// Per track id, the length of a sample where a fragment does not say.
+    sample_defaults: Vec<(u32, u32)>,
+    /// Where the index ends: fragments come after it.
+    index_end: u64,
 }
 
 #[derive(Default)]
 struct Track {
     audio: bool,
+    id: u32,
     timescale: u32,
     edits: Vec<(u64, i64)>,
 }
@@ -149,7 +161,11 @@ impl Walk<'_> {
                 self.boxes(body, end, path);
             }
             path.pop();
+            if kind == b"mvex" {
+                self.fragmented = true;
+            }
             if kind == b"moov" {
+                self.index_end = end;
                 // Everything wanted is in here. What follows is audio, and
                 // in a file stored in fragments a great many boxes of it.
                 self.boxes_left = 0;
@@ -168,6 +184,22 @@ impl Walk<'_> {
                     0 => Some(u64::from(be32(b.get(4..8)?))),
                     _ => Some(be64(b.get(4..12)?)),
                 });
+            }
+            b"tkhd" if inside(path, &[b"moov", b"trak"]) => {
+                // Version and flags, two times (32 or 64 bits each), the id.
+                let id = self.payload(body, end.min(body + 24)).and_then(|b| {
+                    let at = if *b.first()? == 1 { 20 } else { 12 };
+                    b.get(at..at + 4).map(be32)
+                });
+                if let (Some(id), Some(track)) = (id, self.tracks.last_mut()) {
+                    track.id = id;
+                }
+            }
+            b"trex" if inside(path, &[b"moov", b"mvex"]) => {
+                // Version and flags, track id, description index, duration.
+                if let Some(b) = self.payload(body, end.min(body + 16)).filter(|b| b.len() >= 16) {
+                    self.sample_defaults.push((be32(&b[4..8]), be32(&b[12..16])));
+                }
             }
             b"mdhd" if inside(path, &[b"moov", b"trak", b"mdia"]) => {
                 let ts = self.payload(body, end).and_then(|b| timescale(&b));
@@ -218,6 +250,115 @@ impl Walk<'_> {
             from = end;
         }
     }
+}
+
+/// The largest fragment header read into memory.
+const MAX_FRAGMENT_HEADER: u64 = 4 * 1024 * 1024;
+/// The most fragments counted: at a second each, more than a day.
+const MAX_FRAGMENTS: usize = 200_000;
+
+/// Adds up the lengths of the samples of track `id` in every fragment
+/// from `from` to `to`, on the track's clock. `None` if anything about
+/// the fragments is not understood.
+fn fragments_length(source: &mut dyn ByteSource, mut from: u64, to: u64, id: u32, default: u32) -> Option<u64> {
+    let mut read = |at: u64, buf: &mut [u8]| {
+        let mut done = 0;
+        while done < buf.len() {
+            match source.read_at(at + done as u64, &mut buf[done..]) {
+                Ok(0) | Err(_) => return false,
+                Ok(n) => done += n,
+            }
+        }
+        true
+    };
+    let mut total = 0u64;
+    let mut seen = 0;
+    let mut header = [0u8; 16];
+    while from + 8 <= to {
+        if !read(from, &mut header[..8]) {
+            return None;
+        }
+        let (body, end) = match be32(&header) {
+            0 => (from + 8, to),
+            1 => {
+                if !read(from + 8, &mut header[8..]) {
+                    return None;
+                }
+                (from + 16, from.checked_add(be64(&header[8..]))?)
+            }
+            size => (from + 8, from + u64::from(size)),
+        };
+        if end < body || end > to {
+            return None;
+        }
+        if &header[4..8] == b"moof" {
+            seen += 1;
+            if seen > MAX_FRAGMENTS || end - body > MAX_FRAGMENT_HEADER {
+                return None;
+            }
+            let mut moof = vec![0u8; (end - body) as usize];
+            if !read(body, &mut moof) {
+                return None;
+            }
+            total = total.checked_add(fragment_length(&moof, id, default)?)?;
+        }
+        from = end;
+    }
+    (seen > 0).then_some(total)
+}
+
+/// The boxes directly inside `bytes`: kind and body.
+fn children(bytes: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        let header = bytes.get(at..at + 8)?;
+        let size = be32(header) as usize;
+        let body = bytes.get(at + 8..at.checked_add(size)?)?;
+        at += size;
+        Some((&header[4..8], body))
+    })
+}
+
+/// The length of track `id`'s samples in one fragment header.
+fn fragment_length(moof: &[u8], id: u32, default: u32) -> Option<u64> {
+    let mut total = 0u64;
+    for (_, traf) in children(moof).filter(|(kind, _)| *kind == b"traf") {
+        let mut each = default;
+        let mut ours = false;
+        for (kind, body) in children(traf) {
+            match kind {
+                b"tfhd" => {
+                    let flags = be32(body.get(..4)?) & 0x00ff_ffff;
+                    ours = be32(body.get(4..8)?) == id;
+                    // What comes before the sample length, if present.
+                    let mut at = 8;
+                    at += if flags & 0x1 != 0 { 8 } else { 0 };
+                    at += if flags & 0x2 != 0 { 4 } else { 0 };
+                    if flags & 0x8 != 0 {
+                        each = be32(body.get(at..at + 4)?);
+                    }
+                }
+                b"trun" if ours => {
+                    let flags = be32(body.get(..4)?) & 0x00ff_ffff;
+                    let count = be32(body.get(4..8)?) as usize;
+                    let mut at = 8usize;
+                    at += if flags & 0x1 != 0 { 4 } else { 0 };
+                    at += if flags & 0x4 != 0 { 4 } else { 0 };
+                    if flags & 0x100 == 0 {
+                        total = total.checked_add(u64::from(each).checked_mul(count as u64)?)?;
+                        continue;
+                    }
+                    // Per sample: length, then whichever of size, flags
+                    // and offset the flags name.
+                    let step = 4 + [0x200, 0x400, 0x800].iter().filter(|f| flags & **f != 0).count() * 4;
+                    let rows = body.get(at..at.checked_add(count.checked_mul(step)?)?)?;
+                    total = total.checked_add(rows.chunks_exact(step).map(|row| u64::from(be32(row))).sum::<u64>())?;
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(total)
 }
 
 /// The timescale from a movie or media header.
@@ -308,7 +449,17 @@ pub fn audio_before_index(source: &mut dyn ByteSource) -> Option<(u64, u64)> {
 pub fn gapless(source: &mut dyn ByteSource) -> Option<Gapless> {
     let len = source.len()?;
     let mut start = [0u8; 8];
-    let mut walk = Walk { source, boxes_left: MAX_BOXES, movie_timescale: 0, tracks: Vec::new(), smpb: None, fragments_duration: None };
+    let mut walk = Walk {
+        source,
+        boxes_left: MAX_BOXES,
+        movie_timescale: 0,
+        tracks: Vec::new(),
+        smpb: None,
+        fragments_duration: None,
+        fragmented: false,
+        sample_defaults: Vec::new(),
+        index_end: 0,
+    };
     if !walk.read(0, &mut start) || &start[4..8] != b"ftyp" {
         return None;
     }
@@ -318,7 +469,7 @@ pub fn gapless(source: &mut dyn ByteSource) -> Option<Gapless> {
         return None;
     }
     if let Some((lead, frames)) = walk.smpb.as_deref().and_then(parse_smpb) {
-        return Some(Gapless { lead, frames: Some(frames), timescale: track.timescale });
+        return Some(Gapless { lead, frames: Some(frames), timescale: track.timescale, exact: true });
     }
     // Lengths are on the movie's clock, the start on the track's.
     let on_track_clock = |duration: u64| {
@@ -327,19 +478,38 @@ pub fn gapless(source: &mut dyn ByteSource) -> Option<Gapless> {
     };
     // A file stored in fragments states its whole length apart from the
     // tracks, whose own lengths are then zero.
-    let whole = walk.fragments_duration.and_then(on_track_clock);
+    let stated = walk.fragments_duration.and_then(on_track_clock);
+    // Where it does not, the fragments can be added up, if they are all
+    // there: for a file still arriving that would be a request each.
+    let was_counted = std::cell::Cell::new(false);
+    let counted = || {
+        if !walk.fragmented || walk.source.ready(0) < len {
+            return None;
+        }
+        let default = walk.sample_defaults.iter().find(|(id, _)| *id == track.id).map_or(0, |(_, d)| *d);
+        let length = fragments_length(walk.source, walk.index_end, len, track.id, default).filter(|n| *n > 0);
+        was_counted.set(length.is_some());
+        length
+    };
+    let whole = stated.or_else(counted);
     // An edit with media time -1 is a pause before the audio, not audio.
     let mut real = track.edits.iter().filter(|(_, media_time)| *media_time >= 0);
     let Some(&(duration, media_time)) = real.next() else {
-        return whole.map(|frames| Gapless { lead: 0, frames: Some(frames), timescale: track.timescale });
+        return whole.map(|frames| Gapless {
+            lead: 0,
+            frames: Some(frames),
+            timescale: track.timescale,
+            exact: !was_counted.get(),
+        });
     };
     if real.next().is_some() {
         // Several pieces: not something a music file does.
         return None;
     }
     let lead = media_time as u64;
-    let frames = on_track_clock(duration).or(whole.map(|w| w.saturating_sub(lead)));
-    Some(Gapless { lead, frames, timescale: track.timescale })
+    let from_edit = on_track_clock(duration);
+    let frames = from_edit.or(whole.map(|w| w.saturating_sub(lead)));
+    Some(Gapless { lead, frames, timescale: track.timescale, exact: from_edit.is_some() || !was_counted.get() })
 }
 
 #[cfg(test)]
@@ -352,6 +522,40 @@ mod tests {
         v.extend_from_slice(kind);
         v.extend_from_slice(body);
         v
+    }
+
+    #[test]
+    fn the_samples_of_a_fragment_are_added_up() {
+        let full = |flags: u32, rest: &[u32]| {
+            let mut v = flags.to_be_bytes().to_vec();
+            rest.iter().for_each(|n| v.extend_from_slice(&n.to_be_bytes()));
+            v
+        };
+        // Track 2, three samples that each state their length and size.
+        let stated = boxed(
+            b"traf",
+            &[boxed(b"tfhd", &full(0, &[2])), boxed(b"trun", &full(0x301, &[3, 0, 1024, 9, 1024, 9, 1008, 9]))].concat(),
+        );
+        // Track 2, five samples of the length the fragment gives for all.
+        let alike = boxed(
+            b"traf",
+            &[boxed(b"tfhd", &full(0x8, &[2, 960])), boxed(b"trun", &full(0x201, &[5, 0, 9, 9, 9, 9, 9]))].concat(),
+        );
+        // Another track, and samples of the length the index gives.
+        let other = boxed(b"traf", &[boxed(b"tfhd", &full(0, &[1])), boxed(b"trun", &full(0, &[4]))].concat());
+        let plain = boxed(b"traf", &[boxed(b"tfhd", &full(0, &[2])), boxed(b"trun", &full(0, &[4]))].concat());
+        let moof = [boxed(b"mfhd", &[0; 8]), stated.clone(), alike, other, plain.clone()].concat();
+        assert_eq!(fragment_length(&moof, 2, 512), Some(3056 + 5 * 960 + 4 * 512));
+        // A box that is cut off is not counted.
+        assert_eq!(fragment_length(&stated[..stated.len() - 6], 2, 512), Some(0));
+        let short = boxed(b"traf", &[boxed(b"tfhd", &full(0, &[2])), boxed(b"trun", &full(0x100, &[3, 1024]))].concat());
+        assert_eq!(fragment_length(&short, 2, 512), None);
+
+        // Through a whole file: two fragments, each followed by its audio.
+        let file = [boxed(b"ftyp", b"iso5"), boxed(b"moof", &stated), boxed(b"mdat", &[0; 27]), boxed(b"moof", &plain)]
+            .concat();
+        let len = file.len() as u64;
+        assert_eq!(fragments_length(&mut MemoryBytes(file.into()), 0, len, 2, 512), Some(3056 + 4 * 512));
     }
 
     #[test]
@@ -412,10 +616,10 @@ mod tests {
     #[test]
     fn the_edit_list_gives_start_and_length() {
         let mut f = file(44_100, 44_100, &[(5_207_697, 1024)], None);
-        assert_eq!(gapless(&mut f), Some(Gapless { lead: 1024, frames: Some(5_207_697), timescale: 44_100 }));
+        assert_eq!(gapless(&mut f), Some(Gapless { lead: 1024, frames: Some(5_207_697), timescale: 44_100, exact: true }));
         // A movie clock in milliseconds: the length is as fine as it gets.
         let mut f = file(1000, 48_000, &[(2000, 2112)], None);
-        assert_eq!(gapless(&mut f), Some(Gapless { lead: 2112, frames: Some(96_000), timescale: 48_000 }));
+        assert_eq!(gapless(&mut f), Some(Gapless { lead: 2112, frames: Some(96_000), timescale: 48_000, exact: true }));
         // A pause before the audio is skipped over.
         let mut f = file(1000, 48_000, &[(500, -1), (2000, 2112)], None);
         assert_eq!(gapless(&mut f).map(|g| g.lead), Some(2112));
@@ -425,7 +629,7 @@ mod tests {
     fn the_itunes_tag_wins_because_it_counts_samples() {
         let tag = " 00000000 00000840 000001CA 00000000003F9A76 00000000 00000000";
         let mut f = file(1000, 44_100, &[(94_520, 2112)], Some(tag));
-        assert_eq!(gapless(&mut f), Some(Gapless { lead: 0x840, frames: Some(0x3F9A76), timescale: 44_100 }));
+        assert_eq!(gapless(&mut f), Some(Gapless { lead: 0x840, frames: Some(0x3F9A76), timescale: 44_100, exact: true }));
     }
 
     #[test]

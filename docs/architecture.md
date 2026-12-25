@@ -138,8 +138,9 @@ reference C library for Opus. What it adds is exactness:
 * positions are frames of the track, and a seek lands on the exact frame,
   with the same samples that playing through would have given;
 * the encoder's lead-in and padding are removed (MP4 edit lists and
-  iTunes tags, Opus pre-skip, MP3 `Xing`/`LAME` tags), so tracks are the
-  length they should be and gapless albums are gapless in every format;
+  iTunes tags, Opus pre-skip, the padding Matroska marks on its last
+  block, MP3 `Xing`/`LAME` tags), so tracks are the length they should be
+  and gapless albums are gapless in every format;
 * files that other players put up with are put up with: several kinds of
   odd Ogg and MP4 files found in a real collection have their own handling
   (`decode/ogg.rs`, `decode/mp4.rs`, `decode/mp3.rs`);
@@ -279,9 +280,10 @@ has not been run. The licences of everything it is built from are in
 
 * HE-AAC plays at half its sample rate (no SBR in the decoder), and AAC
   with more than two channels does not play.
-* Opus in WebM keeps the encoder's padding at the end, and seeks in it are
-  slow (the file does not say enough).
-* Fragmented MP4 without a stated duration has no known length up front.
+* Opus in WebM or Matroska has no known length up front (the file does
+  not say it exactly); it plays and seeks exactly all the same.
+* A fragmented MP4 file that does not state its length has none while it
+  is still arriving; once it is all there its fragments are added up.
 * Nothing has been judged by ear in a controlled way yet, and the device
   output has been exercised on one machine only.
 * The time stretcher in single precision (`fast-stretch`) has not been

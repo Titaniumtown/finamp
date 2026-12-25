@@ -108,6 +108,10 @@ pub struct TrackDecoder {
     stashed: Option<Packet>,
     /// Packets since the last look for the end of an `unscanned` file.
     since_look: u32,
+    /// The file marks padding at the end of its last block where the
+    /// reader does not see it (Opus in Matroska): the packet after the
+    /// one in hand is read first, to know the last one when it comes.
+    marks_end_apart: bool,
     /// Packets that would not decode and were played as silence.
     gaps: u64,
     /// Why the track ended before its end, if it did.
@@ -313,9 +317,10 @@ impl TrackDecoder {
                 (Some(stated), Some(decoded)) => Some(stated.min(decoded)),
                 (stated, decoded) => stated.or(decoded),
             };
-            cut_end = g.frames.is_some();
+            cut_end = g.frames.is_some() && g.exact;
         }
         let is_mp3 = name == "mp3";
+        let marks_end_apart = name == "opus" && format.format_info().short_name == "matroska";
         let lossless = name.starts_with("pcm") || matches!(name.as_str(), "flac" | "alac" | "wavpack");
         let run_up = if lossless { 0 } else { u64::from(rate) };
         let tags = Tags::read(format.as_mut(), track_id);
@@ -349,6 +354,7 @@ impl TrackDecoder {
             doubted: Vec::new(),
             stashed: None,
             since_look: 0,
+            marks_end_apart,
             gaps: 0,
             failure: None,
         };
@@ -472,6 +478,7 @@ impl TrackDecoder {
     fn seek_inner(&mut self, frame: u64) -> Result<(), DecodeError> {
         // Reading that failed may work this time.
         self.failure = None;
+        self.stashed = None;
         let Some(first) = self.first else {
             return Ok(());
         };
@@ -505,8 +512,10 @@ impl TrackDecoder {
         // Near the start, go back to the first packet and count frames.
         // That is also the only exact way when the container's clock is
         // coarser than a frame (WebM counts milliseconds, and its reader
-        // does not always land before the target), at the cost of decoding
-        // everything up to the target.
+        // does not always land before the target). For Opus the packets on
+        // the way are counted without being decoded (see `fill`), which
+        // is some hundred times quicker; for anything else it costs
+        // decoding everything up to the target.
         if self.loose {
             // Start over and count.
             let format = Self::reader(&self.bytes, self.extension.as_deref(), true)?;
@@ -651,6 +660,19 @@ impl TrackDecoder {
                 self.pos += (self.block.len() / CHANNELS) as u64;
                 return true;
             }
+            // Far before the target of a seek that counts its way from
+            // the start of the file, a packet only has to be counted,
+            // not decoded: decoding starts a second before the target,
+            // which leaves nothing of the jump in the output.
+            #[cfg(feature = "opus")]
+            if matches!(self.codec, Codec::Opus(_)) && packet.trim_start.get() == 0 && packet.trim_end.get() == 0 {
+                if let Some(frames) = opus::packet_frames(&packet.data) {
+                    if self.skip >= self.run_up + frames {
+                        self.skip -= frames;
+                        continue;
+                    }
+                }
+            }
             let mut packet = packet;
             let mut doubtful = 0;
             if self.unscanned {
@@ -666,7 +688,31 @@ impl TrackDecoder {
             } else {
                 self.distrust_early_end_trim(&mut packet);
             }
+            // Frames at the end of this packet that the file calls padding.
+            let mut padding = 0;
+            if self.marks_end_apart && self.stashed.is_none() {
+                let last = loop {
+                    match self.format.next_packet() {
+                        Ok(Some(next)) if next.track_id != self.track_id => continue,
+                        Ok(Some(next)) => {
+                            self.stashed = Some(next);
+                            break false;
+                        }
+                        Ok(None) => break true,
+                        // Not a clean end: nothing is known about it.
+                        Err(_) => break false,
+                    }
+                };
+                if last {
+                    let ns = super::mkv::end_padding(&mut self.bytes.clone(), self.track_id).unwrap_or(0);
+                    padding = (u128::from(ns) * u128::from(self.info.rate) / 1_000_000_000) as usize;
+                }
+            }
             self.decode(&packet);
+            if padding > 0 {
+                let keep = (self.block.len() / CHANNELS).saturating_sub(padding);
+                self.block.truncate(keep * CHANNELS);
+            }
             if doubtful > 0 {
                 let keep = (self.block.len() / CHANNELS).saturating_sub(doubtful);
                 self.doubted.extend_from_slice(&self.block[keep * CHANNELS..]);

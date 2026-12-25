@@ -165,6 +165,26 @@ impl Drop for Decoder {
 }
 
 /// The version of the Opus library in use.
+/// How many frames (at 48 kHz) a packet holds, from its first bytes,
+/// without decoding it. `None` for a packet that cannot be right.
+pub fn packet_frames(packet: &[u8]) -> Option<u64> {
+    let toc = *packet.first()?;
+    // Frames of 2.5 ms are 120 samples.
+    let each = match toc >> 3 {
+        config @ 0..=11 => [480, 960, 1920, 2880][usize::from(config & 3)],
+        config @ 12..=15 => [480, 960][usize::from(config & 1)],
+        config => [120, 240, 480, 960][usize::from(config & 3)],
+    };
+    let count = match toc & 3 {
+        0 => 1,
+        1 | 2 => 2,
+        _ => u64::from(*packet.get(1)? & 0x3f),
+    };
+    let frames = each * count;
+    // No packet is longer than 120 ms.
+    (count > 0 && frames <= 5760).then_some(frames)
+}
+
 pub fn library_version() -> String {
     // Safety: the library returns a static, terminated string.
     unsafe { std::ffi::CStr::from_ptr(sys::opus_get_version_string()) }.to_string_lossy().into_owned()

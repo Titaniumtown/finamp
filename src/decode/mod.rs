@@ -6,6 +6,7 @@
 
 mod downmix;
 mod input;
+mod mkv;
 mod mp3;
 mod mp4;
 mod ogg;
