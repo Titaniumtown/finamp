@@ -14,6 +14,8 @@ pub mod fades;
 pub mod growing;
 pub mod kernels;
 pub mod leveling;
+#[cfg(feature = "net")]
+pub mod net;
 pub mod output;
 pub mod player;
 pub mod store;

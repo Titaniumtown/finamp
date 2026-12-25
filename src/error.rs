@@ -21,6 +21,9 @@ pub enum ErrorKind {
     Damaged,
     /// The track cannot be moved about in.
     CannotSeek,
+    /// The server would not give the track to this user: signing in
+    /// again may help.
+    Denied,
     /// The audio output.
     Output,
     /// Anything else.

@@ -53,6 +53,10 @@ struct State {
     /// fetcher is alive.
     arrivals: u64,
     readers: usize,
+    /// Readers are not to wait: a read of bytes that are not there fails.
+    cut: bool,
+    /// Where the last read ended.
+    read_end: u64,
 }
 
 impl State {
@@ -108,6 +112,10 @@ struct Shared {
     entry: Unsealed,
     cache: Arc<Namespace>,
     key: String,
+    /// Whether the track goes into the cache once whole.
+    keep: bool,
+    /// Called when a reader starts to wait.
+    on_wait: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 impl Shared {
@@ -138,6 +146,18 @@ impl Drop for Shared {
 /// `cache` under `key` once it is whole. `len`: how long it will be, if
 /// that is known; it can be told later.
 pub fn grow(cache: &Arc<Namespace>, key: &str, len: Option<u64>) -> Result<(Filler, GrowingBytes), Error> {
+    grow_with(cache, key, len, true)
+}
+
+/// [`grow`], for a track that is only wanted while it plays when `keep`
+/// is false: it is read from the cache's directory as it arrives, and
+/// removed when the last of its ends goes.
+pub fn grow_with(
+    cache: &Arc<Namespace>,
+    key: &str,
+    len: Option<u64>,
+    keep: bool,
+) -> Result<(Filler, GrowingBytes), Error> {
     let entry = cache.begin(key)?;
     let shared = Arc::new(Shared {
         state: Mutex::new(State {
@@ -149,11 +169,15 @@ pub fn grow(cache: &Arc<Namespace>, key: &str, len: Option<u64>) -> Result<(Fill
             waiting: Vec::new(),
             arrivals: 0,
             readers: 1,
+            cut: false,
+            read_end: 0,
         }),
         changed: Condvar::new(),
         entry,
         cache: cache.clone(),
         key: key.to_string(),
+        keep,
+        on_wait: Mutex::new(None),
     });
     Ok((Filler { shared: shared.clone(), over: AtomicBool::new(false) }, GrowingBytes::new(shared, PATIENCE)))
 }
@@ -224,6 +248,56 @@ impl Filler {
         state.gap(at).or_else(|| state.gap(0))
     }
 
+    /// Has `call` called whenever a reader starts to wait for bytes, for
+    /// a fetcher that sleeps to be woken by.
+    pub fn on_wait(&self, call: impl Fn() + Send + Sync + 'static) {
+        *self.shared.on_wait.lock().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(call));
+    }
+
+    /// While `cut` is set, a read of bytes that are not there fails at
+    /// once, and so does one that is waiting: for when the rest of the
+    /// track is to come from somewhere else.
+    pub fn cut(&self, cut: bool) {
+        self.shared.state().cut = cut;
+        self.shared.changed.notify_all();
+    }
+
+    /// Where the last read by any reader ended.
+    pub fn read_end(&self) -> u64 {
+        self.shared.state().read_end
+    }
+
+    /// How many bytes from `offset` on are there.
+    pub fn ready(&self, offset: u64) -> u64 {
+        self.shared.state().ready(offset)
+    }
+
+    /// The track's length, once known.
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> Option<u64> {
+        self.shared.state().len
+    }
+
+    /// Whether every byte is there.
+    pub fn is_whole(&self) -> bool {
+        self.shared.state().complete()
+    }
+
+    /// Why no more will come, if the fetch failed.
+    pub fn failure(&self) -> Option<Error> {
+        self.shared.state().failed.clone()
+    }
+
+    /// Whether a reader is waiting for bytes.
+    pub fn awaited(&self) -> bool {
+        !self.shared.state().waiting.is_empty()
+    }
+
+    /// How many bytes are there in all.
+    pub fn have_bytes(&self) -> u64 {
+        self.shared.state().have.iter().map(|r| r.end - r.start).sum()
+    }
+
     /// The byte ranges that are there, in order.
     pub fn have(&self) -> Vec<Range<u64>> {
         self.shared.state().have.clone()
@@ -260,6 +334,12 @@ impl Filler {
             return false;
         }
         let len = state.len.unwrap_or(0);
+        if !self.shared.keep {
+            state.done = true;
+            drop(state);
+            self.shared.changed.notify_all();
+            return false;
+        }
         // Readers keep their hold on the file, whatever its name.
         state.sealed = self.shared.cache.seal(&self.shared.key, &self.shared.entry, len);
         state.done = true;
@@ -319,6 +399,42 @@ impl GrowingBytes {
     pub fn is_whole(&self) -> bool {
         self.shared.state().complete()
     }
+
+    /// Waits up to `timeout` for there to be something to read at
+    /// `offset`: bytes, the end, or a failure. Returns whether there is.
+    pub fn wait(&self, offset: u64, timeout: Duration) -> bool {
+        let mut state = self.shared.state();
+        let settled = |state: &State| {
+            state.ready(offset) > 0 || state.done || state.cut || state.len.is_some_and(|len| offset >= len)
+        };
+        if settled(&state) {
+            return true;
+        }
+        if !state.waiting.iter().any(|w| w.0 == self.id) {
+            state.waiting.push((self.id, offset));
+            if let Some(call) = self.shared.on_wait.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+                call();
+            }
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                // Still waiting: the fetcher is to keep coming here.
+                return false;
+            }
+            state = self.shared.changed.wait_timeout(state, left).unwrap_or_else(|p| p.into_inner()).0;
+            if settled(&state) {
+                state.waiting.retain(|w| w.0 != self.id);
+                return true;
+            }
+        }
+    }
+
+    /// Says that this reader no longer waits anywhere.
+    pub fn leave(&self) {
+        self.shared.state().waiting.retain(|w| w.0 != self.id);
+    }
 }
 
 impl Drop for GrowingBytes {
@@ -357,6 +473,11 @@ impl ByteSource for GrowingBytes {
                     None => Ok(0),
                 };
             }
+            if state.cut {
+                state.waiting.retain(|w| w.0 != self.id);
+                let error = Error::new(ErrorKind::Io, "the rest is to come from elsewhere");
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, error));
+            }
             if state.arrivals != seen {
                 seen = state.arrivals;
                 quiet_since = Instant::now();
@@ -369,6 +490,9 @@ impl ByteSource for GrowingBytes {
             }
             if !state.waiting.iter().any(|w| w.0 == self.id) {
                 state.waiting.push((self.id, offset));
+                if let Some(call) = self.shared.on_wait.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+                    call();
+                }
             }
             state = self
                 .shared
@@ -378,8 +502,9 @@ impl ByteSource for GrowingBytes {
                 .0;
         };
         state.waiting.retain(|w| w.0 != self.id);
-        drop(state);
         let want = ready.min(buf.len() as u64) as usize;
+        state.read_end = offset + want as u64;
+        drop(state);
         if want == 0 {
             return Ok(0);
         }
@@ -419,6 +544,8 @@ mod tests {
             waiting: Vec::new(),
             arrivals: 0,
             readers: 0,
+            cut: false,
+            read_end: 0,
         };
         assert_eq!(state.gap(0), Some(0..100));
         state.add(10..20);

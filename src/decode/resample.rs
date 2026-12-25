@@ -66,6 +66,11 @@ impl RateConverter {
         let low_unit = (from.min(to) / gcd) as usize;
         let low_rate = from.min(to) as usize;
         let blocks = low_rate.div_ceil(BLOCK_HZ).div_ceil(low_unit).max(1);
+        // An even number of frames: the converter lags by half a block,
+        // and says so in whole frames. With an odd block the half frame
+        // is lost, and the output comes late by it (8 kHz and 11.025 kHz
+        // sources did, by three frames at 48 kHz).
+        let blocks = if (blocks * unit) % 2 == 1 { blocks * 2 } else { blocks };
         let block = blocks * unit;
         // Several blocks at a time, about two thousand frames.
         let at_once = (2048 / block).max(1);

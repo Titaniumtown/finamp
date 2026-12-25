@@ -87,6 +87,11 @@ impl QueueItem {
         Self { id, open, analysis: None, tag: TrackTag::default(), level: LevelFacts::default() }
     }
 
+    /// A track that `open` makes a source for, however it does that.
+    pub fn source(id: u64, open: Opener) -> Self {
+        Self { id, open, analysis: None, tag: TrackTag::default(), level: LevelFacts::default() }
+    }
+
     pub fn with_analysis(mut self, analysis: Arc<TrackAnalysis>) -> Self {
         self.analysis = Some(analysis);
         self
