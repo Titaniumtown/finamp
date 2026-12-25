@@ -81,7 +81,8 @@ pub fn buffer(rate: u32, buffer_secs: f32, wake_below_secs: f32, engine: Thread)
         flush_boundary: AtomicU64::new(0),
         taken: AtomicU64::new(0),
         underrun_frames: AtomicU64::new(0),
-        finished: AtomicBool::new(false),
+        // Nothing to play yet: silence is no fault.
+        finished: AtomicBool::new(true),
         pending: AtomicBool::new(false),
         latency_frames: AtomicU64::new(0),
         pulls: AtomicU64::new(0),
@@ -112,6 +113,14 @@ impl Feed {
     /// Frames waiting to be played.
     pub fn level(&self) -> usize {
         (self.tx.buffer().capacity() - self.tx.slots()) / CHANNELS
+    }
+
+    /// Frames waiting that will be played: what is still to be dropped
+    /// after a [`Feed::flush`] does not count.
+    pub fn live_level(&self) -> usize {
+        let taken = self.shared.taken.load(Ordering::Acquire);
+        let boundary = self.shared.flush_boundary.load(Ordering::Acquire);
+        (self.fed.saturating_sub(taken.max(boundary)) / CHANNELS as u64) as usize
     }
 
     /// Adds audio. The caller checks [`Feed::room`] first; what does not
@@ -173,6 +182,9 @@ impl Feed {
 impl Shared {
     /// Says that audio is on its way, from outside the engine thread.
     pub(crate) fn expect_audio(&self) {
+        // Until the engine has taken the command in, silence is still
+        // what to expect.
+        self.pending.store(true, Ordering::Release);
         self.finished.store(false, Ordering::Release);
     }
 
@@ -544,8 +556,14 @@ mod tests {
     #[test]
     fn an_empty_buffer_gives_silence_and_is_counted() {
         let (mut feed, mut drain) = pair();
-        feed.push(&ramp(0, 100));
+        // Before anything is to be played, silence is no fault.
         let mut out = vec![9.0f32; 300 * CHANNELS];
+        drain.fill(&mut out);
+        assert!(out.iter().all(|&s| s == 0.0));
+        assert_eq!(feed.stats().underrun_frames, 0);
+        // With audio under way it is.
+        feed.set_finished(false);
+        feed.push(&ramp(0, 100));
         drain.fill(&mut out);
         assert_eq!(&out[..200], &ramp(0, 100)[..]);
         assert!(out[200..].iter().all(|&s| s == 0.0));

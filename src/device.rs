@@ -184,6 +184,8 @@ trait FromFloat: SizedSample + Send + 'static {
     /// Whether the type is the engine's own, so nothing needs converting.
     const IS_FLOAT: bool = false;
     fn from_float(s: f32) -> Self;
+    /// A whole run of samples at once.
+    fn from_floats(from: &[f32], to: &mut [Self]);
 }
 
 impl FromFloat for f32 {
@@ -192,13 +194,19 @@ impl FromFloat for f32 {
     fn from_float(s: f32) -> Self {
         s
     }
+    fn from_floats(from: &[f32], to: &mut [Self]) {
+        to.copy_from_slice(from);
+    }
 }
 
 impl FromFloat for i16 {
     const SILENCE: Self = 0;
     fn from_float(s: f32) -> Self {
         // Exact for audio that came from 16 bits.
-        (s * 32768.0).round().clamp(-32768.0, 32767.0) as i16
+        crate::kernels::plain::sample_i16(s)
+    }
+    fn from_floats(from: &[f32], to: &mut [Self]) {
+        crate::kernels::to_i16(from, to);
     }
 }
 
@@ -206,7 +214,10 @@ impl FromFloat for i32 {
     const SILENCE: Self = 0;
     fn from_float(s: f32) -> Self {
         // Exact for audio that came from up to 24 bits.
-        (f64::from(s) * 2_147_483_648.0).round().clamp(-2_147_483_648.0, 2_147_483_647.0) as i32
+        crate::kernels::plain::sample_i32(s)
+    }
+    fn from_floats(from: &[f32], to: &mut [Self]) {
+        crate::kernels::to_i32(from, to);
     }
 }
 
@@ -240,6 +251,10 @@ fn build<T: FromFloat>(
             let frames = piece.len() / channels;
             let stereo = &mut scratch[..frames * CHANNELS];
             drain.fill(stereo);
+            if channels == CHANNELS {
+                T::from_floats(stereo, piece);
+                continue;
+            }
             for (to, from) in piece.chunks_exact_mut(channels).zip(stereo.chunks_exact(CHANNELS)) {
                 if channels == 1 {
                     to[0] = T::from_float(0.5 * (from[0] + from[1]));

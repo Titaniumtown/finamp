@@ -214,12 +214,17 @@ pub struct Limiter {
     delay: Vec<f32>,
     widx: usize,
     lookahead: usize,
-    gain: f32,
+    /// In double precision: in single, the steps of the release become
+    /// too small to register a little short of 1, and the gain would stop
+    /// there for good instead of coming back to exactly 1.
+    gain: f64,
     attack: f32,
     release: f32,
     /// Lowest gain applied since the last call to [`Limiter::take_reduction_db`].
     min_gain: f32,
     passing: bool,
+    /// Room for one look-ahead of samples, for the quick path.
+    spare: Vec<f32>,
 }
 
 impl Limiter {
@@ -237,6 +242,7 @@ impl Limiter {
             release: 1.0 - (-1.0 / (rate as f32 * 0.15)).exp(),
             min_gain: 1.0,
             passing: false,
+            spare: vec![0.0; lookahead.max(1) * CHANNELS],
         }
     }
 
@@ -267,17 +273,55 @@ impl Limiter {
         if !self.enabled {
             return;
         }
+        if self.nothing_to_do(buf) {
+            self.delay_only(buf);
+        } else {
+            self.process_each(buf);
+        }
+    }
+
+    /// Whether this block needs no limiting at all: the gain is at rest
+    /// and nothing in the block, or still waiting in the look-ahead, is
+    /// over the ceiling. Every sample would then come out as it went in,
+    /// one look-ahead later. That is almost every block of ordinary
+    /// playback, and finding it out takes one pass for the largest sample.
+    fn nothing_to_do(&self, buf: &[f32]) -> bool {
+        let ceiling = if self.passing { 1.0 } else { self.ceiling };
+        self.gain == 1.0
+            && buf.len() % CHANNELS == 0
+            && buf.len() >= self.delay.len()
+            && crate::kernels::peak(buf) <= ceiling
+            && crate::kernels::peak(&self.delay) <= ceiling
+    }
+
+    /// The look-ahead delay and nothing else, by moving whole runs.
+    fn delay_only(&mut self, buf: &mut [f32]) {
+        let (held, n) = (self.delay.len(), buf.len());
+        // What is waiting, oldest first.
+        let oldest = self.widx * CHANNELS;
+        self.spare[..held - oldest].copy_from_slice(&self.delay[oldest..]);
+        self.spare[held - oldest..].copy_from_slice(&self.delay[..oldest]);
+        self.delay.copy_from_slice(&buf[n - held..]);
+        self.widx = 0;
+        buf.copy_within(..n - held, held);
+        buf[..held].copy_from_slice(&self.spare);
+    }
+
+    /// The limiter proper, a frame at a time.
+    fn process_each(&mut self, buf: &mut [f32]) {
         for frame in buf.chunks_exact_mut(CHANNELS) {
             let peak = frame.iter().fold(0.0f32, |m, s| m.max(s.abs()));
             let ceiling = if self.passing { 1.0 } else { self.ceiling };
             let want = if peak > ceiling { ceiling / peak } else { 1.0 };
+            let want = f64::from(want);
             let coeff = if want < self.gain { self.attack } else { self.release };
-            self.gain += (want - self.gain) * coeff;
+            self.gain += (want - self.gain) * f64::from(coeff);
             if want == 1.0 && self.gain > 0.999_99 {
                 // Fully released: from here on samples pass exactly as they are.
                 self.gain = 1.0;
             }
-            self.min_gain = self.min_gain.min(self.gain);
+            let gain = self.gain as f32;
+            self.min_gain = self.min_gain.min(gain);
             for (ch, s) in frame.iter_mut().enumerate() {
                 let i = self.widx * CHANNELS + ch;
                 let delayed = self.delay[i];
@@ -287,7 +331,7 @@ impl Limiter {
                 *s = if self.gain == 1.0 && self.passing {
                     delayed
                 } else {
-                    (delayed * self.gain).clamp(-self.ceiling, self.ceiling)
+                    (delayed * gain).clamp(-self.ceiling, self.ceiling)
                 };
             }
             self.widx = (self.widx + 1) % self.lookahead;
@@ -368,5 +412,106 @@ mod tests {
         g.process(&mut buf);
         assert!((buf[399] - 0.5).abs() < 1e-6);
         assert!(buf[0] > 0.99);
+    }
+
+    #[test]
+    fn the_limiter_comes_back_to_exact_pass_through() {
+        // One sample over full scale, then ordinary audio. Once the gain
+        // has recovered, what comes out is what went in, to the last bit,
+        // at every sample rate.
+        for rate in [44_100u32, 48_000, 96_000, 192_000] {
+            let mut limiter = Limiter::new(rate);
+            limiter.set_passing(true);
+            let mut audio = sine(440.0, rate, 6.0, 0.8);
+            audio[2_000] = 1.9;
+            let before = audio.clone();
+            for block in audio.chunks_mut(1024 * CHANNELS) {
+                limiter.process(block);
+            }
+            let delay = limiter.latency() * CHANNELS;
+            let from = 4 * rate as usize * CHANNELS;
+            assert!(
+                audio[from + delay..].iter().zip(&before[from..]).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "not back to exact pass-through four seconds after a peak at {rate} Hz"
+            );
+        }
+    }
+
+    #[test]
+    fn the_quick_path_changes_nothing() {
+        // Music with a loud stretch now and then, in blocks of all sizes,
+        // through the limiter as it is and through one made to take every
+        // frame the long way: the same to the last bit, in both modes.
+        let mut x = 12345u32;
+        let mut noise = move || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as f32 / u32::MAX as f32 - 0.5
+        };
+        let frames = 600_000;
+        let mut audio = Vec::with_capacity(frames * CHANNELS);
+        for i in 0..frames {
+            // Mostly well below the ceiling; every so often a burst over
+            // it, a single spike, or a sample that is not a number.
+            let loud = (i / 9_000) % 32 == 20 && (i % 9_000) < 700;
+            let amp = if loud { 2.6 } else { 1.2 };
+            let (mut l, mut r) = (noise() * amp, noise() * amp);
+            if i % 231_337 == 5 {
+                l = 1.7;
+            }
+            if i == 450_001 {
+                r = f32::NAN;
+            }
+            audio.push(l);
+            audio.push(r);
+        }
+        for passing in [false, true] {
+            for rate in [44_100u32, 48_000, 96_000] {
+                let (mut quick, mut slow) = (Limiter::new(rate), Limiter::new(rate));
+                quick.set_passing(passing);
+                slow.set_passing(passing);
+                let (mut a, mut b) = (audio.clone(), audio.clone());
+                let sizes = [1024usize, 1024, 1024, 37, 1024, 4096, 240, 239, 241, 1, 480, 1024, 3, 2048];
+                let (mut at, mut k, mut took_quick) = (0, 0, 0);
+                while at < frames {
+                    let n = sizes[k % sizes.len()].min(frames - at);
+                    k += 1;
+                    let range = at * CHANNELS..(at + n) * CHANNELS;
+                    took_quick += usize::from(quick.nothing_to_do(&a[range.clone()]));
+                    quick.process(&mut a[range.clone()]);
+                    slow.process_each(&mut b[range]);
+                    at += n;
+                }
+                assert!(took_quick > k / 5, "the quick path was taken {took_quick} times in {k}");
+                assert!(
+                    a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()),
+                    "passing {passing}, {rate} Hz: first difference at sample {:?}",
+                    a.iter().zip(&b).position(|(x, y)| x.to_bits() != y.to_bits())
+                );
+                assert_eq!(quick.take_reduction_db(), slow.take_reduction_db());
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "a timing, not a check: run with --ignored --nocapture"]
+    fn limiter_speed() {
+        let quiet = sine(440.0, 48_000, 60.0, 0.5);
+        for (name, long_way) in [("quick path", false), ("frame by frame", true)] {
+            let mut limiter = Limiter::new(48_000);
+            limiter.set_passing(true);
+            let mut audio = quiet.clone();
+            let begin = std::time::Instant::now();
+            for block in audio.chunks_mut(1024 * CHANNELS) {
+                if long_way {
+                    limiter.process_each(block);
+                } else {
+                    limiter.process(block);
+                }
+            }
+            let took = begin.elapsed().as_secs_f64();
+            println!("limiter, {name}: 60 s in {:.2} ms = {:.0}x real time", took * 1e3, 60.0 / took);
+        }
     }
 }

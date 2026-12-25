@@ -34,6 +34,8 @@ const UNKNOWN_FRAMES: u64 = u64::MAX / 4;
 /// the output buffer, and starts again when the source has this much ready.
 const HOLD_BELOW_SECS: f32 = 0.1;
 const RESUME_WITH_SECS: f32 = 1.0;
+/// After a jump, playback starts once the track has this much decoded.
+const START_WITH_SECS: f32 = 0.25;
 /// A hold shorter than this is not reported.
 const REPORT_HOLD_AFTER: Duration = Duration::from_millis(250);
 
@@ -717,6 +719,10 @@ impl Engine {
         if self.idle {
             self.feed.set_finished(true);
         }
+        if !self.starting {
+            // The command led to no jump: audio carries on as it was.
+            self.feed.set_pending(false);
+        }
         true
     }
 
@@ -862,9 +868,18 @@ impl Engine {
             }
             // A track that is behind: wait for it instead of stalling the
             // whole engine inside a read.
-            let need = if self.held_since.is_some() { (RESUME_WITH_SECS * rate) as u64 } else { 4 * BLOCK_FRAMES as u64 };
+            let need = if self.held_since.is_some() {
+                (RESUME_WITH_SECS * rate) as u64
+            } else if self.starting {
+                // Enough for the output not to run dry again right after
+                // the first block, while the decoder is still catching up.
+                (START_WITH_SECS * rate) as u64
+            } else {
+                4 * BLOCK_FRAMES as u64
+            };
             if self.mixer.starved(need) {
-                let running_dry = self.feed.level() < (HOLD_BELOW_SECS * rate) as usize;
+                // What a jump has left to be dropped is not there to play.
+                let running_dry = self.feed.live_level() < (HOLD_BELOW_SECS * rate) as usize;
                 if self.realtime && !self.starting && running_dry {
                     if self.held_since.is_none() {
                         self.held_since = Some(Instant::now());

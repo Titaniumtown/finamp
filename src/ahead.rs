@@ -243,6 +243,15 @@ impl PcmSource for DecodeAhead {
         self.settled = false;
         self.shared.seek_to.store(frame, Ordering::Release);
         self.shared.seek_gen.store(self.seek_gen, Ordering::Release);
+        // Everything in the buffer is from before the seek. Out with it
+        // now, not at the next read: the worker needs the room, and a
+        // caller that waits for enough to be decoded before it reads
+        // would otherwise wait for ever on a buffer full of old audio.
+        let old = self.rx.slots();
+        if let Ok(chunk) = self.rx.read_chunk(old) {
+            chunk.commit_all();
+            self.popped += old as u64;
+        }
         self.worker.unpark();
         self.pos = frame;
         true
@@ -438,6 +447,27 @@ mod tests {
         assert_eq!(read_frames(&mut source, 64).len(), 0);
         assert!(source.seek(5));
         assert_eq!(read_frames(&mut source, 1)[0], 5.0);
+    }
+
+    #[test]
+    fn after_a_seek_the_buffer_fills_again_without_being_read() {
+        // A caller may wait for enough to be decoded before it reads. The
+        // old audio must not sit in the buffer and keep the new out.
+        let mut source = counter(1_000_000);
+        read_frames(&mut source, 100);
+        let full_enough = |source: &DecodeAhead| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while source.buffered().is_some_and(|b| b < 20_000) {
+                assert!(std::time::Instant::now() < deadline, "only {:?} frames ready", source.buffered());
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        full_enough(&source);
+        for target in [500_000u64, 7, 900_000] {
+            assert!(source.seek(target));
+            full_enough(&source);
+            assert_eq!(read_frames(&mut source, 1)[0], target as f32);
+        }
     }
 
     #[test]
