@@ -28,6 +28,17 @@ lib.rustyamp_set_volume.argtypes = [ctypes.c_void_p, ctypes.c_float]
 lib.rustyamp_last_error.restype = ctypes.c_char_p
 lib.rustyamp_version.restype = ctypes.c_char_p
 lib.rustyamp_free_string.argtypes = [ctypes.c_void_p]
+lib.rustyamp_query.restype = ctypes.c_void_p
+lib.rustyamp_query.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+
+
+def query(handle, **fields):
+    answer = lib.rustyamp_query(handle, json.dumps(fields).encode())
+    if not answer:
+        return None
+    text = ctypes.string_at(answer)
+    lib.rustyamp_free_string(answer)
+    return json.loads(text)
 
 events, arrived = [], threading.Condition()
 
@@ -183,6 +194,26 @@ if session:
     quality = wait(lambda e: e["event"] == "quality" and e["id"] == 21)
     say(quality and quality["name"].startswith("opus"), f"under a limit, a lesser quality is asked for: {quality}")
     command(handle, op="ceiling", bits=None)
+
+    # The network: named, counted, and gone.
+    say(query(handle, q="nonsense") is None, "a question that does not exist is refused")
+    command(handle, op="network", id="wifi:check", online=True)
+    usage = query(handle, q="usage")
+    first = {n["id"]: n["bytes"] for n in usage["networks"]}
+    say(first.get("unnamed", 0) > 1_000_000 and usage["cache_bytes"] > 1_000_000, f"what was fetched is counted: {first}, {usage['cache_bytes']} bytes kept")
+    command(handle, op="network", id="wifi:check", online=False)
+    wait.seen = len(events)
+    command(handle, op="set_queue", items=[item(22, tracks[2])], index=0, position_ms=0)
+    time.sleep(3.0)
+    at = position(handle)
+    say(not any(e["event"] == "error" for e in events[wait.seen:]) and (at is None or at[1] < 0.2), f"without a connection a track waits and nothing fails: {at}")
+    command(handle, op="network", id="wifi:check", online=True)
+    quality = wait(lambda e: e["event"] == "quality" and e["id"] == 22, 10.0)
+    time.sleep(1.5)
+    at = position(handle)
+    say(quality and at and at[0] == 22 and at[1] > 0.5, f"and plays when there is one again: {at}")
+    named = {n["id"]: n["bytes"] for n in query(handle, q="usage")["networks"]}
+    say(named.get("wifi:check", 0) > 100_000, f"counted to the network's name: {named}")
 
 started = time.time()
 lib.rustyamp_free(handle)

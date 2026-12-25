@@ -19,7 +19,7 @@ pub mod jellyfin;
 pub mod meter;
 pub mod stream;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle, ThreadId};
 use std::time::Duration;
@@ -59,7 +59,57 @@ pub struct NetOptions {
     /// second, if the application kept that: the first track is then
     /// started at a quality to suit.
     pub told_bits_per_second: Option<f64>,
+    /// Where what is learnt of each network is kept from one run to the
+    /// next: its speed, and how much was fetched over it. See
+    /// [`Net::set_network`].
+    pub memory: Option<Arc<crate::store::Namespace>>,
 }
+
+/// What the application knows of the network the device is on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Network {
+    /// Something that names it, the same each time it is joined: the
+    /// name of the Wi-Fi network, "cellular", "ethernet". What each
+    /// carries is remembered under it, so that the first track on a
+    /// network met before starts in the quality that suits it.
+    pub id: Option<String>,
+    /// Whether there is a connection at all. Without one nothing is
+    /// asked of the server and nothing is given up on: fetches wait,
+    /// at no cost, and go on the moment this says so.
+    pub online: bool,
+    /// It is paid for by the byte.
+    pub metered: bool,
+    /// What it carries, in bits a second, if the application knows
+    /// better than what was measured last time.
+    pub told_bits_per_second: Option<f64>,
+}
+
+impl Default for Network {
+    fn default() -> Self {
+        Self { id: None, online: true, metered: false, told_bits_per_second: None }
+    }
+}
+
+/// What has been fetched over one network.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NetworkUse {
+    pub id: String,
+    /// Bytes fetched over it, in this run and those before.
+    pub bytes: u64,
+    /// What it carried when it was last measured.
+    pub bits_per_second: Option<f64>,
+}
+
+#[derive(Default)]
+struct Networks {
+    now: Network,
+    /// By id: bytes fetched, and the speed last measured.
+    known: std::collections::BTreeMap<String, (u64, Option<f64>)>,
+}
+
+/// What networks without a name are counted under.
+const UNNAMED: &str = "unnamed";
+const MEMORY_KEY: &str = "networks";
 
 impl Default for NetOptions {
     fn default() -> Self {
@@ -70,6 +120,7 @@ impl Default for NetOptions {
             quiet_timeout: Duration::from_secs(12),
             give_up: Duration::from_secs(45),
             told_bits_per_second: None,
+            memory: None,
         }
     }
 }
@@ -85,6 +136,12 @@ struct Inner {
     nudge: Notify,
     /// The fetches of files, which take turns: see `fetch.rs`.
     turns: Mutex<Vec<std::sync::Weak<fetch::Control>>>,
+    networks: Mutex<Networks>,
+    offline: AtomicBool,
+    metered: AtomicBool,
+    /// Bytes fetched over the network in use that are not yet in `networks`.
+    uncounted: AtomicU64,
+    online_again: Notify,
     serial: AtomicU64,
     since: std::time::Instant,
     stop: Mutex<Option<oneshot::Sender<()>>>,
@@ -121,6 +178,7 @@ impl Net {
         let (handle, client) = ready_rx
             .recv()
             .map_err(|_| Error::new(ErrorKind::Other, "the network thread did not start"))??;
+        let remembered = Networks { known: recall(options.memory.as_deref()), ..Networks::default() };
         Ok(Self(Arc::new(Inner {
             handle,
             client,
@@ -129,6 +187,11 @@ impl Net {
             ceiling: AtomicU64::new(0),
             nudge: Notify::new(),
             turns: Mutex::new(Vec::new()),
+            networks: Mutex::new(remembered),
+            offline: AtomicBool::new(false),
+            metered: AtomicBool::new(false),
+            uncounted: AtomicU64::new(0),
+            online_again: Notify::new(),
             serial: AtomicU64::new(1),
             since: std::time::Instant::now(),
             stop: Mutex::new(Some(stop_tx)),
@@ -184,9 +247,85 @@ impl Net {
     /// The device has moved to another network: what was measured of
     /// the old one is forgotten, and whatever waits to try again tries
     /// now. `told_bits_per_second`: what the new one carries, if known.
+    /// [`Net::set_network`] says more.
     pub fn network_changed(&self, told_bits_per_second: Option<f64>) {
+        self.settle();
         self.0.meter.reset(told_bits_per_second);
         self.nudge();
+    }
+
+    /// Says what network the device is on now: to be called whenever
+    /// that changes, and when the connection goes or comes back.
+    pub fn set_network(&self, network: Network) {
+        self.settle();
+        let (was_offline, same) = {
+            let mut networks = self.0.networks.lock().unwrap_or_else(|p| p.into_inner());
+            let same = networks.now.id == network.id && network.told_bits_per_second.is_none();
+            if !same {
+                // What it carried the last time, unless told otherwise.
+                let remembered = network.id.as_ref().and_then(|id| networks.known.get(id)).and_then(|known| known.1);
+                self.0.meter.reset(network.told_bits_per_second.or(remembered));
+            }
+            networks.now = network.clone();
+            (self.0.offline.swap(!network.online, Ordering::AcqRel), same)
+        };
+        self.0.metered.store(network.metered, Ordering::Release);
+        if network.online && (was_offline || !same) {
+            self.0.online_again.notify_waiters();
+            self.nudge();
+            self.turns_changed();
+        }
+        self.remember();
+    }
+
+    /// Whether there is a connection, as far as the application has said.
+    pub fn online(&self) -> bool {
+        !self.0.offline.load(Ordering::Acquire)
+    }
+
+    /// Whether the network in use is paid for by the byte.
+    pub fn metered(&self) -> bool {
+        self.0.metered.load(Ordering::Acquire)
+    }
+
+    /// Returns when there is a connection.
+    pub(crate) async fn wait_online(&self) {
+        loop {
+            let again = self.0.online_again.notified();
+            if self.online() {
+                return;
+            }
+            again.await;
+        }
+    }
+
+    /// Counts bytes fetched, for [`Net::usage`].
+    pub(crate) fn count(&self, bytes: usize) {
+        self.0.uncounted.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    fn settle(&self) {
+        self.0.settle();
+    }
+
+    /// How much has been fetched over each network, and what each
+    /// carried when last measured.
+    pub fn usage(&self) -> Vec<NetworkUse> {
+        self.settle();
+        let networks = self.0.networks.lock().unwrap_or_else(|p| p.into_inner());
+        networks
+            .known
+            .iter()
+            .map(|(id, &(bytes, bits_per_second))| NetworkUse { id: id.clone(), bytes, bits_per_second })
+            .collect()
+    }
+
+    /// Writes what is known of the networks to where it is kept. Done
+    /// whenever the network changes and when the network side ends; an
+    /// application may call it at other times, before it is put away
+    /// for instance.
+    pub fn remember(&self) {
+        self.0.remember();
     }
 
     /// Whatever waits before trying again tries now: for when the
@@ -200,8 +339,52 @@ impl Net {
     }
 }
 
+impl Inner {
+    /// Puts what has been fetched and measured to the network's name.
+    fn settle(&self) {
+        let mut networks = self.networks.lock().unwrap_or_else(|p| p.into_inner());
+        let id = networks.now.id.clone().unwrap_or_else(|| UNNAMED.to_string());
+        let bytes = self.uncounted.swap(0, Ordering::AcqRel);
+        // Only what was measured: a figure that was told is not learnt.
+        let measured = self.meter.speed().filter(|speed| speed.age.is_some()).map(|speed| speed.bits_per_second);
+        if bytes > 0 || measured.is_some() {
+            let known = networks.known.entry(id).or_insert((0, None));
+            known.0 += bytes;
+            known.1 = measured.or(known.1);
+        }
+    }
+
+    fn remember(&self) {
+        self.settle();
+        let Some(memory) = self.options.memory.as_ref() else { return };
+        let networks = self.networks.lock().unwrap_or_else(|p| p.into_inner());
+        let known: serde_json::Map<String, serde_json::Value> = networks
+            .known
+            .iter()
+            .map(|(id, (bytes, speed))| (id.clone(), serde_json::json!({"bytes": bytes, "bits_per_second": speed})))
+            .collect();
+        let text = serde_json::Value::Object(known).to_string();
+        // Nothing new is nothing to write: the disk is left asleep.
+        if memory.get(MEMORY_KEY).as_deref() != Some(text.as_bytes()) {
+            memory.put(MEMORY_KEY, text.as_bytes());
+        }
+    }
+}
+
+/// Reads back what [`Net::remember`] wrote.
+fn recall(memory: Option<&crate::store::Namespace>) -> std::collections::BTreeMap<String, (u64, Option<f64>)> {
+    let stored = memory.and_then(|memory| memory.get(MEMORY_KEY));
+    let parsed: Option<serde_json::Value> = stored.and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let Some(serde_json::Value::Object(known)) = parsed else { return Default::default() };
+    known
+        .into_iter()
+        .map(|(id, value)| (id, (value["bytes"].as_u64().unwrap_or(0), value["bits_per_second"].as_f64())))
+        .collect()
+}
+
 impl Drop for Inner {
     fn drop(&mut self) {
+        self.remember();
         if let Some(stop) = self.stop.lock().unwrap_or_else(|p| p.into_inner()).take() {
             let _ = stop.send(());
         }

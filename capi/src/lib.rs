@@ -10,6 +10,7 @@
 //! handle = rustyamp_new(config)          or NULL: rustyamp_last_error()
 //! rustyamp_set_listener(handle, fn)      events, each a string to free
 //! rustyamp_command(handle, command)      0, or -1: rustyamp_last_error()
+//! rustyamp_query(handle, question)       an answer to free, or NULL
 //! rustyamp_position(handle, &position)   1 if something is playing
 //! rustyamp_set_volume(handle, volume)
 //! rustyamp_free(handle)
@@ -29,10 +30,17 @@
 //! "position_ms": 0}`, `{"op": "set_upcoming", "items": […]}`,
 //! `{"op": "pause"}`, `{"op": "resume"}`, `{"op": "seek", "position_ms":
 //! 0}`, `{"op": "next"}`, `{"op": "stop"}`, `{"op": "ceiling", "bits":
-//! 128000}` (or null), `{"op": "network_changed", "bits": null}`,
+//! 128000}` (or null), `{"op": "network", "id": "wifi:home", "online":
+//! true, "metered": false, "bits": null}` (what the device is connected
+//! through: say so whenever it changes; without a connection fetches
+//! wait at no cost, and each network's speed is remembered under its id),
 //! `{"op": "fades", "mode": "sweet"|"crossfade"|"off",
 //! "max_fade_secs": 8, "crossfade_secs": 4}`, `{"op": "configure", …}`
 //! with the fields of the configuration that have to do with the server.
+//!
+//! Questions: `{"q": "usage"}` gives `{"networks": [{"id": "wifi:home",
+//! "bytes": 123, "bits_per_second": 4.1e6}], "link_bits_per_second":
+//! 4.1e6, "cache_bytes": 456}`.
 //!
 //! An item is `{"id": 7, "path": "/a/file.flac"}`, or `{"id": 7,
 //! "jellyfin": {"id": "…", "seconds": 201.3, "bits_per_second": 900000,
@@ -74,7 +82,7 @@ use rustyamp::analyzer::{AnalysisJob, Analyzer, AnalyzerEvent, Urgency};
 use rustyamp::fades::{FadeMode, FadeSettings};
 use rustyamp::net::jellyfin::{Jellyfin, JellyfinTrack, LADDER};
 use rustyamp::net::stream::{Delivery, StreamEvent, StreamOptions, StreamSpec, StreamTrack, Variant, Why};
-use rustyamp::net::{Net, NetOptions, Request};
+use rustyamp::net::{Net, NetOptions, Network, Request};
 use rustyamp::output::{ManualOutput, Output};
 use rustyamp::player::{Player, PlayerEvent, PlayerOptions, QueueItem};
 use rustyamp::store::{Namespace, Store};
@@ -157,6 +165,9 @@ pub struct Handle {
     study: Arc<Study>,
     studied: Option<JoinHandle<()>>,
     cache: Arc<Namespace>,
+    /// Where what is learnt of each network is kept.
+    memory: Arc<Namespace>,
+    network: Network,
     server: Option<Server>,
     ears: Arc<Ears>,
     events: Option<JoinHandle<()>>,
@@ -175,7 +186,7 @@ fn headers(value: &Value) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
-fn server(config: &Value) -> Result<Server, String> {
+fn server(config: &Value, memory: &Arc<Namespace>, network: &Network) -> Result<Server, String> {
     let jellyfin = config.get("jellyfin").filter(|j| j.is_object()).map(|j| Jellyfin {
         server: text(&j["server"]).unwrap_or_default(),
         token: text(&j["token"]).unwrap_or_default(),
@@ -188,11 +199,12 @@ fn server(config: &Value) -> Result<Server, String> {
     // among `headers`.
     let mut all = jellyfin.as_ref().filter(|j| !j.token.is_empty()).map(Jellyfin::headers).unwrap_or_default();
     all.extend(headers(&config["headers"]));
-    let mut options = NetOptions { headers: all, ..NetOptions::default() };
+    let mut options = NetOptions { headers: all, memory: Some(memory.clone()), ..NetOptions::default() };
     if let Some(agent) = text(&config["user_agent"]) {
         options.user_agent = agent;
     }
     let net = Net::new(options).map_err(|e| e.to_string())?;
+    net.set_network(network.clone());
     let ladder = match config["ladder"].as_array() {
         Some(rungs) => rungs.iter().filter_map(|r| r.as_u64()).map(|r| r as u32).collect(),
         None => LADDER.to_vec(),
@@ -281,17 +293,30 @@ impl Handle {
                 }
             })
             .map_err(|e| e.to_string())?;
+        let memory = Arc::new(store.namespace("net", 1, None));
+        let network = Network::default();
         let server = if config.get("jellyfin").is_some() || config.get("headers").is_some() {
-            Some(server(config)?)
+            Some(server(config, &memory, &network)?)
         } else {
             None
         };
-        Ok(Self { player, study, studied: Some(studied), cache, server, ears, events: Some(events), stopped })
+        Ok(Self {
+            player,
+            study,
+            studied: Some(studied),
+            cache,
+            memory,
+            network,
+            server,
+            ears,
+            events: Some(events),
+            stopped,
+        })
     }
 
     fn net(&mut self) -> Result<&Server, String> {
         if self.server.is_none() {
-            self.server = Some(server(&Value::Null)?);
+            self.server = Some(server(&Value::Null, &self.memory, &self.network)?);
         }
         Ok(self.server.as_ref().expect("just made"))
     }
@@ -363,6 +388,29 @@ impl Handle {
         Ok(item)
     }
 
+    /// Answers a question about the engine, as JSON.
+    fn query(&mut self, question: &Value) -> Result<Value, String> {
+        match question["q"].as_str().ok_or("a question without a q")? {
+            "usage" => {
+                let (networks, link) = match self.server.as_ref() {
+                    Some(server) => (server.net.usage(), server.net.meter().speed()),
+                    None => (Vec::new(), None),
+                };
+                let networks: Vec<Value> = networks
+                    .into_iter()
+                    .map(|n| json!({"id": n.id, "bytes": n.bytes, "bits_per_second": n.bits_per_second}))
+                    .collect();
+                let kept = self.cache.usage();
+                Ok(json!({
+                    "networks": networks,
+                    "link_bits_per_second": link.map(|speed| speed.bits_per_second),
+                    "cache_bytes": kept.bytes,
+                }))
+            }
+            other => Err(format!("no question called {other}")),
+        }
+    }
+
     fn items(&mut self, list: &Value) -> Result<Vec<QueueItem>, String> {
         list.as_array().ok_or("no items")?.iter().map(|item| self.item(item)).collect()
     }
@@ -400,7 +448,6 @@ impl Handle {
             "next" => self.player.next(),
             "stop" => self.player.stop(),
             "ceiling" => self.net()?.net.set_ceiling(command["bits"].as_u64().map(|b| b as u32)),
-            "network_changed" => self.net()?.net.network_changed(command["bits"].as_f64()),
             "fades" => {
                 let mut fades = FadeSettings::default();
                 match command["mode"].as_str() {
@@ -418,7 +465,18 @@ impl Handle {
                 }
                 self.player.set_fades(fades.sanitized());
             }
-            "configure" => self.server = Some(server(command)?),
+            "configure" => self.server = Some(server(command, &self.memory, &self.network)?),
+            "network" => {
+                self.network = Network {
+                    id: text(&command["id"]),
+                    online: command["online"].as_bool().unwrap_or(true),
+                    metered: command["metered"].as_bool().unwrap_or(false),
+                    told_bits_per_second: command["bits"].as_f64(),
+                };
+                if let Some(server) = self.server.as_ref() {
+                    server.net.set_network(self.network.clone());
+                }
+            }
             other => return Err(format!("no command called {other}")),
         }
         Ok(())
@@ -520,6 +578,33 @@ pub unsafe extern "C" fn rustyamp_command(handle: *mut Handle, command: *const c
         Err(_) => {
             fail("the command failed");
             -1
+        }
+    }
+}
+
+/// Asks the engine something, as JSON, and gives the answer as JSON: a
+/// string to hand back to [`rustyamp_free_string`]. Null if it could not
+/// be answered: see [`rustyamp_last_error`].
+///
+/// # Safety
+/// `handle` came from [`rustyamp_new`]; `question` ends in a zero byte.
+#[no_mangle]
+pub unsafe extern "C" fn rustyamp_query(handle: *mut Handle, question: *const c_char) -> *mut c_char {
+    // SAFETY: as the caller promises.
+    let Some(handle) = (unsafe { handle.as_mut() }) else {
+        fail("no engine");
+        return std::ptr::null_mut();
+    };
+    let done = catch_unwind(AssertUnwindSafe(|| parse(question).and_then(|question| handle.query(&question))));
+    match done {
+        Ok(Ok(answer)) => CString::new(answer.to_string()).map_or(std::ptr::null_mut(), CString::into_raw),
+        Ok(Err(message)) => {
+            fail(message);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            fail("the question failed");
+            std::ptr::null_mut()
         }
     }
 }

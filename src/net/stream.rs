@@ -401,6 +401,12 @@ impl ByteSource for Watched {
                 seen = bytes;
                 quiet_since = Instant::now();
             }
+            if !self.feed.online() {
+                // No connection: nothing is given up on, and no other
+                // quality would come any sooner.
+                quiet_since = Instant::now();
+                continue;
+            }
             if quiet_since.elapsed() >= self.patience {
                 let why = format!("no data for {:.0} s", quiet_since.elapsed().as_secs_f32());
                 return leave(&self.inner, io::ErrorKind::TimedOut, &why);

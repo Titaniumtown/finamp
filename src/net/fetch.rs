@@ -208,6 +208,11 @@ impl Feed {
     pub fn touch(&self) {
         self.control.touch(&self.net);
     }
+
+    /// Whether there is a connection to fetch over.
+    pub fn online(&self) -> bool {
+        self.net.online()
+    }
 }
 
 /// An orphaned fetch with this much of the file is finished for the
@@ -402,6 +407,19 @@ async fn ranged(net: Net, request: Request, filler: Arc<Filler>, control: Arc<Co
                 return;
             }
         }
+        if !net.online() {
+            // Nothing to be had: wait, at no cost, for word that there is.
+            body = None;
+            control.set_wanting(false, &net);
+            tokio::select! {
+                () = net.wait_online() => {}
+                () = control.wake.notified() => {}
+            }
+            // Time without a connection is not time the server took.
+            failures = 0;
+            progress = Instant::now();
+            continue;
+        }
         let at = body.as_ref().map(|b| b.next);
         // Going elsewhere costs a request: it pays when the reader would
         // wait longer for the fetch to get there on its own.
@@ -488,6 +506,7 @@ async fn ranged(net: Net, request: Request, filler: Arc<Filler>, control: Arc<Co
                 open.next += data.len() as u64;
                 control.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
                 net.meter().arrived(data.len());
+                net.count(data.len());
                 failures = 0;
                 progress = Instant::now();
             }
@@ -529,11 +548,19 @@ async fn ranged(net: Net, request: Request, filler: Arc<Filler>, control: Arc<Co
 
 async fn timed(net: Net, request: Request, filler: Arc<Filler>, control: Arc<Control>) {
     let _over = Over(&control, &net);
-    let started = Instant::now();
+    let mut started = Instant::now();
     let mut failures = 0u32;
     let begun = loop {
         if control.orphan.load(Ordering::Acquire) {
             return;
+        }
+        if !net.online() {
+            tokio::select! {
+                () = net.wait_online() => {}
+                () = control.wake.notified() => {}
+            }
+            started = Instant::now();
+            continue;
         }
         match begin(&net, &request, None, None, &control).await {
             Ok(begun) => break begun,
@@ -571,6 +598,7 @@ async fn timed(net: Net, request: Request, filler: Arc<Filler>, control: Arc<Con
                 body.next += data.len() as u64;
                 control.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
                 net.meter().arrived(data.len());
+                net.count(data.len());
             }
             Ok(None) => {
                 if begun.total.is_some_and(|total| body.next < total) {
@@ -690,6 +718,62 @@ mod tests {
         reader.join().unwrap();
         assert_eq!(read_all(first.reader(), 0).unwrap(), &one[..]);
         assert_eq!(read_all(second.reader(), 0).unwrap(), &two[..]);
+    }
+
+    #[test]
+    fn without_a_connection_nothing_is_asked_and_nothing_given_up() {
+        use crate::net::Network;
+        let rig = rig("offline");
+        let data = bytes(200_000);
+        rig.server.file("/a", data.clone());
+        rig.net.set_network(Network { online: false, ..Network::default() });
+        let feed = Feed::ranged(&rig.net, &rig.cache, "a", true, Request::get(rig.server.url("/a"))).unwrap();
+        let reader = feed.reader();
+        let reading = std::thread::spawn(move || read_all(reader, 0));
+        // Longer than a fetch keeps trying for when the server is silent.
+        std::thread::sleep(Duration::from_millis(4600));
+        assert_eq!(rig.server.hits().len(), 0, "the server was asked with no connection");
+        assert!(!feed.failed(), "the fetch was given up with no connection");
+        rig.net.set_network(Network::default());
+        assert_eq!(reading.join().unwrap().unwrap(), &data[..]);
+        assert_eq!(rig.server.hits().len(), 1);
+    }
+
+    #[test]
+    fn what_each_network_carries_and_costs_is_remembered() {
+        use crate::net::Network;
+        let dir = std::env::temp_dir().join(format!("rustyamp-fetch-networks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::new(dir);
+        let cache = Arc::new(store.namespace("audio", 1, None));
+        let memory = Arc::new(store.namespace("net", 1, None));
+        let server = Server::start();
+        let data = bytes(300_000);
+        server.file("/a", data.clone());
+        server.set_rate(150_000);
+        let named = |id: &str| Network { id: Some(id.to_string()), ..Network::default() };
+        {
+            let net = Net::new(NetOptions { memory: Some(memory.clone()), ..NetOptions::default() }).unwrap();
+            net.set_network(named("home"));
+            let feed = Feed::ranged(&net, &cache, "a", false, Request::get(server.url("/a"))).unwrap();
+            assert_eq!(read_all(feed.reader(), 0).unwrap(), &data[..]);
+            net.set_network(named("cellular"));
+            // Another network: what was measured of the last one does not count here.
+            assert!(net.meter().speed().is_none());
+            let usage = net.usage();
+            assert_eq!(usage.len(), 1, "{usage:?}");
+            assert_eq!((usage[0].id.as_str(), usage[0].bytes), ("home", 300_000));
+        }
+        // Another run: the network is known when it is met again.
+        let net = Net::new(NetOptions { memory: Some(memory), ..NetOptions::default() }).unwrap();
+        assert!(net.meter().speed().is_none());
+        net.set_network(named("home"));
+        let speed = net.meter().speed().expect("the speed remembered");
+        assert!(speed.age.is_none() && (0.8e6..1.6e6).contains(&speed.bits_per_second), "{speed:?}");
+        let feed = Feed::ranged(&net, &cache, "b", false, Request::get(server.url("/a"))).unwrap();
+        assert_eq!(read_all(feed.reader(), 0).unwrap(), &data[..]);
+        let usage = net.usage();
+        assert_eq!((usage[0].id.as_str(), usage[0].bytes), ("home", 600_000), "{usage:?}");
     }
 
     #[test]
