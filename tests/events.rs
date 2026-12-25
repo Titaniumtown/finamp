@@ -101,7 +101,7 @@ fn the_next_track_is_reported_when_it_is_heard_and_not_when_it_is_rendered() {
     let mut seen = Vec::new();
     assert_eq!(
         reported(&player, &mut seen, 2),
-        vec![PlayerEvent::Started { id: 1, index: 0 }, PlayerEvent::NowPlaying { id: 1, index: 0 }]
+        vec![PlayerEvent::NowPlaying { id: 1, index: 0 }, PlayerEvent::Started { id: 1, index: 0 }]
     );
     // Up to ten milliseconds before the join: still nothing.
     pull(&out, 11_520);
@@ -176,7 +176,7 @@ fn tracks_the_engine_had_rendered_ahead_are_not_reported_after_a_seek_back() {
 }
 
 #[test]
-fn a_skip_reports_what_it_ends_and_starts_at_once() {
+fn a_skip_reports_at_once_what_ends_and_what_to_show_and_the_start_when_it_is_heard() {
     let (player, out) = player();
     player.set_queue(vec![item(1, wav(96_000, 0, 1)), item(2, wav(96_000, 0, 2))], 0, 0);
     pull(&out, 4_800);
@@ -184,12 +184,12 @@ fn a_skip_reports_what_it_ends_and_starts_at_once() {
     reported(&player, &mut seen, 2);
     player.next();
     // Nothing more is pulled: the listener is at the skip.
+    settle();
     assert_eq!(
-        reported(&player, &mut seen, 5)[2..],
-        [
-            PlayerEvent::Ended { id: 1, index: 0 },
-            PlayerEvent::Started { id: 2, index: 1 },
-            PlayerEvent::NowPlaying { id: 2, index: 1 },
-        ]
+        reported(&player, &mut seen, 4)[2..],
+        [PlayerEvent::Ended { id: 1, index: 0 }, PlayerEvent::NowPlaying { id: 2, index: 1 }]
     );
+    // The end of the first track fades out, then the second is heard.
+    pull(&out, 960);
+    assert_eq!(reported(&player, &mut seen, 5)[4..], [PlayerEvent::Started { id: 2, index: 1 }]);
 }

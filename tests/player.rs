@@ -97,9 +97,11 @@ fn a_queue_plays_through_bit_for_bit() {
     }
     assert!(audio[(DELAY + 80_000) * 2..].iter().all(|&s| s == 0.0));
     let seen = events(&player);
+    // The first track is the one to show as soon as the queue is set;
+    // it has started when it is heard.
     let expected = [
-        PlayerEvent::Started { id: 7, index: 0 },
         PlayerEvent::NowPlaying { id: 7, index: 0 },
+        PlayerEvent::Started { id: 7, index: 0 },
         PlayerEvent::Ended { id: 7, index: 0 },
         PlayerEvent::Started { id: 8, index: 1 },
         PlayerEvent::NowPlaying { id: 8, index: 1 },

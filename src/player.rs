@@ -138,12 +138,17 @@ impl Default for PlayerOptions {
 /// the length of the output buffer earlier. After a seek or a skip, what
 /// the engine had rendered ahead is never heard: a track that had both
 /// started and ended in that stretch is not reported at all, and anything
-/// else from it is sent at once.
+/// else from it is sent at once. So is `NowPlaying` for the track the
+/// jump goes to, which is the one to show from then on; its `Started`
+/// follows when its audio is heard, which may be a while if its data
+/// is still on the way or there is no output.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlayerEvent {
     /// The track's first frame is heard.
     Started { id: u64, index: usize },
-    /// The track became the one to show as playing.
+    /// The track became the one to show as playing. During a transition
+    /// that is part-way through it; after a jump it is at once, before
+    /// `Started`.
     NowPlaying { id: u64, index: usize },
     Ended { id: u64, index: usize },
     /// The track could not be opened, or broke off part-way. Playback
@@ -599,14 +604,33 @@ impl Engine {
             return;
         }
         let (taken, heard) = self.taken_and_heard();
+        // Without counting what a jump dropped as heard: for telling
+        // whether the audio after the jump has begun.
+        let shared = self.feed.shared();
+        let really_taken = shared.taken_frames();
+        let really_heard = really_taken.saturating_sub(shared.latency_frames());
         let now = Instant::now();
 
         while let Some(first) = self.timed.front() {
+            // A track has started when its first frame has been heard,
+            // not when the one before it has: after a jump that may be a
+            // while, if its data is still on the way. A track that is
+            // over already (it could not be opened, say) has nothing to
+            // wait for.
+            let starting = matches!(first.event, PlayerEvent::Started { .. });
+            let over_already = || {
+                self.timed.iter().any(|t| {
+                    t.deck == first.deck && t.due <= first.due && matches!(t.event, PlayerEvent::Ended { .. })
+                })
+            };
+            let (need, taken, heard) =
+                if starting { (first.due + 1, really_taken, really_heard) } else { (first.due, taken, heard) };
+            let reached = heard >= need || (starting && over_already());
             // At the end of the queue the output takes nothing more, and
             // its own delay can only be waited out.
             let waited_out =
-                taken >= first.due && self.expected.is_some_and(|(due, at)| due == first.due && now >= at);
-            if heard < first.due && !waited_out {
+                taken >= need && self.expected.is_some_and(|(due, at)| due == first.due && now >= at);
+            if !reached && !waited_out {
                 break;
             }
             if let Some(timed) = self.timed.pop_front() {
@@ -637,7 +661,9 @@ impl Engine {
 
     /// After a jump: nothing the engine had rendered ahead will be heard.
     /// A track that started and ended in that stretch is not reported;
-    /// what else was waiting is sent now.
+    /// what else was waiting is sent now, the track to show included,
+    /// except that the track the jump goes to is said to have started
+    /// when it is heard.
     fn settle_reports(&mut self) {
         let started: Vec<u64> = self
             .timed
@@ -659,9 +685,19 @@ impl Engine {
             );
             !(about_playing && t.deck.is_some_and(|deck| unheard.contains(&deck)))
         });
-        for timed in self.timed.drain(..) {
-            let _ = self.events.send(timed.event);
+        let live = [self.current.as_ref().map(|l| l.deck), self.next.as_ref().map(|l| l.deck)];
+        let cut = self.cut_fed;
+        let mut waiting = VecDeque::new();
+        for mut timed in self.timed.drain(..) {
+            let starting = matches!(timed.event, PlayerEvent::Started { .. });
+            if starting && timed.deck.is_some() && live.contains(&timed.deck) {
+                timed.due = cut;
+                waiting.push_back(timed);
+            } else {
+                let _ = self.events.send(timed.event);
+            }
         }
+        self.timed = waiting;
         self.expected = None;
     }
 

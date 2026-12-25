@@ -216,12 +216,11 @@ fn main() -> Result<(), shared::Error> {
         // Look again soon while results are still to come.
         let patience = Duration::from_millis(if waiting > 0 { 50 } else { 1000 });
         match player.events().recv_timeout(patience) {
+            Ok(PlayerEvent::Started { index, .. }) if slow_kb.is_some() => {
+                eprintln!("first audio of {} after {:.2} s", name(index), started.elapsed().as_secs_f32());
+            }
             Ok(PlayerEvent::NowPlaying { index, .. }) => {
-                if slow_kb.is_some() {
-                    eprintln!("now playing {} after {:.2} s", name(index), started.elapsed().as_secs_f32());
-                } else {
-                    eprintln!("now playing {}", name(index));
-                }
+                eprintln!("now playing {}", name(index));
                 if let (Some(tail), true) = (options.tail, index == last && last > 0) {
                     stop_at = Some(Instant::now() + Duration::from_secs_f32(tail));
                 }

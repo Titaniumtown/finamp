@@ -73,6 +73,25 @@ impl Walk<'_> {
         self.read(from, &mut body).then_some(body)
     }
 
+    /// For a file that is still arriving: reads `from..to` from end to
+    /// end, so that it is fetched as one piece. The index of an MP4 file
+    /// is read by hopping about in it, here and then again by the
+    /// container reader, and each hop to a part that has not arrived is
+    /// a request of its own.
+    fn fetch_in_one_go(&mut self, mut from: u64, to: u64) {
+        if self.source.ready(from) >= to.saturating_sub(from) {
+            return;
+        }
+        let mut scratch = vec![0u8; 32 * 1024];
+        while from < to {
+            let want = scratch.len().min((to - from) as usize);
+            match self.source.read_at(from, &mut scratch[..want]) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => from += n as u64,
+            }
+        }
+    }
+
     /// Goes through the boxes in `from..to`, whose parents are `path`.
     fn boxes(&mut self, mut from: u64, to: u64, path: &mut Vec<[u8; 4]>) {
         while from + 8 <= to && self.boxes_left > 0 {
@@ -115,6 +134,9 @@ impl Walk<'_> {
             _ => false,
         };
         if container && path.len() < MAX_DEPTH {
+            if kind == b"moov" {
+                self.fetch_in_one_go(body, end);
+            }
             if kind == b"trak" {
                 self.tracks.push(Track::default());
             }
@@ -234,6 +256,53 @@ fn parse_smpb(text: &str) -> Option<(u64, u64)> {
     (frames > 0).then_some((lead, frames))
 }
 
+/// Where the audio of an MP4 file is, when it comes before the file's
+/// index: the bytes of the `mdat` box, from and to. `None` for other
+/// files, and for MP4 files with the index first.
+pub fn audio_before_index(source: &mut dyn ByteSource) -> Option<(u64, u64)> {
+    let len = source.len()?;
+    let mut at = 0u64;
+    let mut header = [0u8; 16];
+    let mut read = |at: u64, buf: &mut [u8]| {
+        let mut done = 0;
+        while done < buf.len() {
+            match source.read_at(at + done as u64, &mut buf[done..]) {
+                Ok(0) | Err(_) => return false,
+                Ok(n) => done += n,
+            }
+        }
+        true
+    };
+    for n in 0..64 {
+        if at + 8 > len || !read(at, &mut header[..8]) {
+            return None;
+        }
+        let kind = [header[4], header[5], header[6], header[7]];
+        if n == 0 && &kind != b"ftyp" {
+            return None;
+        }
+        let (body, end) = match be32(&header) {
+            0 => (at + 8, len),
+            1 => {
+                if !read(at + 8, &mut header[8..]) {
+                    return None;
+                }
+                (at + 16, at.checked_add(be64(&header[8..]))?)
+            }
+            size => (at + 8, at + u64::from(size)),
+        };
+        if end < body || end > len {
+            return None;
+        }
+        match &kind {
+            b"moov" | b"moof" => return None,
+            b"mdat" => return (end < len).then_some((body, end)),
+            _ => at = end,
+        }
+    }
+    None
+}
+
 /// Looks for gapless information in an MP4 file. Returns `None` for other
 /// files and for MP4 files that say nothing.
 pub fn gapless(source: &mut dyn ByteSource) -> Option<Gapless> {
@@ -283,6 +352,25 @@ mod tests {
         v.extend_from_slice(kind);
         v.extend_from_slice(body);
         v
+    }
+
+    #[test]
+    fn audio_ahead_of_the_index_is_found_and_audio_behind_it_is_not() {
+        let whole = |parts: &[Vec<u8>]| MemoryBytes(parts.concat().into());
+        let (ftyp, free, mdat, moov) =
+            (boxed(b"ftyp", b"M4A "), boxed(b"free", &[]), boxed(b"mdat", &[7; 100]), boxed(b"moov", &[0; 40]));
+        let mut index_last = whole(&[ftyp.clone(), free.clone(), mdat.clone(), moov.clone()]);
+        // From behind the audio box's own header to its end.
+        assert_eq!(audio_before_index(&mut index_last), Some((12 + 8 + 8, 12 + 8 + 108)));
+        let mut index_first = whole(&[ftyp.clone(), moov.clone(), mdat.clone()]);
+        assert_eq!(audio_before_index(&mut index_first), None);
+        // No index behind the audio: nothing to get to by passing over it.
+        let mut no_index = whole(&[ftyp.clone(), mdat.clone()]);
+        assert_eq!(audio_before_index(&mut no_index), None);
+        let mut fragments = whole(&[ftyp, boxed(b"moof", &[0; 16]), mdat]);
+        assert_eq!(audio_before_index(&mut fragments), None);
+        let mut other = MemoryBytes(b"OggS and so on, nothing like it".to_vec().into());
+        assert_eq!(audio_before_index(&mut other), None);
     }
 
     fn header(timescale: u32) -> Vec<u8> {

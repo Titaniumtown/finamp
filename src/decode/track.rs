@@ -13,7 +13,8 @@ use symphonia::core::packet::Packet;
 use symphonia::core::units::Timestamp;
 
 use super::downmix::Downmix;
-use super::input::{ByteSource, Cursor, FileBytes, SharedBytes};
+use super::input::{ByteSource, Cursor, FileBytes, SharedBytes, Skim};
+use std::sync::Arc;
 #[cfg(feature = "opus")]
 use super::opus;
 use super::tags::Tags;
@@ -138,20 +139,38 @@ impl TrackDecoder {
         extension: Option<&str>,
         to_the_end: bool,
     ) -> Result<Box<dyn FormatReader>, DecodeError> {
-        let source = Box::new(bytes.clone());
-        let cursor = if to_the_end { Cursor::for_probing(source) } else { Cursor::without_length(source) };
-        let stream = MediaSourceStream::new(Box::new(cursor), Default::default());
-        let mut hint = Hint::new();
-        if let Some(ext) = extension {
-            hint.with_extension(ext);
-        }
-        symphonia::default::get_probe()
-            .probe(&hint, stream, FormatOptions::default(), MetadataOptions::default())
-            .map_err(|e| match e {
-                // Bytes that could not be fetched say nothing about the format.
-                SymError::IoError(e) if e.kind() != std::io::ErrorKind::UnexpectedEof => DecodeError::Io(e),
-                e => DecodeError::Unsupported(e.to_string()),
-            })
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        // The audio of an MP4 file with its index at the end is only
+        // passed over while the file is opened (see `Skim`).
+        let skim = if to_the_end { super::mp4::audio_before_index(&mut bytes.clone()) } else { None };
+        let (over, used) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let probe = |skim: Option<(u64, u64)>| {
+            let source = Box::new(bytes.clone());
+            let mut cursor = if to_the_end { Cursor::for_probing(source) } else { Cursor::without_length(source) };
+            if let Some((from, to)) = skim {
+                cursor = cursor.skimming(Skim { from, to, over: over.clone(), used: used.clone() });
+            }
+            let stream = MediaSourceStream::new(Box::new(cursor), Default::default());
+            let mut hint = Hint::new();
+            if let Some(ext) = extension {
+                hint.with_extension(ext);
+            }
+            symphonia::default::get_probe()
+                .probe(&hint, stream, FormatOptions::default(), MetadataOptions::default())
+                .map_err(|e| match e {
+                    // Bytes that could not be fetched say nothing about the format.
+                    SymError::IoError(e) if e.kind() != std::io::ErrorKind::UnexpectedEof => DecodeError::Io(e),
+                    e => DecodeError::Unsupported(e.to_string()),
+                })
+        };
+        let format = probe(skim);
+        over.store(true, Relaxed);
+        // The MP4 reader starts over from the top once it has the index,
+        // and keeps nothing of what it passed over. Nothing else is
+        // expected to open such a file; if something did, or the reader
+        // gave up, it is done again the plain way.
+        let plain = !used.load(Relaxed) || format.as_ref().is_ok_and(|f| f.format_info().short_name == "isomp4");
+        if plain { format } else { probe(None) }
     }
 
     fn open_inner(mut source: Box<dyn ByteSource>, extension: Option<&str>) -> Result<Self, DecodeError> {

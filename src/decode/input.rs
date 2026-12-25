@@ -131,6 +131,24 @@ pub(crate) struct Cursor {
     shy: std::sync::atomic::AtomicBool,
     /// Every question about the length is.
     hidden: bool,
+    skim: Option<Skim>,
+}
+
+/// A stretch of the file a container reader only passes over on its way
+/// to what is behind it: the audio of an MP4 file whose index is at the
+/// end. The reader "skips" it by reading the last 64 kB of it, which for
+/// a file that is still arriving is a request for audio that is not
+/// wanted yet. While skimming, reads in the stretch that would have to
+/// wait are answered with zeros instead.
+pub(crate) struct Skim {
+    pub from: u64,
+    pub to: u64,
+    /// Set when the skimming is over: when the reader, having passed
+    /// over the stretch, goes back to before it to start for real; or
+    /// by whoever made the cursor.
+    pub over: Arc<std::sync::atomic::AtomicBool>,
+    /// Set when zeros were handed out.
+    pub used: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Tags at the very end of a file (ID3v1, APE) are within this of it.
@@ -141,7 +159,7 @@ impl Cursor {
     /// this plays the file from its start like any other, but does not
     /// go to its end to see how long the track is, and cannot seek.
     pub fn without_length(source: Box<dyn ByteSource>) -> Self {
-        Self { source, at: 0, shy: std::sync::atomic::AtomicBool::new(false), hidden: true }
+        Self { source, at: 0, shy: std::sync::atomic::AtomicBool::new(false), hidden: true, skim: None }
     }
 
     /// For handing to the format probe. The probe's first act, when it
@@ -156,12 +174,27 @@ impl Cursor {
             let tail = len.min(TAIL_TAGS);
             source.ready(len - tail) < tail
         });
-        Self { source, at: 0, shy: std::sync::atomic::AtomicBool::new(end_missing), hidden: false }
+        Self { source, at: 0, shy: std::sync::atomic::AtomicBool::new(end_missing), hidden: false, skim: None }
+    }
+
+    pub fn skimming(mut self, skim: Skim) -> Self {
+        self.skim = Some(skim);
+        self
     }
 }
 
 impl Read for Cursor {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if let Some(skim) = self.skim.as_ref().filter(|s| !s.over.load(Relaxed)) {
+            if self.at >= skim.from && self.at < skim.to && self.source.ready(self.at) == 0 {
+                let n = buf.len().min((skim.to - self.at) as usize);
+                buf[..n].fill(0);
+                self.at += n as u64;
+                skim.used.store(true, Relaxed);
+                return Ok(n);
+            }
+        }
         let n = self.source.read_at(self.at, buf)?;
         self.at += n as u64;
         Ok(n)
@@ -180,6 +213,12 @@ impl Seek for Cursor {
         };
         let target =
             target.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "seek out of range"))?;
+        if let Some(skim) = self.skim.as_ref() {
+            use std::sync::atomic::Ordering::Relaxed;
+            if target < skim.from && skim.used.load(Relaxed) {
+                skim.over.store(true, Relaxed);
+            }
+        }
         if target != self.at {
             self.at = target;
             self.source.expect(target);
