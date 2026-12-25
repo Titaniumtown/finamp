@@ -276,7 +276,8 @@ fn skipping_in_the_middle_of_a_transition_goes_to_the_incoming_track() {
     let (player, out) = crossfading_pair();
     let mut skipped = false;
     let played = play_out(&player, &out, 30.0, |frames| {
-        if !skipped && frames >= 120_000 {
+        // 2.3 s in: the first track is still the one shown.
+        if !skipped && frames >= 110_400 {
             skipped = true;
             player.next();
         }
@@ -395,4 +396,53 @@ fn commands_in_a_hurry_leave_the_player_in_order() {
     assert_eq!(last_ended, Some(5), "{:?}", played.events);
     assert!(peak(&played.audio) <= LEVEL * 1.5, "peak {}: {}", peak(&played.audio), outline(&played.audio));
     assert!(!played.events.iter().any(|e| matches!(e, PlayerEvent::TrackError { .. })));
+}
+
+fn ended(played: &Played) -> Vec<u64> {
+    played.events.iter().filter_map(|e| if let PlayerEvent::Ended { id, .. } = e { Some(*id) } else { None }).collect()
+}
+
+#[test]
+fn starting_the_playing_track_again_keeps_the_queue_in_order() {
+    // Asked for while the next track is already coming in: both are cut,
+    // the first starts over, and the three then play in order.
+    let (player, out) = player(FadeMode::Crossfade, 1.0);
+    let queue = vec![track(1, 144_000, 144_000, MARK), track(2, 144_000, 144_000, MARK), track(3, 144_000, 144_000, MARK)];
+    player.set_queue(queue, 0, 0);
+    let mut again = false;
+    let played = play_out(&player, &out, 30.0, |frames| {
+        if !again && frames >= 110_400 {
+            again = true;
+            player.jump(0);
+        }
+    });
+    assert!(again);
+    let ended = ended(&played);
+    assert_eq!(ended[ended.len() - 3..], [1, 2, 3], "{:?}", played.events);
+    assert!(ended.len() <= 5 && ended.iter().filter(|id| **id == 3).count() == 1, "{:?}", played.events);
+    let frames = sounding(&played.audio);
+    let whole = 110_400 + 3 * 144_000 - 2 * 48_000;
+    assert!((whole - 3_000..=whole + LATE).contains(&frames), "{frames} frames sounded");
+}
+
+#[test]
+fn skipping_while_the_last_track_fades_in_ends_the_queue() {
+    let (player, out) = crossfading_pair();
+    let mut skipped = false;
+    let played = play_out(&player, &out, 30.0, |frames| {
+        // 2.9 s in: the second, last track is the one shown.
+        if !skipped && frames >= 139_200 {
+            skipped = true;
+            assert_eq!(player.position().map(|p| p.id), Some(2));
+            player.next();
+        }
+    });
+    assert!(skipped);
+    // Both were sounding and both are reported as over, once.
+    let mut ended = ended(&played);
+    ended.sort_unstable();
+    assert_eq!(ended, [1, 2], "{:?}", played.events);
+    assert_eq!(played.events.iter().filter(|e| **e == PlayerEvent::QueueEnded).count(), 1);
+    let frames = sounding(&played.audio);
+    assert!((139_200..=139_200 + LATE).contains(&frames), "{frames} frames sounded");
 }

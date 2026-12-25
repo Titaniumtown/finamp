@@ -78,6 +78,40 @@ impl ByteSource for MemoryBytes {
     }
 }
 
+/// A byte source that can be handed to more than one reader, one after
+/// the other: for starting a file over with a fresh reader.
+#[derive(Clone)]
+pub(crate) struct SharedBytes(Arc<std::sync::Mutex<Box<dyn ByteSource>>>);
+
+impl SharedBytes {
+    pub fn new(source: Box<dyn ByteSource>) -> Self {
+        Self(Arc::new(std::sync::Mutex::new(source)))
+    }
+}
+
+impl ByteSource for SharedBytes {
+    fn len(&self) -> Option<u64> {
+        self.0.lock().ok().and_then(|s| s.len())
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        match self.0.lock() {
+            Ok(mut s) => s.read_at(offset, buf),
+            Err(_) => Err(io::Error::other("the byte source failed earlier")),
+        }
+    }
+
+    fn ready(&self, offset: u64) -> u64 {
+        self.0.lock().map_or(0, |s| s.ready(offset))
+    }
+
+    fn expect(&mut self, offset: u64) {
+        if let Ok(mut s) = self.0.lock() {
+            s.expect(offset);
+        }
+    }
+}
+
 /// A [`ByteSource`] with a cursor, as the container readers want it.
 pub(crate) struct Cursor {
     source: Box<dyn ByteSource>,

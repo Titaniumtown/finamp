@@ -13,7 +13,7 @@ use symphonia::core::packet::Packet;
 use symphonia::core::units::Timestamp;
 
 use super::downmix::Downmix;
-use super::input::{ByteSource, Cursor, FileBytes};
+use super::input::{ByteSource, Cursor, FileBytes, SharedBytes};
 #[cfg(feature = "opus")]
 use super::opus;
 use super::tags::Tags;
@@ -63,6 +63,18 @@ pub struct TrackDecoder {
     /// Whether the container's clock counts frames. If it is coarser, a
     /// seek cannot be placed by the clock.
     exact_clock: bool,
+    /// The file's own timing cannot be trusted (see `ogg.rs`): the reader
+    /// cannot seek in it, and positions are found by counting frames from
+    /// the start with a fresh reader.
+    loose: bool,
+    /// The stated length is the reader's estimate (see `mp3.rs`): it is
+    /// not used to cut anything off or to refuse a seek.
+    length_guessed: bool,
+    /// Prints every packet to the error output: for finding out what is
+    /// odd about a file. Turned on by setting RUSTYAMP_DECODE_TRACE.
+    trace: bool,
+    bytes: SharedBytes,
+    extension: Option<String>,
     /// How far before a seek target decoding restarts. Lossy codecs carry
     /// state from one packet to the next, and need a while before their
     /// output is what playing through would have given.
@@ -102,16 +114,24 @@ impl TrackDecoder {
             .unwrap_or_else(|_| Err(DecodeError::Unsupported("the file could not be read".into())))
     }
 
-    fn open_inner(mut source: Box<dyn ByteSource>, extension: Option<&str>) -> Result<Self, DecodeError> {
-        let mp4 = super::mp4::gapless(source.as_mut());
-        let stream = MediaSourceStream::new(Box::new(Cursor::new(source)), Default::default());
+    /// A container reader at the start of the file.
+    fn reader(bytes: &SharedBytes, extension: Option<&str>) -> Result<Box<dyn FormatReader>, DecodeError> {
+        let stream = MediaSourceStream::new(Box::new(Cursor::new(Box::new(bytes.clone()))), Default::default());
         let mut hint = Hint::new();
         if let Some(ext) = extension {
             hint.with_extension(ext);
         }
-        let mut format = symphonia::default::get_probe()
+        symphonia::default::get_probe()
             .probe(&hint, stream, FormatOptions::default(), MetadataOptions::default())
-            .map_err(|e| DecodeError::Unsupported(e.to_string()))?;
+            .map_err(|e| DecodeError::Unsupported(e.to_string()))
+    }
+
+    fn open_inner(mut source: Box<dyn ByteSource>, extension: Option<&str>) -> Result<Self, DecodeError> {
+        let mp4 = super::mp4::gapless(source.as_mut());
+        let loose = super::ogg::loose_positions(source.as_mut());
+        let mp3_guess = super::mp3::length_is_a_guess(source.as_mut());
+        let bytes = SharedBytes::new(source);
+        let mut format = Self::reader(&bytes, extension)?;
         let unsupported = |m: &str| DecodeError::Unsupported(m.into());
         let track = format.default_track(TrackType::Audio).ok_or_else(|| unsupported("no audio track"))?;
         let params = track
@@ -132,7 +152,8 @@ impl TrackDecoder {
         }
         let track_id = track.id;
         #[allow(unused_mut)]
-        let mut frames = track.num_frames;
+        // A file stored in fragments gives its tracks a length of zero.
+        let mut frames = track.num_frames.filter(|n| *n > 0);
         #[cfg(feature = "opus")]
         let delay = track.delay.map(u64::from);
         let channels = params.channels.as_ref().map_or(0, |c| c.count());
@@ -195,6 +216,7 @@ impl TrackDecoder {
             };
             cut_end = g.frames.is_some();
         }
+        let is_mp3 = name == "mp3";
         let lossless = name.starts_with("pcm") || matches!(name.as_str(), "flac" | "alac" | "wavpack");
         let run_up = if lossless { 0 } else { u64::from(rate) };
         let tags = Tags::read(format.as_mut(), track_id);
@@ -210,6 +232,11 @@ impl TrackDecoder {
             cut_end,
             skip: lead,
             exact_clock: ticks_per_second == (u64::from(rate), 1),
+            loose,
+            length_guessed: mp3_guess && is_mp3,
+            trace: std::env::var_os("RUSTYAMP_DECODE_TRACE").is_some(),
+            bytes,
+            extension: extension.map(str::to_string),
             run_up,
             block: Vec::new(),
             scratch: Vec::new(),
@@ -289,7 +316,7 @@ impl TrackDecoder {
         let Some(first) = self.first else {
             return Ok(());
         };
-        if self.info.frames.is_some_and(|total| frame >= total) {
+        if !self.length_guessed && self.info.frames.is_some_and(|total| frame >= total) {
             // At or past the end there is nothing to decode.
             self.pos = self.info.frames.unwrap_or(frame);
             self.block.clear();
@@ -303,6 +330,26 @@ impl TrackDecoder {
         // coarser than a frame (WebM counts milliseconds, and its reader
         // does not always land before the target), at the cost of decoding
         // everything up to the target.
+        if self.loose {
+            // Start over and count.
+            let format = Self::reader(&self.bytes, self.extension.as_deref())?;
+            if format.default_track(TrackType::Audio).map(|t| t.id) != Some(self.track_id) {
+                return Err(DecodeError::Unsupported("the file changed".into()));
+            }
+            self.format = format;
+            match &mut self.codec {
+                Codec::Symphonia(d) => d.reset(),
+                #[cfg(feature = "opus")]
+                Codec::Opus(d) => d.reset(),
+            }
+            self.pos = frame;
+            self.block.clear();
+            self.held = false;
+            self.landing = false;
+            self.skip = self.lead + frame;
+            self.ended = false;
+            return Ok(());
+        }
         let from_start = frame <= self.run_up || !self.exact_clock;
         let origin = first.saturating_add(self.ticks(self.lead));
         let ts = if from_start { first } else { origin + self.ticks(frame - self.run_up) };
@@ -354,17 +401,65 @@ impl TrackDecoder {
     }
 
     /// Decodes packets until one gives audio. Returns false at the end.
+    /// Undoes an end trim on a packet that lies wholly before the stated
+    /// end of the track. Padding is only ever at the end; a reader that
+    /// reports it earlier has been misled by the file. Ogg files exist
+    /// whose pages are marked as finishing no packet when they finish
+    /// several, and each such page would otherwise be dropped whole.
+    fn distrust_early_end_trim(&mut self, packet: &mut Packet) {
+        let trim = packet.trim_end.get();
+        let (Some(total), Some(first)) = (self.info.frames, self.first) else { return };
+        if trim == 0 {
+            return;
+        }
+        let whole_end = packet
+            .pts
+            .get()
+            .saturating_add(packet.trim_start.get() as i64)
+            .saturating_add(packet.dur.get() as i64)
+            .saturating_add(trim as i64);
+        let origin = first.saturating_add(self.ticks(self.lead));
+        if self.length_guessed {
+            packet.dur = (packet.dur.get().saturating_add(trim)).into();
+            packet.trim_end = 0u64.into();
+        } else if self.frames_of(whole_end.saturating_sub(origin)) <= total as i64 {
+            packet.dur = (packet.dur.get().saturating_add(trim)).into();
+            packet.trim_end = 0u64.into();
+            // Its timing is not to be relied on for seeking either.
+            self.loose = true;
+        }
+    }
+
     fn fill(&mut self) -> bool {
         loop {
             let packet = match self.format.next_packet() {
                 Ok(Some(p)) => p,
-                Ok(None) | Err(_) => return false,
+                Ok(None) => return false,
+                Err(e) => {
+                    if self.trace {
+                        eprintln!("reader: {e}");
+                    }
+                    return false;
+                }
             };
             if packet.track_id != self.track_id {
                 continue;
             }
+            let mut packet = packet;
+            self.distrust_early_end_trim(&mut packet);
             self.decode(&packet);
             let frames = self.block.len() / CHANNELS;
+            if self.trace {
+                eprintln!(
+                    "packet: time {} length {} trim {}+{} bytes {} gave {} frames",
+                    packet.pts.get(),
+                    packet.dur.get(),
+                    packet.trim_start.get(),
+                    packet.trim_end.get(),
+                    packet.data.len(),
+                    frames
+                );
+            }
             // Where the first frame that survived trimming sits.
             let start_ticks = packet.pts.get().saturating_add(packet.trim_start.get() as i64);
             let first = *self.first.get_or_insert(start_ticks);

@@ -364,7 +364,19 @@ impl Drop for Player {
 }
 
 /// A track handed to the mixer.
+/// A deck the mixer may still report on: which track it was playing.
+#[derive(Clone, Copy)]
+struct DeckNote {
+    deck: u64,
+    index: usize,
+    id: u64,
+    /// The queue it belongs to; a new queue makes the index meaningless.
+    queue: u64,
+}
+
 struct Lined {
+    /// The name this deck goes by in the mixer; never used twice.
+    deck: u64,
     index: usize,
     probe: AheadProbe,
     /// Decoding bursts already added to the statistics.
@@ -391,6 +403,8 @@ struct Engine {
     /// Changes whenever the queue is replaced, so mixer events from an old
     /// queue are not mistaken for the new one's.
     generation: u64,
+    decks: Vec<DeckNote>,
+    deck_serial: u64,
     current: Option<Lined>,
     next: Option<Lined>,
     last_ended: Option<usize>,
@@ -438,6 +452,8 @@ impl Engine {
             queue: Vec::new(),
             queue_is_albums: false,
             generation: 0,
+            decks: Vec::new(),
+            deck_serial: 0,
             current: None,
             next: None,
             last_ended: None,
@@ -463,13 +479,10 @@ impl Engine {
         let _ = self.events.send(event);
     }
 
-    fn mixer_id(&self, index: usize) -> u64 {
-        (self.generation << 32) | index as u64
-    }
 
     /// The queue index a mixer id stands for, if it is from this queue.
     fn index_of(&self, mixer_id: u64) -> Option<usize> {
-        (mixer_id >> 32 == self.generation).then_some((mixer_id & 0xFFFF_FFFF) as usize)
+        self.decks.iter().find(|d| d.deck == mixer_id && d.queue == self.generation).map(|d| d.index)
     }
 
     /// The track's length in frames at the engine's rate.
@@ -494,7 +507,7 @@ impl Engine {
         self.options.leveling.gain_db(&facts, self.queue_is_albums).0
     }
 
-    fn open(&self, index: usize) -> (Box<dyn PcmSource>, Lined) {
+    fn open(&mut self, index: usize) -> (Box<dyn PcmSource>, Lined) {
         let (open, rate) = (self.queue[index].open.clone(), self.rate);
         let gain_db = self.gain_db(index);
         let source = DecodeAhead::start(rate, self.options.ahead, move || {
@@ -502,7 +515,10 @@ impl Engine {
             // At 0 dB the audio is left exactly as it is.
             Ok(if gain_db == 0.0 { source } else { Box::new(Scaled::new(source, 10f32.powf(gain_db / 20.0))) })
         });
-        let lined = Lined { index, probe: source.probe(), counted: 0 };
+        self.deck_serial += 1;
+        let deck = self.deck_serial;
+        self.decks.push(DeckNote { deck, index, id: self.queue[index].id, queue: self.generation });
+        let lined = Lined { deck, index, probe: source.probe(), counted: 0 };
         (Box::new(source), lined)
     }
 
@@ -543,7 +559,7 @@ impl Engine {
         self.halted = false;
         let (source, lined) = self.open(index);
         let total = self.frames_of(&self.queue[index]);
-        self.mixer.play_now(self.mixer_id(index), source, total);
+        self.mixer.play_now(lined.deck, source, total);
         if frame > 0 {
             self.mixer.seek_current(frame);
         }
@@ -576,7 +592,7 @@ impl Engine {
         let (source, lined) = self.open(index);
         let total = self.frames_of(&self.queue[index]);
         let planned = Box::new(plan.clone());
-        if self.mixer.set_next(self.mixer_id(index), source, total, plan) {
+        if self.mixer.set_next(lined.deck, source, total, plan) {
             self.next = Some(lined);
             self.emit(PlayerEvent::JoinPlanned { to: index, plan: planned });
         }
@@ -773,22 +789,36 @@ impl Engine {
                         self.emit(PlayerEvent::NowPlaying { id: self.queue[index].id, index });
                     }
                 }
-                QueueEvent::Ended { id } => {
-                    let Some(index) = self.index_of(id) else { continue };
+                QueueEvent::Ended { id: deck } => {
+                    let Some(note) = self.decks.iter().find(|d| d.deck == deck).copied() else { continue };
+                    self.decks.retain(|d| d.deck != deck);
                     self.retire_counts();
-                    if let Some(c) = self.current.as_ref().filter(|c| c.index == index) {
-                        if let Some(message) = c.probe.error() {
-                            self.emit(PlayerEvent::TrackError { id: self.queue[index].id, index, message });
-                        }
+                    let (id, index) = (note.id, note.index);
+                    let lined = self.current.iter().chain(self.next.iter()).find(|l| l.deck == deck);
+                    if let Some(message) = lined.and_then(|l| l.probe.error()) {
+                        self.emit(PlayerEvent::TrackError { id, index, message });
                     }
-                    self.emit(PlayerEvent::Ended { id: self.queue[index].id, index });
-                    self.last_ended = Some(index);
-                    // The track that was next is the current one now.
-                    if self.current.as_ref().is_some_and(|c| c.index == index) {
+                    self.emit(PlayerEvent::Ended { id, index });
+                    if note.queue == self.generation {
+                        self.last_ended = Some(index);
+                    }
+                    if self.current.as_ref().is_some_and(|c| c.deck == deck) {
+                        // The track that was next is the current one now.
                         self.current = self.next.take();
+                    } else if self.next.as_ref().is_some_and(|n| n.deck == deck) {
+                        self.next = None;
                     }
                 }
-                QueueEvent::NextDropped { .. } => self.next = None,
+                // An incoming track that was already sounding, called off
+                // by a seek in the outgoing one.
+                QueueEvent::NextDropped { id: deck } => {
+                    if let Some(note) = self.decks.iter().find(|d| d.deck == deck).copied() {
+                        self.emit(PlayerEvent::Ended { id: note.id, index: note.index });
+                    }
+                    if self.next.as_ref().is_some_and(|n| n.deck == deck) {
+                        self.next = None;
+                    }
+                }
                 QueueEvent::Idle => {
                     // A track that ended as soon as it began (a broken
                     // one, say) leaves the mixer empty before the one
@@ -815,6 +845,9 @@ impl Engine {
         if !self.idle {
             self.line_up();
         }
+        // Every report on a deck that is gone has been dealt with by now.
+        let (current, next) = (self.current.as_ref().map(|l| l.deck), self.next.as_ref().map(|l| l.deck));
+        self.decks.retain(|d| Some(d.deck) == current || Some(d.deck) == next);
     }
 
     /// Renders until the output buffer is full, the queue runs out, or a
@@ -850,7 +883,20 @@ impl Engine {
             let plain = self.mixer.is_plain(BLOCK_FRAMES as u64);
             self.limiter.set_passing(plain);
             self.mark();
-            self.mixer.render(&mut self.block);
+            // Rendering stops where one track hands over to the next, so
+            // that the one after it is lined up before its transition is
+            // due, however short the track.
+            let mut filled = 0;
+            for _ in 0..16 {
+                filled += self.mixer.render_part(&mut self.block[filled * CHANNELS..]);
+                if filled == BLOCK_FRAMES {
+                    break;
+                }
+                self.handle_mixer_events();
+            }
+            if filled < BLOCK_FRAMES {
+                self.mixer.render(&mut self.block[filled * CHANNELS..]);
+            }
             self.limiter.process(&mut self.block);
             self.feed.push(&self.block);
             if self.starting {

@@ -168,7 +168,7 @@ def summarise(rows):
                 detail = row.get("engine_error") or (
                     f"length off {row.get('length_off')}, {row.get('db')} dB, seeks {row.get('seek_db')} dB"
                     f" ({row.get('seek_bad')} bad)")
-                print(f"    {kind}: {os.path.basename(row['file'])[:60]} | {row.get('rate')} Hz, "
+                print(f"    {kind}: {os.path.basename(row.get('file') or row.get('remote', '?').replace(chr(92), '/'))[:60]} | {row.get('rate')} Hz, "
                       f"{row.get('channels')} ch | {detail}")
     worst = [r for r in rows if "db" in r]
     if worst:

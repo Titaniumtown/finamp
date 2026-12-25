@@ -180,9 +180,9 @@ impl QueueMixer {
         if let Some(old) = self.current.take() {
             self.retire(old);
         }
+        self.end_next();
         self.current = Some(deck);
         self.exit = None;
-        self.next = None;
         self.align_next = false;
         self.events.push(QueueEvent::Started { id });
         self.events.push(QueueEvent::NowPlaying { id });
@@ -261,11 +261,21 @@ impl QueueMixer {
 
     /// Stops playback and empties the mixer.
     pub fn stop(&mut self) {
-        self.next = None;
         self.detach_exit();
         if let Some(old) = self.current.take() {
             self.retire(old);
+            self.end_next();
             self.events.push(QueueEvent::Idle);
+        }
+        self.next = None;
+    }
+
+    /// Drops the lined-up track, reporting it as ended if it had started.
+    fn end_next(&mut self) {
+        if let Some(next) = self.next.take() {
+            if next.pos > 0 {
+                self.events.push(QueueEvent::Ended { id: next.id });
+            }
         }
     }
 
@@ -472,7 +482,7 @@ impl QueueMixer {
             return;
         }
         let out = &mut out[..live * CHANNELS];
-        self.mix(out);
+        self.mix(out, false);
 
         // Ramp into or out of pause.
         let target = if self.paused { 0.0 } else { 1.0 };
@@ -491,8 +501,20 @@ impl QueueMixer {
         }
     }
 
-    fn mix(&mut self, out: &mut [f32]) {
-        let frames = out.len() / CHANNELS;
+    /// Like [`render`](Self::render), but stops where the lined-up track
+    /// becomes the current one, so that the track after it can be lined up
+    /// before another frame is rendered: its transition may be due at
+    /// once. Returns the frames rendered; call again for the rest.
+    pub fn render_part(&mut self, out: &mut [f32]) -> usize {
+        if self.paused || self.pause_gain != 1.0 {
+            self.render(out);
+            return out.len() / CHANNELS;
+        }
+        self.mix(out, true)
+    }
+
+    fn mix(&mut self, out: &mut [f32], stop_at_promotion: bool) -> usize {
+        let mut frames = out.len() / CHANNELS;
         out.fill(0.0);
         let mut done = 0usize;
         while done < frames {
@@ -553,6 +575,10 @@ impl QueueMixer {
                 if got == 0 && next_reach == 0 && self.current.is_none() {
                     break;
                 }
+                if stop_at_promotion && self.current.is_some() && self.next.is_none() && done < frames {
+                    frames = done;
+                    break;
+                }
             } else {
                 done += want;
             }
@@ -566,7 +592,7 @@ impl QueueMixer {
             }
             let got = d.deck.read(&mut self.scratch[..n * CHANNELS]);
             for (i, (o, s)) in
-                out.chunks_exact_mut(CHANNELS).zip(self.scratch[..got * CHANNELS].chunks_exact(CHANNELS)).enumerate()
+                out[..frames * CHANNELS].chunks_exact_mut(CHANNELS).zip(self.scratch[..got * CHANNELS].chunks_exact(CHANNELS)).enumerate()
             {
                 let g = (d.left - i as u32) as f32 / d.total as f32;
                 for (o, s) in o.iter_mut().zip(s) {
@@ -580,6 +606,7 @@ impl QueueMixer {
                 }
             }
         }
+        frames
     }
 }
 

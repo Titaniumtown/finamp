@@ -250,6 +250,84 @@ def loudness_check(src):
 loud = dict(n=0, lufs=0.0, peak=0.0)
 
 
+def ogg_crc(page):
+    crc = 0
+    for byte in page:
+        crc ^= byte << 24
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x04C11DB7) & 0xFFFFFFFF if crc & 0x80000000 else (crc << 1) & 0xFFFFFFFF
+    return crc
+
+
+def unmark_ogg_pages(src, dst):
+    """Rewrites an Ogg file so that every other page says it finishes no
+    packet (position -1) although it does: a muxing fault found in real
+    files, which other players take in their stride."""
+    data = bytearray(open(src, "rb").read())
+    at, index = 0, 0
+    while at + 27 <= len(data) and data[at:at + 4] == b"OggS":
+        segments = data[at + 26]
+        size = 27 + segments + sum(data[at + 27:at + 27 + segments])
+        last = data[at + 5] & 4
+        if index >= 4 and index % 2 == 0 and not last:
+            data[at + 6:at + 14] = (-1).to_bytes(8, "little", signed=True)
+            data[at + 22:at + 26] = bytes(4)
+            data[at + 22:at + 26] = ogg_crc(bytes(data[at:at + size])).to_bytes(4, "little")
+        at += size
+        index += 1
+    open(dst, "wb").write(data)
+
+
+ODD_FILES = (
+    # (what, file ending, how ffmpeg makes it, lossless)
+    ("FLAC in MP4 fragments", "frag.m4a",
+     ["-c:a", "flac", "-f", "mp4", "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
+      "-frag_duration", "4000000"], True),
+    ("MP3 without a length tag", "notag.mp3", ["-c:a", "libmp3lame", "-b:a", "160k", "-write_xing", "0"], False),
+    ("Ogg pages without positions", "loose.ogg", ["-c:a", "libvorbis", "-q:a", "5"], False),
+)
+odd = dict(n=0, bad=[])
+
+
+def odd_files_check(src, stem):
+    """Files with faults or habits found in a real collection, which ffmpeg
+    plays in full. Ours must give the same length and audio, and seek."""
+    for what, ending, args, lossless in ODD_FILES:
+        path = f"{stem}.odd.{ending}"
+        try:
+            if ending == "loose.ogg":
+                plain = f"{stem}.odd.plain.ogg"
+                encode(src, plain, args)
+                if not os.path.exists(path):
+                    unmark_ogg_pages(plain, path)
+            else:
+                encode(src, path, args)
+            reference(path, path + ".ref")
+            info = ours(path, path + ".f32")
+            ref, got = load(path + ".ref"), load(path + ".f32")
+            level = db(got, ref) if len(ref) else 0.0
+            worst, bad = check_seeks(path, got, len(got) // 2, exact=lossless)
+            limit = -200.0 if lossless else LIMITS["lossy_db"]
+            problems = []
+            if len(got) != len(ref):
+                problems.append(f"length off by {len(got) // 2 - len(ref) // 2} frames")
+            if level > limit:
+                problems.append(f"{level:.1f} dB from ffmpeg")
+            if bad or (not lossless and worst > LIMITS["lossy_db"]) or (lossless and worst > -200.0):
+                problems.append(f"seeks: {bad} wrong, worst {worst:.1f} dB")
+            # A file in fragments need not state its length (ffmpeg's do
+            # not), but one that is stated has to be right.
+            if lossless and info.get("declared_frames") not in (None, len(ref) // 2):
+                problems.append(f"states {info.get('declared_frames')} frames, has {len(ref) // 2}")
+            odd["n"] += 1
+            if problems:
+                odd["bad"].append(f"{what}: " + "; ".join(problems))
+            os.remove(path + ".f32")
+            os.remove(path + ".ref")
+        except subprocess.CalledProcessError as e:
+            odd["bad"].append(f"{what}: " + e.stderr.decode(errors="replace").strip()[-160:])
+
+
 def report(ok, text):
     results.append(ok)
     print(("PASS  " if ok else "FAIL  ") + text, flush=True)
@@ -355,6 +433,7 @@ for i, name in enumerate(picked):
         join_check(src, stem)
     if i == 0:
         downmix_check(src, stem)
+        odd_files_check(src, stem)
     loudness_check(src)
 
     # The other lossy formats, on a few tracks.
@@ -427,6 +506,10 @@ report(not wide["failed"] and wide["lossless"] <= -120.0 and wide["lossy"] <= LI
        f"fold-down to stereo (3.0, quad, 5.1, 6.1, 7.1, mono; FLAC, Opus, Vorbis): worst {wide['lossless']:.1f} dB "
        f"lossless and {wide['lossy']:.1f} dB lossy from ffmpeg's, over {wide['n']} files, {len(wide['failed'])} failed")
 for row in wide["failed"][:5]:
+    print("      ", row)
+report(odd["n"] > 0 and not odd["bad"],
+       f"odd files ({', '.join(o[0] for o in ODD_FILES)}): {len(odd['bad'])} of {odd['n']} differ from ffmpeg")
+for row in odd["bad"][:6]:
     print("      ", row)
 report(loud["lufs"] <= 0.1 and loud["peak"] <= 0.1,
        f"loudness: within {loud['lufs']:.2f} LU of ffmpeg's meter, peak within {loud['peak']:.2f} dB, over {loud['n']} tracks")

@@ -33,6 +33,8 @@ struct Walk<'a> {
     /// Per track: (is audio, media timescale, edits as (duration, media time)).
     tracks: Vec<Track>,
     smpb: Option<String>,
+    /// The length of a file stored in fragments, on the movie's clock.
+    fragments_duration: Option<u64>,
 }
 
 #[derive(Default)]
@@ -105,7 +107,7 @@ impl Walk<'_> {
         };
         let container = match kind {
             b"moov" => path.is_empty(),
-            b"trak" | b"udta" => inside(path, &[b"moov"]),
+            b"trak" | b"udta" | b"mvex" => inside(path, &[b"moov"]),
             b"edts" | b"mdia" => inside(path, &[b"moov", b"trak"]),
             b"meta" => inside(path, &[b"moov", b"udta"]),
             b"ilst" => inside(path, &[b"moov", b"udta", b"meta"]),
@@ -125,6 +127,11 @@ impl Walk<'_> {
                 self.boxes(body, end, path);
             }
             path.pop();
+            if kind == b"moov" {
+                // Everything wanted is in here. What follows is audio, and
+                // in a file stored in fragments a great many boxes of it.
+                self.boxes_left = 0;
+            }
             return;
         }
         match kind {
@@ -132,6 +139,13 @@ impl Walk<'_> {
                 if let Some(ts) = self.payload(body, end).and_then(|b| timescale(&b)) {
                     self.movie_timescale = ts;
                 }
+            }
+            b"mehd" if inside(path, &[b"moov", b"mvex"]) => {
+                // Version and flags, then the length in 32 or 64 bits.
+                self.fragments_duration = self.payload(body, end.min(body + 12)).and_then(|b| match b.first()? {
+                    0 => Some(u64::from(be32(b.get(4..8)?))),
+                    _ => Some(be64(b.get(4..12)?)),
+                });
             }
             b"mdhd" if inside(path, &[b"moov", b"trak", b"mdia"]) => {
                 let ts = self.payload(body, end).and_then(|b| timescale(&b));
@@ -225,7 +239,7 @@ fn parse_smpb(text: &str) -> Option<(u64, u64)> {
 pub fn gapless(source: &mut dyn ByteSource) -> Option<Gapless> {
     let len = source.len()?;
     let mut start = [0u8; 8];
-    let mut walk = Walk { source, boxes_left: MAX_BOXES, movie_timescale: 0, tracks: Vec::new(), smpb: None };
+    let mut walk = Walk { source, boxes_left: MAX_BOXES, movie_timescale: 0, tracks: Vec::new(), smpb: None, fragments_duration: None };
     if !walk.read(0, &mut start) || &start[4..8] != b"ftyp" {
         return None;
     }
@@ -237,17 +251,26 @@ pub fn gapless(source: &mut dyn ByteSource) -> Option<Gapless> {
     if let Some((lead, frames)) = walk.smpb.as_deref().and_then(parse_smpb) {
         return Some(Gapless { lead, frames: Some(frames), timescale: track.timescale });
     }
+    // Lengths are on the movie's clock, the start on the track's.
+    let on_track_clock = |duration: u64| {
+        (duration > 0 && walk.movie_timescale > 0)
+            .then(|| (u128::from(duration) * u128::from(track.timescale) / u128::from(walk.movie_timescale)) as u64)
+    };
+    // A file stored in fragments states its whole length apart from the
+    // tracks, whose own lengths are then zero.
+    let whole = walk.fragments_duration.and_then(on_track_clock);
     // An edit with media time -1 is a pause before the audio, not audio.
     let mut real = track.edits.iter().filter(|(_, media_time)| *media_time >= 0);
-    let (duration, media_time) = *real.next()?;
+    let Some(&(duration, media_time)) = real.next() else {
+        return whole.map(|frames| Gapless { lead: 0, frames: Some(frames), timescale: track.timescale });
+    };
     if real.next().is_some() {
         // Several pieces: not something a music file does.
         return None;
     }
-    // The length is on the movie's clock, the start on the track's.
-    let frames = (duration > 0 && walk.movie_timescale > 0)
-        .then(|| (u128::from(duration) * u128::from(track.timescale) / u128::from(walk.movie_timescale)) as u64);
-    Some(Gapless { lead: media_time as u64, frames, timescale: track.timescale })
+    let lead = media_time as u64;
+    let frames = on_track_clock(duration).or(whole.map(|w| w.saturating_sub(lead)));
+    Some(Gapless { lead, frames, timescale: track.timescale })
 }
 
 #[cfg(test)]

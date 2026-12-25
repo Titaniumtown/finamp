@@ -6,7 +6,9 @@
 
 mod downmix;
 mod input;
+mod mp3;
 mod mp4;
+mod ogg;
 #[cfg(feature = "opus")]
 mod opus;
 mod resample;
