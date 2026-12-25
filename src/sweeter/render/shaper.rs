@@ -181,7 +181,10 @@ pub(crate) fn sweep_at(fade: &Fade, style: i32, side: Side, t: f64) -> Sweep {
     if fade.length <= 0.0 {
         return Sweep::OFF;
     }
-    let p = (t - fade.start as f64) / fade.length as f64;
+    // Where in the fade, worked out in single precision as the reference
+    // does: at a fade that starts exactly on a frame, that decides which
+    // frame is the first inside it.
+    let p = ((t as f32 - fade.start) / fade.length) as f64;
     let e = clamp01(p);
     let resonant = style == 2 || style == 3;
     let q = if resonant && p > 0.0 && p < 1.0 { SWEEP_Q + 1.3 * (PI * p).sin() } else { SWEEP_Q };

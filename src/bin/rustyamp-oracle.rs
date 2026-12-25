@@ -177,7 +177,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             use rustyamp::sweeter::Side;
             let (a, b) = (analyze(&load(&args[1])), analyze(&load(&args[2])));
             let settings = Settings::new(args[3].parse()?, 1.0);
-            let p = plan(&settings, &Input { outgoing: &a, incoming: &b, out_gain_db: 0.0, in_gain_db: 0.0 });
+            let mut p = plan(&settings, &Input { outgoing: &a, incoming: &b, out_gain_db: 0.0, in_gain_db: 0.0 });
+            // PLAN_FORCE="name=value,...": overrides fields of the plan, to
+            // drive the renderer through cases the planner seldom picks.
+            if let Ok(force) = std::env::var("PLAN_FORCE") {
+                for item in force.split(',').filter(|i| !i.is_empty()) {
+                    let (k, v) = item.split_once('=').ok_or("PLAN_FORCE: name=value")?;
+                    let v: f32 = v.parse()?;
+                    match k {
+                        "overlap" => p.overlap = v,
+                        "out_start" => p.out_fade.start = v,
+                        "out_length" => p.out_fade.length = v,
+                        "out_floor" => p.out_fade.floor = v,
+                        "out_mode" => p.out_fade.style = v as i32,
+                        "in_start" => p.in_fade.start = v,
+                        "in_length" => p.in_fade.length = v,
+                        "in_floor" => p.in_fade.floor = v,
+                        "in_mode" => p.in_fade.style = v as i32,
+                        "bass" => p.bass_swap.enabled = v != 0.0,
+                        "bass_centre" => p.bass_swap.centre = v,
+                        "bass_length" => p.bass_swap.length = v,
+                        "mid" => p.mid_swap.enabled = v != 0.0,
+                        "mid_centre" => p.mid_swap.centre = v,
+                        "mid_length" => p.mid_swap.length = v,
+                        "mid_depth" => p.mid_swap.depth_db = v,
+                        "high" => p.high_swap.enabled = v != 0.0,
+                        "high_centre" => p.high_swap.centre = v,
+                        "high_length" => p.high_swap.length = v,
+                        "high_depth" => p.high_swap.depth_db = v,
+                        "mid_dip" => p.in_mid_dip_db = v,
+                        other => return Err(format!("PLAN_FORCE: unknown field {other}").into()),
+                    }
+                }
+            }
+            // SHAPE_STYLE: the style handed to the shaper itself, which is
+            // used when the plan's fade has none.
+            if let Some(style) = std::env::var("SHAPE_STYLE").ok().and_then(|v| v.parse::<i32>().ok()) {
+                for fade in [&mut p.out_fade, &mut p.in_fade] {
+                    if fade.style == 0 {
+                        fade.style = style;
+                    }
+                }
+            }
             let side = |v: &str| if v == "0" { Side::Outgoing } else { Side::Incoming };
             let save = |path: &str, data: &[f32]| -> std::io::Result<()> {
                 let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();

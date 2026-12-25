@@ -79,6 +79,9 @@ pub struct TrackDecoder {
     /// Set by a seek: the next blocks are cut to start exactly at `pos`.
     landing: bool,
     ended: bool,
+    /// A codec or container reader failed in a way it should not have;
+    /// nothing more is asked of it.
+    broken: bool,
 }
 
 impl TrackDecoder {
@@ -88,7 +91,12 @@ impl TrackDecoder {
     }
 
     /// Opens a track. `extension` is a hint for telling the format.
-    pub fn open(mut source: Box<dyn ByteSource>, extension: Option<&str>) -> Result<Self, DecodeError> {
+    pub fn open(source: Box<dyn ByteSource>, extension: Option<&str>) -> Result<Self, DecodeError> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Self::open_inner(source, extension)))
+            .unwrap_or_else(|_| Err(DecodeError::Unsupported("the file could not be read".into())))
+    }
+
+    fn open_inner(mut source: Box<dyn ByteSource>, extension: Option<&str>) -> Result<Self, DecodeError> {
         let mp4 = super::mp4::gapless(source.as_mut());
         let stream = MediaSourceStream::new(Box::new(Cursor::new(source)), Default::default());
         let mut hint = Hint::new();
@@ -194,10 +202,11 @@ impl TrackDecoder {
             held: false,
             landing: false,
             ended: false,
+            broken: false,
         };
         // The first packet says where on the container's clock the audio
         // starts, which every later position is counted from.
-        decoder.held = decoder.fill();
+        decoder.held = decoder.fill_guarded();
         decoder.ended = !decoder.held;
         Ok(decoder)
     }
@@ -221,16 +230,46 @@ impl TrackDecoder {
             self.held = false;
             return Some(&self.block);
         }
-        if self.ended || !self.fill() {
+        if self.ended || !self.fill_guarded() {
             self.ended = true;
             return None;
         }
         Some(&self.block)
     }
 
+    /// [`TrackDecoder::fill`], with a failure inside a codec or container
+    /// reader (which a damaged file can provoke) taken as the end of the
+    /// track instead of taking the program down.
+    fn fill_guarded(&mut self) -> bool {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.fill())) {
+            Ok(more) => more,
+            Err(_) => {
+                self.block.clear();
+                self.broken = true;
+                false
+            }
+        }
+    }
+
     /// Continues from `frame`. The audio that follows is what decoding from
     /// the start would have given at that frame.
     pub fn seek(&mut self, frame: u64) -> Result<(), DecodeError> {
+        if self.broken {
+            return Err(DecodeError::Unsupported("the decoder failed earlier".into()));
+        }
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.seek_inner(frame))) {
+            Ok(result) => result,
+            Err(_) => {
+                self.block.clear();
+                self.held = false;
+                self.ended = true;
+                self.broken = true;
+                Err(DecodeError::Unsupported("the decoder failed while seeking".into()))
+            }
+        }
+    }
+
+    fn seek_inner(&mut self, frame: u64) -> Result<(), DecodeError> {
         let Some(first) = self.first else {
             return Ok(());
         };
@@ -385,7 +424,10 @@ impl TrackDecoder {
             },
         };
         if !decoded {
-            let frames = self.frames_of(packet.dur.get() as i64).max(0) as usize;
+            // A damaged packet can claim any length; no real one is longer
+            // than a couple of seconds.
+            let longest = self.info.rate as usize * 2;
+            let frames = (self.frames_of(packet.dur.get() as i64).max(0) as usize).min(longest);
             self.block.clear();
             self.block.resize(frames * CHANNELS, 0.0);
         }

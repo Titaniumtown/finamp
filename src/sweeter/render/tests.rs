@@ -679,3 +679,54 @@ fn stretcher_switches_in_on_the_exact_frame() {
         }
     }
 }
+
+#[test]
+fn a_slow_swing_through_zero_is_stretched_as_plexamp_stretches_it() {
+    // A 3 Hz swing lives in the lowest bin, whose value is real: every half
+    // period it changes sign, which is half a turn of phase with nothing to
+    // say which way round. Plexamp keeps its phases in single precision,
+    // where pi is rounded up, and that settles it: a change to negative
+    // turns backwards, the change back forwards.
+    //
+    // The levels below are what Plexamp's own stretcher gives for this
+    // swing, second by second (it does not keep the level steady, and
+    // neither do we). They were taken with the comparison tools in
+    // research/parity, where ours matched them to the third decimal; here
+    // they hold the rule in place without needing Plexamp's library.
+    let frames = 12 * SR as usize;
+    let swing = tone(3.0, frames, 0.4);
+    let cases: [(f64, [f64; 10]); 2] = [
+        (0.9, [0.862, 0.325, 0.643, 0.942, 0.415, 0.521, 0.960, 0.520, 0.438, 0.924]),
+        (1.1, [0.833, 0.322, 0.711, 0.884, 0.417, 0.606, 0.911, 0.508, 0.479, 0.923]),
+    ];
+    for (rate, plexamp) in cases {
+        let out = stretch_all(&swing, rate);
+        let second = SR as usize * 2;
+        let full = 0.4 / std::f64::consts::SQRT_2;
+        for (i, want) in plexamp.iter().enumerate() {
+            let level = rms(&out[i * second..(i + 1) * second]) / full;
+            assert!(
+                (level - want).abs() < 0.01,
+                "at tempo {rate}, second {i}: level {level:.3}, Plexamp's stretcher gives {want:.3}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_sweep_fade_starts_on_the_frame_single_precision_says() {
+    // Plexamp works out where in the fade a frame is in single precision.
+    // A frame a hair past the fade's start is, in single precision, still
+    // at the start, and so not yet swept.
+    let fade = Fade { start: 1.0, length: 6.0, floor: 0.0, style: 3 };
+    let at = |t: f64| super::shaper::sweep_at(&fade, 3, Side::Outgoing, t).cutoff_hz;
+    assert_eq!(at(1.0), 0.0);
+    assert_eq!(at(1.0 + 1e-9), 0.0, "still the start in single precision");
+    assert!(at(1.0 + 1.0 / SR as f64) > 0.0, "one frame in, the sweep is on");
+    assert_eq!(at(0.5), 0.0);
+    // The incoming side stops being swept at the end of its fade.
+    let fade = Fade { start: 0.0, length: 4.0, floor: 0.0, style: 2 };
+    let at = |t: f64| super::shaper::sweep_at(&fade, 2, Side::Incoming, t).cutoff_hz;
+    assert!(at(3.9999) > 0.0);
+    assert_eq!(at(4.0), 0.0);
+}
