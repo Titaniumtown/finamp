@@ -152,6 +152,9 @@ struct Study {
     /// over.
     streams: Mutex<HashMap<u64, StreamTrack>>,
     better: Mutex<Better>,
+    /// The track that plays next, if it is a streamed one, and whether
+    /// its ends have been asked for: see `Study::look_ahead`.
+    next_up: Mutex<(Option<u64>, bool)>,
 }
 
 /// Tracks that were played in less than the file itself, which is
@@ -165,6 +168,33 @@ struct Better {
 }
 
 impl Study {
+    /// Has the track that plays next analysed from its two ends, if it
+    /// is not all here and what plays now no longer wants the link: so
+    /// that the join into it is planned though it is still coming in.
+    fn look_ahead(&self) {
+        let Ok(mut next) = self.next_up.try_lock() else { return };
+        let (Some(id), false) = *next else { return };
+        let track = self.streams.lock().ok().and_then(|streams| streams.get(&id).cloned());
+        let Some(track) = track else { return };
+        if !track.link_is_free() {
+            return;
+        }
+        next.1 = true;
+        if let Some(job) = track.ends_analysis(id) {
+            self.submit(job);
+        }
+    }
+
+    fn next_is(&self, item: Option<&Value>) {
+        let id = item.filter(|item| item.get("path").is_none()).and_then(|item| item["id"].as_u64());
+        if let Ok(mut next) = self.next_up.lock() {
+            if next.0 != id {
+                *next = (id, false);
+            }
+        }
+        self.look_ahead();
+    }
+
     /// `id` was played in a lesser quality.
     fn want_better(&self, id: u64) {
         let track = self.streams.lock().ok().and_then(|streams| streams.get(&id).cloned());
@@ -355,7 +385,7 @@ impl Handle {
                 }
             })
             .map_err(|e| e.to_string())?;
-        let study = Arc::new(Study { analyzer: Mutex::new(analyzer), streams: Mutex::new(HashMap::new()), better: Mutex::default() });
+        let study = Arc::new(Study { analyzer: Mutex::new(analyzer), streams: Mutex::new(HashMap::new()), better: Mutex::default(), next_up: Mutex::default() });
         let incoming = player.take_events();
         let told = ears.clone();
         let events = std::thread::Builder::new()
@@ -416,7 +446,7 @@ impl Handle {
         let id = item["id"].as_u64().ok_or("an item without an id")?;
         if let Some(path) = item["path"].as_str() {
             let item = QueueItem::file(id, path);
-            self.study.submit(AnalysisJob { id, open: item.open.clone(), key: file_key(path) });
+            self.study.submit(AnalysisJob { id, open: item.open.clone(), key: file_key(path), ends: None });
             return Ok(item);
         }
         let ears = self.ears.clone();
@@ -443,6 +473,8 @@ impl Handle {
                                 study.submit(job);
                             }
                             study.fetch_better(Some(id));
+                            // What played is all here: the link is free.
+                            study.look_ahead();
                         }
                         json!({"event": "kept", "id": id, "name": name})
                     }
@@ -537,6 +569,7 @@ impl Handle {
                 let index = command["index"].as_u64().unwrap_or(0) as usize;
                 let frame = frames(&command["position_ms"], self.player.rate());
                 self.player.set_queue(items, index, frame);
+                self.study.next_is(command["items"].get(index + 1));
             }
             "set_upcoming" => {
                 if let Ok(mut streams) = self.study.streams.lock() {
@@ -548,6 +581,7 @@ impl Handle {
                 }
                 let items = self.items(&command["items"])?;
                 self.player.set_upcoming(items);
+                self.study.next_is(command["items"].get(0));
             }
             "precache" => {
                 // Those no longer asked for are let go; one that was

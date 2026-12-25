@@ -164,7 +164,7 @@ fn main() -> Result<(), shared::Error> {
         let cache = options.cache_dir.clone().map(|d| Arc::new(analysis_namespace(&Store::new(d), None)));
         let analyzer = Analyzer::new(rate, cache);
         for (i, (item, path)) in items.iter().zip(&options.tracks).enumerate() {
-            let job = AnalysisJob { id: item.id, open: item.open.clone(), key: shared::cache_key(path) };
+            let job = AnalysisJob { id: item.id, open: item.open.clone(), key: shared::cache_key(path), ends: None };
             analyzer.submit(job, if i < 2 { Urgency::Soon } else { Urgency::Background });
         }
         analyzer

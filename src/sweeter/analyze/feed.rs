@@ -231,6 +231,13 @@ impl EdgeCollector {
         }
     }
 
+    /// Counts `samples` of the track as passed without their being
+    /// pushed: for a track of which only the two ends are at hand. At
+    /// least a minute has to be pushed after it.
+    pub fn skip(&mut self, samples: u64) {
+        self.total += samples;
+    }
+
     /// The last `min(total, one minute)` samples in playing order.
     fn tail(&self) -> Vec<f32> {
         let n = self.total.min(CAPACITY as u64) as usize;

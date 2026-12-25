@@ -19,7 +19,7 @@ const NOW: f64 = 1.0;
 const SLOW_HALF_LIFE: f64 = 8.0;
 const SPREAD_HALF_LIFE: f64 = 6.0;
 /// However unsteady the link, this much of its average is believed.
-const UNSTEADY_FLOOR: f64 = 0.6;
+const UNSTEADY_FLOOR: f64 = 0.75;
 
 #[derive(Clone, Copy, Default)]
 struct Average {
@@ -142,7 +142,9 @@ impl Meter {
             if let Some(fast) = state.fast.get() {
                 // Only falling short counts: a link that has just got
                 // better is not an unsteady one.
-                state.spread.add((fast - rate).max(0.0), secs, SPREAD_HALF_LIFE);
+                // And only by more than a tenth: that much is how any
+                // link looks, measured a quarter of a second at a time.
+                state.spread.add((fast * 0.9 - rate).max(0.0), secs, SPREAD_HALF_LIFE);
             }
             state.fast.add(rate, secs, FAST_HALF_LIFE);
             state.slow.add(rate, secs, SLOW_HALF_LIFE);

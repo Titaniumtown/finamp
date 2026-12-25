@@ -252,6 +252,38 @@ if session:
     named = {n["id"]: n["bytes"] for n in query(handle, q="usage")["networks"]}
     say(named.get("wifi:check", 0) > 100_000, f"counted to the network's name: {named}")
 
+if session:
+    # The track that plays next is analysed from its two ends while it
+    # is still coming in, over a link that takes a quarter of a minute
+    # for the whole of it.
+    import os, socket, subprocess
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    link = subprocess.Popen(
+        [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "jellyfin-check", "link.py"),
+         str(port), session["server"].split("//", 1)[1], "0:1500000"], stdout=subprocess.PIPE, text=True)
+    link.stdout.readline()
+    try:
+        command(handle, op="configure", jellyfin={"server": f"http://127.0.0.1:{port}", "token": session["token"]})
+        command(handle, op="fades", mode="sweet")
+        wait.seen = len(events)
+        seen = wait.seen
+        command(handle, op="set_queue", items=[{"id": 50, "path": files[0]}, item(51, tracks[5])], index=0, position_ms=0)
+        analysed = wait(lambda e: e["event"] == "analysed" and e["id"] == 51, 60.0)
+        at = events.index(analysed) if analysed else len(events)
+        kept_first = any(e["event"] == "kept" and e["id"] == 51 for e in events[seen:at])
+        say(analysed and not kept_first, "the track that plays next is analysed before it has all come in")
+        wait.seen = seen
+        join = wait(lambda e: e["event"] == "join_planned", 30.0)
+        say(join is not None, f"and the join into it is planned: {join}")
+        kept = wait(lambda e: e["event"] == "kept" and e["id"] == 51, 60.0)
+        again = wait(lambda e: e["event"] == "analysed" and e["id"] == 51, 60.0)
+        say(kept and again, "when it has all come in, the whole of it is analysed in its place")
+    finally:
+        link.terminate()
+
 started = time.time()
 lib.rustyamp_free(handle)
 say(time.time() - started < 2.0, f"the engine stops in {1000 * (time.time() - started):.0f} ms")

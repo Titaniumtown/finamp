@@ -28,7 +28,16 @@ pub struct AnalysisJob {
     /// What the result is stored under. It should change when the audio
     /// does. Without one the result is not stored.
     pub key: Option<String>,
+    /// For a track that is not all at hand: opens its two ends, which
+    /// are analysed in place of the whole ([`crate::decode::analyze_ends`]).
+    /// `open` is then not used. A result stored under `key` is used if
+    /// there is one; this one is not stored, the analysis of the whole
+    /// being the better one to keep.
+    pub ends: Option<EndsOpener>,
 }
+
+/// Opens the two ends of a track at the rate given.
+pub type EndsOpener = Arc<dyn Fn(u32) -> Result<crate::decode::Ends, Error> + Send + Sync>;
 
 /// How soon a result is wanted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -291,6 +300,32 @@ fn analyse(shared: &Shared, rate: u32, cache: Option<&Namespace>, job: &Analysis
     let place = cache.zip(job.key.as_deref());
     if let Some(found) = place.and_then(|(cache, key)| stored(cache, key, rate)) {
         return Outcome::Done(found, true);
+    }
+    if let Some(open) = job.ends.as_ref() {
+        let mut ends = match open(rate) {
+            Ok(ends) => ends,
+            Err(error) => return Outcome::Failed(error),
+        };
+        let mut keep_going = || {
+            let mut state = shared.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            loop {
+                match state.verdict(urgency) {
+                    Verdict::Go => return true,
+                    Verdict::Wait => state = shared.changed.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner()),
+                    Verdict::SetAside | Verdict::GiveUp => return false,
+                }
+            }
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::decode::analyze_ends(&mut ends, rate, &mut keep_going)
+        }));
+        let cut = [ends.head.trouble().cut_short, ends.tail.trouble().cut_short].into_iter().flatten().next();
+        return match (result, cut) {
+            (Ok(Some(_)), Some(cut)) => Outcome::Failed(cut),
+            (Ok(Some((profile, edges))), None) => Outcome::Done(TrackAnalysis { profile, edges }, false),
+            (Ok(None), _) => Outcome::Stopped,
+            (Err(_), _) => Outcome::Failed(Error::new(ErrorKind::Damaged, "the analysis failed on this file")),
+        };
     }
     let mut source = match (job.open)(rate) {
         Ok(source) => source,

@@ -67,7 +67,7 @@ fn track_with(id: u64, secs: f32, pace_ms: u64, breaks_at: Option<u64>) -> Track
             }) as Box<dyn PcmSource>)
         })
     };
-    Track { job: AnalysisJob { id, open, key: Some(format!("track-{id}")) }, opened, reads }
+    Track { job: AnalysisJob { id, open, key: Some(format!("track-{id}")), ends: None }, opened, reads }
 }
 
 fn track(id: u64, pace_ms: u64) -> Track {
@@ -248,7 +248,7 @@ fn a_result_in_the_cache_is_not_worked_out_again() {
 #[test]
 fn a_track_that_fails_is_reported_and_the_rest_go_on() {
     let analyzer = Analyzer::new(RATE, None);
-    let unopenable = AnalysisJob { id: 1, open: Arc::new(|_| Err("no such track".into())), key: None };
+    let unopenable = AnalysisJob { id: 1, open: Arc::new(|_| Err("no such track".into())), key: None, ends: None };
     let breaking = track_with(2, 3.0, 0, Some(40_000));
     let fine = track(3, 0);
     analyzer.submit(unopenable, Urgency::Background);

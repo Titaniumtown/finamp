@@ -358,7 +358,7 @@ fn a_track_can_be_analysed_while_it_arrives() {
     let (filler, bytes) = grow(&audio, "track", Some(data.len() as u64)).expect("starts");
     let item = QueueItem::bytes(1, opener(bytes), Some("wav"));
     let analyzer = Analyzer::new(RATE, None);
-    analyzer.submit(AnalysisJob { id: 1, open: item.open.clone(), key: None }, Urgency::Soon);
+    analyzer.submit(AnalysisJob { id: 1, open: item.open.clone(), key: None, ends: None }, Urgency::Soon);
     let started = Instant::now();
     // A second and a third for it all to come.
     let fetching = download(data.clone(), filler, Speed::of(3 * BYTES_PER_SECOND));

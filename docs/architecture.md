@@ -295,7 +295,16 @@ less than the file itself: those are fetched as the file when the limit,
 the network and its budget allow, one at a time, so that the next time
 they are the real thing.
 `StreamTrack::analysis` gives the analyzer the track from the cache
-only: analysing never fetches.
+only. `StreamTrack::ends_analysis` is for a track that is still coming
+in: the analysis keeps only a track's first and last minute, so those
+two are read (and fetched, if they are not here) and analysed in place
+of the whole. What the joins are planned from comes out the same to the
+last bit; the loudness of the whole is not measured, and a level that a
+ramp reaches only further than a minute from its end of the track is put
+at that minute. The shared library asks for it for the track that plays
+next, once what plays no longer wants the link, and analyses the whole
+in its place when that has come. Tracks under two and a half minutes,
+and qualities made on request, are analysed only once whole.
 
 `net/jellyfin.rs` builds the qualities for a Jellyfin server: the file
 itself (`/Items/{id}/File`) and Opus at 192, 128, 96 and 64 kbit/s

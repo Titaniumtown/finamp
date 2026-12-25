@@ -180,6 +180,19 @@ impl Net {
         })
     }
 
+    /// Whether nothing that is being played still wants the link: the
+    /// moment for fetching what is not needed yet.
+    pub(crate) fn link_free(&self) -> bool {
+        if self.0.timed_active.load(Ordering::Acquire) > 0 {
+            return false;
+        }
+        let now = self.clock();
+        let turns = self.turns().lock().unwrap_or_else(|p| p.into_inner());
+        !turns.iter().filter_map(Weak::upgrade).any(|other| {
+            other.wanting.load(Ordering::Acquire) && !other.over.load(Ordering::Acquire) && other.rank(now).0 == 0
+        })
+    }
+
     /// Has every fetch look again at whose turn it is.
     pub(crate) fn turns_changed(&self) {
         let turns = self.turns().lock().unwrap_or_else(|p| p.into_inner());
@@ -804,6 +817,8 @@ async fn ranged(net: Net, request: Request, filler: Arc<Filler>, control: Arc<Co
         let near = ((rate * net.meter().latency().as_secs_f64() * 2.0) as u64).max(NEAR);
         let Some(mut gap) = filler.next_gap_within(at.unwrap_or(0), near) else {
             drop(body);
+            // It wants no more of the link, before anyone is told.
+            control.set_wanting(false, &net);
             seal(filler, &control).await;
             return;
         };

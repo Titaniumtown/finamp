@@ -91,7 +91,7 @@ impl Soak {
             Some(analysis) => item.analysis = Some(analysis.clone()),
             None => {
                 let key = Some(format!("soak:{}", self.tracks[id as usize].display()));
-                self.analyzer.submit(AnalysisJob { id, open: item.open.clone(), key }, Urgency::Background);
+                self.analyzer.submit(AnalysisJob { id, open: item.open.clone(), key, ends: None }, Urgency::Background);
             }
         }
         item
@@ -103,7 +103,7 @@ impl Soak {
         // The first two are wanted first.
         for item in items.iter().take(2).filter(|i| i.analysis.is_none()) {
             let key = Some(format!("soak:{}", self.tracks[item.id as usize].display()));
-            self.analyzer.submit(AnalysisJob { id: item.id, open: item.open.clone(), key }, Urgency::Soon);
+            self.analyzer.submit(AnalysisJob { id: item.id, open: item.open.clone(), key, ends: None }, Urgency::Soon);
         }
         self.queue_len = n;
         let index = self.random.below(n);

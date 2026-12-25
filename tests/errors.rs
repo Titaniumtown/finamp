@@ -155,6 +155,7 @@ fn an_analysis_of_a_track_whose_data_stopped_coming_is_not_kept() {
         id,
         open: Arc::new(move |_| Ok(Box::new(Troubled { left: 96_000, at: 0, says: says.clone() }) as Box<dyn PcmSource>)),
         key: Some("the-track".into()),
+        ends: None,
     };
     let next = || analyzer.events().recv_timeout(Duration::from_secs(20)).expect("an answer");
     // The share goes away part-way: no result, and worth another try.

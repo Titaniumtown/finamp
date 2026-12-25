@@ -177,6 +177,8 @@ pub struct RampMeter {
     pending: usize,
     samples: u64,
     values: Vec<f32>,
+    /// The stretch of the track, in seconds, that was not measured.
+    skipped: Option<(f32, f32)>,
 }
 
 impl RampMeter {
@@ -185,7 +187,7 @@ impl RampMeter {
 
     pub fn new() -> Self {
         let ebu = EbuR128::new(1, Self::RATE, Mode::M).expect("valid loudness meter setup");
-        Self { ebu, pending: 0, samples: 0, values: Vec::new() }
+        Self { ebu, pending: 0, samples: 0, values: Vec::new(), skipped: None }
     }
 
     /// Adds mono samples at 11,025 Hz.
@@ -205,8 +207,36 @@ impl RampMeter {
         }
     }
 
+    /// Counts `samples` of the track as passed without their being
+    /// measured, as silence: for a track of which only the two ends are
+    /// at hand.
+    pub fn skip(&mut self, samples: u64) {
+        self.samples += samples;
+        let values = (self.samples / Self::STEP as u64) as usize;
+        if self.values.len() < values {
+            self.values.resize(values, f32::NEG_INFINITY);
+        }
+        self.pending = (self.samples % Self::STEP as u64) as usize;
+        self.ebu = EbuR128::new(1, Self::RATE, Mode::M).expect("valid loudness meter setup");
+        let from = (self.samples - samples) as f32 / Self::RATE as f32;
+        self.skipped = Some((from, self.samples as f32 / Self::RATE as f32));
+    }
+
     pub fn ramps(&self) -> (Ramp, Ramp) {
-        extract_ramps(&self.values, LOUDNESS_STEP_SECS, self.samples as f32 / Self::RATE as f32)
+        let duration = self.samples as f32 / Self::RATE as f32;
+        let (mut start, mut end) = extract_ramps(&self.values, LOUDNESS_STEP_SECS, duration);
+        if let Some((from, to)) = self.skipped {
+            // A level first reached past what was skipped, or last
+            // reached before it, was in truth reached somewhere in it,
+            // or there: at its edge is the nearest that can be said.
+            for point in &mut start {
+                point.t = point.t.min(from);
+            }
+            for point in &mut end {
+                point.t = point.t.min(duration - to);
+            }
+        }
+        (start, end)
     }
 }
 

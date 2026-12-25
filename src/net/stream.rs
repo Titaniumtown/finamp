@@ -381,6 +381,64 @@ impl StreamTrack {
         Some(!shared.net.metered() && !shared.net.over_budget() && shared.allowed(file))
     }
 
+    /// Whether nothing that is being played still wants the link.
+    pub fn link_is_free(&self) -> bool {
+        self.shared.net.link_free()
+    }
+
+    /// The track for [`crate::analyzer::Analyzer`] before it is all
+    /// here: its first and last minute are analysed, and fetched for
+    /// that if they are not here. So the join into a track that is
+    /// still coming in can be planned as well as any other. The cost is
+    /// its last minute, fetched sooner than it would have been; ask
+    /// when [`StreamTrack::link_is_free`]. `None` when there is no need
+    /// (it is in the cache: see [`StreamTrack::analysis`]) or no way:
+    /// the track is short, no quality that is allowed is a file, or the
+    /// network's budget is spent.
+    pub fn ends_analysis(&self, id: u64) -> Option<crate::analyzer::AnalysisJob> {
+        use crate::decode::{ends_tail_from, Ends, ENDS_LEAST_SECS};
+        let shared = self.shared.clone();
+        if shared.spec.seconds.is_none_or(|seconds| seconds < ENDS_LEAST_SECS) || shared.net.over_budget() {
+            return None;
+        }
+        let variant = (0..shared.spec.variants.len()).find(|&i| {
+            let v = &shared.spec.variants[i];
+            shared.allowed(i) && v.cache_key.is_some() && matches!(v.delivery, Delivery::File(_))
+        })?;
+        if (0..=variant).any(|i| shared.cached(i)) {
+            return None;
+        }
+        let key = shared.spec.variants[variant].cache_key.clone();
+        let ends: crate::analyzer::EndsOpener = Arc::new(move |rate| {
+            let v = &shared.spec.variants[variant];
+            let Delivery::File(request) = &v.delivery else {
+                return Err(Error::new(ErrorKind::Other, "not a file"));
+            };
+            // The fetch that plays it, if there is one: what is read
+            // here is then there for that too.
+            let feed = shared.file_feed(variant, request)?;
+            // Kept until the track is opened, as a prefetch is: let go
+            // when the ends have been read, it would be fetched over
+            // again to be played.
+            shared.warm.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(|| feed.clone());
+            let open = |feed: &Arc<Feed>| -> Result<FileSource, Error> {
+                Ok(FileSource::new(TrackDecoder::open(Box::new(feed.reader()), v.extension.as_deref())?, rate)?)
+            };
+            let head = open(&feed)?;
+            let frames = head
+                .frames()
+                .ok_or_else(|| Error::new(ErrorKind::Other, "the file does not say how long it is"))?;
+            let tail_from = ends_tail_from(frames, rate);
+            let mut tail = open(&feed)?;
+            if !tail.seek(tail_from) {
+                return Err(Error::new(ErrorKind::Io, "could not get to the end of the track"));
+            }
+            Ok(Ends { head: Box::new(Held(head, feed.clone())), tail: Box::new(Held(tail, feed)), tail_from })
+        });
+        let open: Opener = Arc::new(|_| Err(Error::new(ErrorKind::Other, "only its ends are analysed")));
+        Some(crate::analyzer::AnalysisJob { id, open, key, ends: Some(ends) })
+    }
+
     /// The track for [`crate::analyzer::Analyzer`], as `id`: read from
     /// the cache, in the best quality that is whole there. `None` while
     /// none is; [`StreamEvent::Kept`] says when one has come. Analysing
@@ -396,13 +454,30 @@ impl StreamTrack {
             let source = FileSource::new(TrackDecoder::open(Box::new(entry), v.extension.as_deref())?, rate)?;
             Ok(Box::new(source) as Box<dyn PcmSource>)
         });
-        Some(crate::analyzer::AnalysisJob { id, open, key: Some(stored) })
+        Some(crate::analyzer::AnalysisJob { id, open, key: Some(stored), ends: None })
     }
 
     /// How many times the track has moved to another quality, and how
     /// many times playing has had to wait for the network.
     pub fn counts(&self) -> (u64, u64) {
         (self.shared.counts.moves.load(Ordering::Relaxed), self.shared.counts.waits.load(Ordering::Relaxed))
+    }
+}
+
+/// A source, and the fetch it reads from kept going.
+struct Held(FileSource, #[allow(dead_code)] Arc<Feed>);
+
+impl PcmSource for Held {
+    fn read(&mut self, out: &mut [f32]) -> usize {
+        self.0.read(out)
+    }
+
+    fn seek(&mut self, frame: u64) -> bool {
+        self.0.seek(frame)
+    }
+
+    fn trouble(&self) -> Trouble {
+        self.0.trouble()
     }
 }
 
