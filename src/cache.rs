@@ -363,6 +363,43 @@ mod tests {
     }
 
     #[test]
+    fn no_damage_makes_unpacking_fail_badly() {
+        // The store's checksum keeps damage away from here; this is for
+        // the day something gets past it. Whatever the bytes, the answer
+        // is an analysis or none, promptly and without a huge allocation.
+        let packed = encode(&sample(), 3);
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..20_000 {
+            let mut bytes = packed.clone();
+            for _ in 0..1 + round % 4 {
+                let at = (next() % bytes.len() as u64) as usize;
+                match next() % 4 {
+                    0 => bytes[at] = next() as u8,
+                    1 => bytes[at] ^= 1 << (next() % 8),
+                    2 => bytes.truncate(at),
+                    _ => {
+                        let end = (at + 4).min(bytes.len());
+                        bytes[at..end].fill(0xff);
+                    }
+                }
+                if bytes.is_empty() {
+                    break;
+                }
+            }
+            if let Some(found) = decode(&bytes, 3) {
+                assert!(found.profile.rate > 0);
+                let _ = at_rate(found, 48_000);
+            }
+        }
+    }
+
+    #[test]
     fn stored_frames_follow_the_output_rate() {
         let a = at_rate(sample(), 44_100);
         assert_eq!(a.profile.rate, 44_100);
