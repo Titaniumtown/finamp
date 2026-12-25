@@ -178,6 +178,22 @@ pub enum PlayerEvent {
     OutputRestored { rate: u32 },
 }
 
+/// See [`Player::analysis_sink`]. Does nothing once the player is gone.
+#[derive(Clone)]
+pub struct AnalysisSink {
+    status: Arc<Status>,
+    engine: Thread,
+}
+
+impl AnalysisSink {
+    pub fn set_analysis(&self, id: u64, analysis: Arc<TrackAnalysis>) {
+        if let Ok(mut queue) = self.status.commands.lock() {
+            queue.push_back(Command::SetAnalysis(id, analysis));
+        }
+        self.engine.unpark();
+    }
+}
+
 /// Where playback is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Position {
@@ -409,6 +425,12 @@ impl Player {
     }
 
     /// What has happened since the last look.
+    /// A handle for giving the player what analysis has found from
+    /// another thread, as [`Player::set_analysis`] does from this one.
+    pub fn analysis_sink(&self) -> AnalysisSink {
+        AnalysisSink { status: self.status.clone(), engine: self.engine.clone() }
+    }
+
     /// Takes the events away to be read elsewhere, on another thread for
     /// instance; [`Player::events`] gives none after this.
     pub fn take_events(&mut self) -> Receiver<PlayerEvent> {

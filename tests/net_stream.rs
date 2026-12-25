@@ -140,7 +140,7 @@ impl Rig {
             .iter()
             .filter_map(|e| match e {
                 StreamEvent::Playing { name, why, .. } => Some((name.clone(), *why)),
-                StreamEvent::Waiting { .. } => None,
+                StreamEvent::Waiting { .. } | StreamEvent::Kept { .. } => None,
             })
             .collect()
     }

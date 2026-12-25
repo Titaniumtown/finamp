@@ -15,7 +15,7 @@
 //!   are.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use reqwest::header::{HeaderValue, ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_RANGE};
@@ -30,7 +30,6 @@ use crate::growing::{grow_with, Filler, GrowingBytes, NEAR};
 use crate::store::Namespace;
 
 /// What a fetch is told and what it tells, from other threads.
-#[derive(Default)]
 pub(crate) struct Control {
     /// Fetch nothing that no reader waits for: the bandwidth is wanted
     /// elsewhere.
@@ -40,6 +39,18 @@ pub(crate) struct Control {
     /// Fetch no further than this many bytes past where the reader is;
     /// 0 for no limit.
     pub ahead_limit: AtomicU64,
+    /// This many bytes past where the reader is are fetched whoever's
+    /// turn it is: what playing needs soon.
+    pub urgent: AtomicU64,
+    /// The order it was started in: see [`Net::my_turn`].
+    serial: u64,
+    /// It has something to fetch and is not being held back.
+    wanting: AtomicBool,
+    /// When it was last read from, in milliseconds of the network's
+    /// clock, and 0 for never: a track being played is read all the time.
+    read_at: AtomicU64,
+    /// Called once, when all of it is here and in the cache.
+    kept: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     wake: Notify,
     pub requests: AtomicU32,
     pub retries: AtomicU32,
@@ -48,9 +59,95 @@ pub(crate) struct Control {
     pub over: AtomicBool,
 }
 
+/// A track read from within this long is taken to be playing.
+const PLAYING: u64 = 3000;
+
 impl Control {
+    fn new(serial: u64) -> Self {
+        Self {
+            hold: AtomicBool::new(false),
+            orphan: AtomicBool::new(false),
+            ahead_limit: AtomicU64::new(0),
+            urgent: AtomicU64::new(1 << 20),
+            serial,
+            wanting: AtomicBool::new(false),
+            read_at: AtomicU64::new(0),
+            kept: std::sync::Mutex::new(None),
+            wake: Notify::new(),
+            requests: AtomicU32::new(0),
+            retries: AtomicU32::new(0),
+            bytes: AtomicU64::new(0),
+            over: AtomicBool::new(false),
+        }
+    }
+
     pub fn wake(&self) {
         self.wake.notify_one();
+    }
+
+    /// Has `told` called when the whole track is in the cache: on a
+    /// thread of the network side's, so it must not take long.
+    pub fn when_kept(&self, told: impl FnOnce() + Send + 'static) {
+        *self.kept.lock().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(told));
+    }
+
+    /// Notes that a reader has just read from the track.
+    pub fn touch(&self, net: &Net) {
+        let now = net.clock();
+        let before = self.read_at.load(Ordering::Relaxed);
+        if now.saturating_sub(before) >= 250 {
+            self.read_at.store(now, Ordering::Relaxed);
+            if now.saturating_sub(before) >= PLAYING {
+                // It was not being played, and is now.
+                net.turns_changed();
+            }
+        }
+    }
+
+    /// Lower goes first: what is being played, then what is waiting to
+    /// be, then what nobody plays any more; among equals, the older.
+    fn rank(&self, now: u64) -> (u8, u64) {
+        let read = self.read_at.load(Ordering::Relaxed);
+        let class = if self.orphan.load(Ordering::Acquire) {
+            2
+        } else if read > 0 && now.saturating_sub(read) < PLAYING {
+            0
+        } else {
+            1
+        };
+        (class, self.serial)
+    }
+
+    fn set_wanting(&self, wanting: bool, net: &Net) {
+        if self.wanting.swap(wanting, Ordering::AcqRel) != wanting {
+            net.turns_changed();
+        }
+    }
+}
+
+impl Net {
+    /// Whether `control`'s fetch may go on with what is not urgent.
+    /// Fetches of files take turns, so that the track being played has
+    /// the link to itself until it is all here, and the next one after
+    /// it: each comes sooner than it would side by side, and the fetching
+    /// is over in one go.
+    fn my_turn(&self, control: &Control) -> bool {
+        let now = self.clock();
+        let mine = control.rank(now);
+        let mut turns = self.turns().lock().unwrap_or_else(|p| p.into_inner());
+        turns.retain(|other| other.strong_count() > 0);
+        !turns.iter().filter_map(Weak::upgrade).any(|other| {
+            other.serial != control.serial
+                && other.wanting.load(Ordering::Acquire)
+                && !other.over.load(Ordering::Acquire)
+                && other.rank(now) < mine
+        })
+    }
+
+    /// Has every fetch look again at whose turn it is.
+    pub(crate) fn turns_changed(&self) {
+        let turns = self.turns().lock().unwrap_or_else(|p| p.into_inner());
+        turns.iter().filter_map(Weak::upgrade).for_each(|control| control.wake());
     }
 }
 
@@ -59,12 +156,14 @@ pub(crate) struct Feed {
     pub filler: Arc<Filler>,
     bytes: GrowingBytes,
     pub control: Arc<Control>,
+    net: Net,
 }
 
 impl Feed {
     /// A file on the server, into `cache` under `key` if `keep`.
     pub fn ranged(net: &Net, cache: &Arc<Namespace>, key: &str, keep: bool, request: Request) -> Result<Self, Error> {
-        let feed = Self::new(cache, key, keep)?;
+        let feed = Self::new(net, cache, key, keep)?;
+        net.turns().lock().unwrap_or_else(|p| p.into_inner()).push(Arc::downgrade(&feed.control));
         net.handle().spawn(ranged(net.clone(), request, feed.filler.clone(), feed.control.clone()));
         Ok(feed)
     }
@@ -72,17 +171,17 @@ impl Feed {
     /// What the server makes for `request`, start to end. `keep`:
     /// whether it goes into the cache when it has all come.
     pub fn timed(net: &Net, cache: &Arc<Namespace>, key: &str, keep: bool, request: Request) -> Result<Self, Error> {
-        let feed = Self::new(cache, key, keep)?;
+        let feed = Self::new(net, cache, key, keep)?;
         net.handle().spawn(timed(net.clone(), request, feed.filler.clone(), feed.control.clone()));
         Ok(feed)
     }
 
-    fn new(cache: &Arc<Namespace>, key: &str, keep: bool) -> Result<Self, Error> {
+    fn new(net: &Net, cache: &Arc<Namespace>, key: &str, keep: bool) -> Result<Self, Error> {
         let (filler, bytes) = grow_with(cache, key, None, keep)?;
-        let control = Arc::new(Control::default());
+        let control = Arc::new(Control::new(net.next_serial()));
         let wake = control.clone();
         filler.on_wait(move || wake.wake());
-        Ok(Self { filler: Arc::new(filler), bytes, control })
+        Ok(Self { filler: Arc::new(filler), bytes, control, net: net.clone() })
     }
 
     /// The bytes, for a decoder. A reader that has to wait gets the
@@ -101,6 +200,13 @@ impl Drop for Feed {
     fn drop(&mut self) {
         self.control.orphan.store(true, Ordering::Release);
         self.control.wake();
+    }
+}
+
+impl Feed {
+    /// Notes a read, for [`Net::my_turn`].
+    pub fn touch(&self) {
+        self.control.touch(&self.net);
     }
 }
 
@@ -261,20 +367,26 @@ async fn pause(net: &Net, control: &Control, wait: Duration) {
 
 /// Puts the finished track in the cache, off the network thread: that
 /// reads the file through for its checksum and waits for the disk.
-async fn seal(filler: Arc<Filler>) {
-    let _ = tokio::task::spawn_blocking(move || filler.finish()).await;
+async fn seal(filler: Arc<Filler>, control: &Control) {
+    let done = tokio::task::spawn_blocking(move || filler.finish()).await;
+    let told = control.kept.lock().unwrap_or_else(|p| p.into_inner()).take();
+    if let (Ok(_), Some(told)) = (done, told) {
+        told();
+    }
 }
 
-struct Over<'a>(&'a Control);
+struct Over<'a>(&'a Control, &'a Net);
 
 impl Drop for Over<'_> {
     fn drop(&mut self) {
         self.0.over.store(true, Ordering::Release);
+        // Whoever waited for this one's turn to end goes on.
+        self.1.turns_changed();
     }
 }
 
 async fn ranged(net: Net, request: Request, filler: Arc<Filler>, control: Arc<Control>) {
-    let _over = Over(&control);
+    let _over = Over(&control, &net);
     let mut body: Option<Body> = None;
     // Whether the server sends ranges: not known until it has, or has not.
     let mut takes_ranges: Option<bool> = None;
@@ -297,13 +409,16 @@ async fn ranged(net: Net, request: Request, filler: Arc<Filler>, control: Arc<Co
         let near = ((rate * net.meter().latency().as_secs_f64() * 2.0) as u64).max(NEAR);
         let Some(mut gap) = filler.next_gap_within(at.unwrap_or(0), near) else {
             drop(body);
-            seal(filler).await;
+            seal(filler, &control).await;
             return;
         };
         let awaited = filler.awaited();
         let limit = control.ahead_limit.load(Ordering::Relaxed);
         let far = limit > 0 && gap.start > filler.read_end().saturating_add(limit);
-        if !awaited && (control.hold.load(Ordering::Acquire) || far) {
+        let held = control.hold.load(Ordering::Acquire) || far;
+        control.set_wanting(!held, &net);
+        let urgent = gap.start < filler.read_end().saturating_add(control.urgent.load(Ordering::Relaxed));
+        if !awaited && (held || (!urgent && !net.my_turn(&control))) {
             body = None;
             pause(&net, &control, Duration::from_secs(2)).await;
             continue;
@@ -413,7 +528,7 @@ async fn ranged(net: Net, request: Request, filler: Arc<Filler>, control: Arc<Co
 }
 
 async fn timed(net: Net, request: Request, filler: Arc<Filler>, control: Arc<Control>) {
-    let _over = Over(&control);
+    let _over = Over(&control, &net);
     let started = Instant::now();
     let mut failures = 0u32;
     let begun = loop {
@@ -463,7 +578,7 @@ async fn timed(net: Net, request: Request, filler: Arc<Filler>, control: Arc<Con
                     return;
                 }
                 drop(body);
-                seal(filler).await;
+                seal(filler, &control).await;
                 return;
             }
             Err(e) => {
@@ -530,6 +645,51 @@ mod tests {
             assert!(Instant::now() < deadline, "waited ten seconds for {what}");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn fetches_take_turns_and_what_is_played_goes_first() {
+        let rig = rig("turns");
+        let (one, two, three) = (bytes(400_000), bytes(400_001), bytes(400_002));
+        rig.server.file("/1", one.clone());
+        rig.server.file("/2", two.clone());
+        rig.server.file("/3", three.clone());
+        rig.server.set_rate(400_000);
+        let start = |name: &str| {
+            let feed = Feed::ranged(&rig.net, &rig.cache, name, true, Request::get(rig.server.url(&format!("/{name}"))));
+            let feed = feed.unwrap();
+            feed.control.urgent.store(50_000, Ordering::Relaxed);
+            feed
+        };
+        // Started in this order; the third is the one being played.
+        let (first, second, third) = (start("1"), start("2"), start("3"));
+        let playing = Arc::new(AtomicBool::new(true));
+        let (third_for_reader, on) = (third.reader(), playing.clone());
+        let net = rig.net.clone();
+        let control = third.control.clone();
+        let reader = std::thread::spawn(move || {
+            let mut reader = third_for_reader;
+            let mut buf = [0u8; 1000];
+            let mut at = 0;
+            while on.load(Ordering::Acquire) {
+                at += reader.read_at(at, &mut buf).unwrap() as u64;
+                control.touch(&net);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        until("the played one to be all here", || third.filler.is_whole());
+        // The others got what they need soon, and no more than that.
+        let (had_first, had_second) = (first.filler.have_bytes(), second.filler.have_bytes());
+        assert!(had_first < 150_000 && had_second < 150_000, "{had_first} and {had_second} bytes fetched out of turn");
+        // Then the older of them, then the other.
+        until("the first to be all here", || first.filler.is_whole());
+        let had_second = second.filler.have_bytes();
+        assert!(had_second < 150_000, "{had_second} bytes fetched out of turn");
+        until("the second to be all here", || second.filler.is_whole());
+        playing.store(false, Ordering::Release);
+        reader.join().unwrap();
+        assert_eq!(read_all(first.reader(), 0).unwrap(), &one[..]);
+        assert_eq!(read_all(second.reader(), 0).unwrap(), &two[..]);
     }
 
     #[test]

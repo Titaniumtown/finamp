@@ -193,6 +193,12 @@ impl Analyzer {
         self.shared.with(|s| s.held = held);
     }
 
+    /// Takes the events away to be read elsewhere, on another thread for
+    /// instance; [`Analyzer::events`] gives none after this.
+    pub fn take_events(&mut self) -> Receiver<AnalyzerEvent> {
+        std::mem::replace(&mut self.events, channel().1)
+    }
+
     pub fn events(&self) -> &Receiver<AnalyzerEvent> {
         &self.events
     }

@@ -45,17 +45,32 @@
 //! `{"event": "error", "id": 7, "kind": "not_found", "message": "…"}`,
 //! `{"event": "buffering", "waiting": true}`, `{"event": "queue_ended"}`,
 //! `{"event": "quality", "id": 7, "name": "opus 128", "why": "slow",
-//! "seconds": 31.2, "cached": false}`, `{"event": "output_lost"}`,
+//! "seconds": 31.2, "cached": false}`, `{"event": "kept", "id": 7}` (a
+//! streamed track is all in the cache), `{"event": "analysed", "id": 7}`
+//! (the track has been analysed, so its joins can be planned),
+//! `{"event": "join_planned", "overlap": 5.9}` (how many seconds the
+//! next track will overlap the playing one; said again when analysis or
+//! the settings change the plan), `{"event": "output_lost"}`,
 //! `{"event": "output_restored"}`.
+//!
+//! Tracks handed over are analysed in the background for the joins
+//! between them: files at once, streamed tracks when they are all in the
+//! cache. Nothing is fetched for the sake of analysis.
+//!
+//! Events are sent from the engine's threads as things happen, so those
+//! of a queue that `set_queue` has just replaced can still arrive after
+//! it. Giving every item a new id tells them apart.
 
 use std::cell::RefCell;
 use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
+use rustyamp::analyzer::{AnalysisJob, Analyzer, AnalyzerEvent, Urgency};
 use rustyamp::fades::{FadeMode, FadeSettings};
 use rustyamp::net::jellyfin::{Jellyfin, JellyfinTrack, LADDER};
 use rustyamp::net::stream::{Delivery, StreamEvent, StreamOptions, StreamSpec, StreamTrack, Variant, Why};
@@ -112,8 +127,35 @@ struct Server {
     ladder: Vec<u32>,
 }
 
+/// What analyses the tracks handed over, for the joins between them.
+struct Study {
+    analyzer: Mutex<Analyzer>,
+    /// The streamed tracks in the queue, by id: one is analysed when it
+    /// is all in the cache, which may be some time after it is handed
+    /// over.
+    streams: Mutex<HashMap<u64, StreamTrack>>,
+}
+
+impl Study {
+    fn submit(&self, job: AnalysisJob) {
+        if let Ok(analyzer) = self.analyzer.lock() {
+            analyzer.submit(job, Urgency::Soon);
+        }
+    }
+}
+
+/// What a file's analysis is kept under: it changes when the file does.
+fn file_key(path: &str) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    let stamp = meta.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok());
+    let full = std::fs::canonicalize(path).ok()?;
+    Some(format!("file:{}:{}:{}", full.display(), meta.len(), stamp.map_or(0, |d| d.as_nanos())))
+}
+
 pub struct Handle {
     player: Player,
+    study: Arc<Study>,
+    studied: Option<JoinHandle<()>>,
     cache: Arc<Namespace>,
     server: Option<Server>,
     ears: Arc<Ears>,
@@ -194,9 +236,25 @@ impl Handle {
             other => return Err(format!("no output called {other}")),
         };
         let cache_dir = text(&config["cache_dir"]).map_or_else(|| std::env::temp_dir().join("rustyamp"), PathBuf::from);
-        let cache = Arc::new(Store::new(cache_dir).namespace("audio", 1, config["cache_bytes"].as_u64()));
+        let store = Store::new(cache_dir);
+        let cache = Arc::new(store.namespace("audio", 1, config["cache_bytes"].as_u64()));
         let mut player = Player::new(output, PlayerOptions::default()).map_err(|e| e.to_string())?;
         let ears = Arc::new(Ears::default());
+        let analyses = Arc::new(rustyamp::cache::analysis_namespace(&store, None));
+        let mut analyzer = Analyzer::new(player.rate(), Some(analyses));
+        let (found, sink, told) = (analyzer.take_events(), player.analysis_sink(), ears.clone());
+        let studied = std::thread::Builder::new()
+            .name("rustyamp-studied".into())
+            .spawn(move || {
+                while let Ok(event) = found.recv() {
+                    if let AnalyzerEvent::Done { id, analysis, .. } = event {
+                        sink.set_analysis(id, analysis);
+                        told.tell(json!({"event": "analysed", "id": id}));
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        let study = Arc::new(Study { analyzer: Mutex::new(analyzer), streams: Mutex::new(HashMap::new()) });
         let incoming = player.take_events();
         let told = ears.clone();
         let events = std::thread::Builder::new()
@@ -216,7 +274,8 @@ impl Handle {
                         PlayerEvent::QueueEnded => json!({"event": "queue_ended"}),
                         PlayerEvent::OutputLost { message } => json!({"event": "output_lost", "message": message}),
                         PlayerEvent::OutputRestored { .. } => json!({"event": "output_restored"}),
-                        PlayerEvent::JoinPlanned { .. } | PlayerEvent::RateChanged { .. } => continue,
+                        PlayerEvent::JoinPlanned { plan, .. } => json!({"event": "join_planned", "overlap": plan.overlap}),
+                        PlayerEvent::RateChanged { .. } => continue,
                     };
                     told.tell(event);
                 }
@@ -227,7 +286,7 @@ impl Handle {
         } else {
             None
         };
-        Ok(Self { player, cache, server, ears, events: Some(events), stopped })
+        Ok(Self { player, study, studied: Some(studied), cache, server, ears, events: Some(events), stopped })
     }
 
     fn net(&mut self) -> Result<&Server, String> {
@@ -240,9 +299,12 @@ impl Handle {
     fn item(&mut self, item: &Value) -> Result<QueueItem, String> {
         let id = item["id"].as_u64().ok_or("an item without an id")?;
         if let Some(path) = item["path"].as_str() {
-            return Ok(QueueItem::file(id, path));
+            let item = QueueItem::file(id, path);
+            self.study.submit(AnalysisJob { id, open: item.open.clone(), key: file_key(path) });
+            return Ok(item);
         }
         let ears = self.ears.clone();
+        let study = Arc::downgrade(&self.study);
         let options = StreamOptions {
             listener: Some(Arc::new(move |event| {
                 ears.tell(match event {
@@ -250,6 +312,16 @@ impl Handle {
                         "event": "quality", "id": id, "name": name, "why": why(reason), "seconds": seconds, "cached": cached,
                     }),
                     StreamEvent::Waiting { seconds } => json!({"event": "waiting", "id": id, "seconds": seconds}),
+                    StreamEvent::Kept { name, .. } => {
+                        // All of it is here: it can be analysed now.
+                        if let Some(study) = study.upgrade() {
+                            let track = study.streams.lock().ok().and_then(|streams| streams.get(&id).cloned());
+                            if let Some(job) = track.and_then(|track| track.analysis(id)) {
+                                study.submit(job);
+                            }
+                        }
+                        json!({"event": "kept", "id": id, "name": name})
+                    }
                 });
             })),
             ..StreamOptions::default()
@@ -280,7 +352,15 @@ impl Handle {
         } else {
             return Err(format!("item {id} has neither a path, a Jellyfin id nor a URL"));
         };
-        Ok(StreamTrack::new(&server.net, &cache, spec, options).item(id))
+        let track = StreamTrack::new(&server.net, &cache, spec, options);
+        let item = track.item(id);
+        if let Some(job) = track.analysis(id) {
+            self.study.submit(job);
+        }
+        if let Ok(mut streams) = self.study.streams.lock() {
+            streams.insert(id, track);
+        }
+        Ok(item)
     }
 
     fn items(&mut self, list: &Value) -> Result<Vec<QueueItem>, String> {
@@ -291,12 +371,26 @@ impl Handle {
         let frames = |ms: &Value, rate: u32| (ms.as_f64().unwrap_or(0.0).max(0.0) / 1000.0 * f64::from(rate)) as u64;
         match command["op"].as_str().ok_or("a command without an op")? {
             "set_queue" => {
+                // Nothing of the old queue is waited for any more.
+                if let Ok(analyzer) = self.study.analyzer.lock() {
+                    analyzer.clear();
+                }
+                if let Ok(mut streams) = self.study.streams.lock() {
+                    streams.clear();
+                }
                 let items = self.items(&command["items"])?;
                 let index = command["index"].as_u64().unwrap_or(0) as usize;
                 let frame = frames(&command["position_ms"], self.player.rate());
                 self.player.set_queue(items, index, frame);
             }
             "set_upcoming" => {
+                if let Ok(mut streams) = self.study.streams.lock() {
+                    // Enough to cover what may still be playing.
+                    if streams.len() > 64 {
+                        let newest = streams.keys().copied().max().unwrap_or(0);
+                        streams.retain(|id, _| id + 64 > newest);
+                    }
+                }
                 let items = self.items(&command["items"])?;
                 self.player.set_upcoming(items);
             }
@@ -376,8 +470,15 @@ pub unsafe extern "C" fn rustyamp_free(handle: *mut Handle) {
     handle.ears.0.store(0, Ordering::Release);
     handle.stopped.store(true, Ordering::Release);
     let events = handle.events.take();
+    let studied = handle.studied.take();
+    if let Ok(mut streams) = handle.study.streams.lock() {
+        streams.clear();
+    }
     let _ = catch_unwind(AssertUnwindSafe(move || {
         drop(handle);
+        if let Some(studied) = studied {
+            let _ = studied.join();
+        }
         // The player is gone, so its events have come to an end.
         if let Some(events) = events {
             let _ = events.join();

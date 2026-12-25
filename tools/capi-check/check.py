@@ -141,6 +141,26 @@ error = wait(lambda e: e["event"] == "error")
 after = wait(lambda e: e["event"] == "now_playing" and e["id"] == 8)
 say(error and error["id"] == 7 and error["kind"] == "notfound" and after, f"a missing file is reported and passed over: {error}")
 
+# Fades: tracks are analysed by themselves, and the join planned from that.
+wait.seen = len(events)
+say(command(handle, op="fades", mode="crossfade", crossfade_secs=4) == 0 and command(handle, op="fades", mode="nonsense") == -1, "fades are set, and a mode that does not exist is refused")
+command(handle, op="set_queue", items=[{"id": 9, "path": files[0]}, {"id": 10, "path": files[1]}], index=0, position_ms=0)
+seen = wait.seen
+done = {wait(lambda e: e["event"] == "analysed", 60.0)["id"], wait(lambda e: e["event"] == "analysed", 60.0)["id"]}
+say(done == {9, 10}, f"both tracks are analysed without being asked: {done}")
+wait.seen = seen
+join = None
+while True:
+    event = wait(lambda e: e["event"] == "join_planned", 5.0)
+    if event is None:
+        break
+    join = event
+say(join and 3.0 < join["overlap"] < 5.0, f"and their join becomes the crossfade asked for: {join}")
+command(handle, op="fades", mode="sweet")
+join = wait(lambda e: e["event"] == "join_planned", 5.0)
+say(join and join["overlap"] < 3.0, f"or a fade fitted to the two tracks: {join}")
+command(handle, op="fades", mode="off")
+
 for volume in (0.5, 0.0, 1.0):
     lib.rustyamp_set_volume(handle, volume)
 say(True, "the volume is set")
@@ -154,6 +174,10 @@ if session:
     time.sleep(1.5)
     at = position(handle)
     say(at and at[0] == 20 and 0.8 < at[1] < 2.5, f"and its position runs: {at}")
+    wait.seen = 0
+    kept = wait(lambda e: e["event"] == "kept" and e["id"] == 20, 20.0)
+    analysed = wait(lambda e: e["event"] == "analysed" and e["id"] == 20, 60.0)
+    say(kept and analysed, "once it is all in the cache it is analysed from there")
     command(handle, op="ceiling", bits=100_000)
     command(handle, op="set_queue", items=[item(21, tracks[1])], index=0, position_ms=0)
     quality = wait(lambda e: e["event"] == "quality" and e["id"] == 21)

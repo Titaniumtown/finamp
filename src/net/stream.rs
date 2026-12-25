@@ -101,6 +101,9 @@ pub enum StreamEvent {
     Playing { variant: usize, name: String, seconds: f64, why: Why, cached: bool },
     /// Playing waits for the network.
     Waiting { seconds: f64 },
+    /// All of this quality is in the cache now: the track can be
+    /// analysed from there (see [`StreamTrack::analysis`]).
+    Kept { variant: usize, name: String },
 }
 
 pub type Listener = Arc<dyn Fn(StreamEvent) + Send + Sync>;
@@ -244,6 +247,10 @@ impl Shared {
         let v = &self.spec.variants[variant];
         let key = v.cache_key.clone().unwrap_or_else(scratch_key);
         let feed = Arc::new(Feed::ranged(&self.net, &self.cache, &key, v.cache_key.is_some(), request.clone())?);
+        if let (Some(listener), true) = (self.options.listener.clone(), v.cache_key.is_some()) {
+            let name = v.name.clone();
+            feed.control.when_kept(move || listener(StreamEvent::Kept { variant, name }));
+        }
         files[variant] = Arc::downgrade(&feed);
         Ok(feed)
     }
@@ -313,6 +320,24 @@ impl StreamTrack {
                 *shared.warm.lock().unwrap_or_else(|p| p.into_inner()) = Some(feed);
             }
         }
+    }
+
+    /// The track for [`crate::analyzer::Analyzer`], as `id`: read from
+    /// the cache, in the best quality that is whole there. `None` while
+    /// none is; [`StreamEvent::Kept`] says when one has come. Analysing
+    /// never fetches anything.
+    pub fn analysis(&self, id: u64) -> Option<crate::analyzer::AnalysisJob> {
+        let shared = self.shared.clone();
+        let variant = (0..shared.spec.variants.len()).find(|&i| shared.cached(i))?;
+        let key = shared.spec.variants[variant].cache_key.clone()?;
+        let stored = key.clone();
+        let open: Opener = Arc::new(move |rate| {
+            let v = &shared.spec.variants[variant];
+            let entry = shared.cache.open(&key).ok_or_else(|| Error::new(ErrorKind::Io, "no longer in the cache"))?;
+            let source = FileSource::new(TrackDecoder::open(Box::new(entry), v.extension.as_deref())?, rate)?;
+            Ok(Box::new(source) as Box<dyn PcmSource>)
+        });
+        Some(crate::analyzer::AnalysisJob { id, open, key: Some(stored) })
     }
 
     /// How many times the track has moved to another quality, and how
@@ -386,6 +411,7 @@ impl ByteSource for Watched {
         }
         let n = self.inner.read_at(offset, buf)?;
         self.eye.at.store(offset + n as u64, Ordering::Release);
+        self.feed.touch();
         Ok(n)
     }
 
@@ -553,6 +579,8 @@ fn prepare_inner(
                 feed.control.ahead_limit.store(limit.max(64 * 1024), Ordering::Relaxed);
             }
             let bytes_per_second = measured.unwrap_or(nominal);
+            // Twenty seconds of it are fetched whatever else is going on.
+            feed.control.urgent.store(((20.0 * bytes_per_second) as u64).max(256 * 1024), Ordering::Relaxed);
             let (made, head) = (false, Vec::new());
             let feed = Some(feed);
             Ok(Leg { variant, source, origin: 0, local: start, feed, made, eye, bytes_per_second, head, head_taken: 0 }

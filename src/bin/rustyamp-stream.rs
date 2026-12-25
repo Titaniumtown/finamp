@@ -84,6 +84,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "at": at, "track": n, "playing": name, "from": seconds, "why": format!("{why:?}"), "cached": cached,
                     }),
                     StreamEvent::Waiting { seconds } => serde_json::json!({"at": at, "track": n, "waiting": seconds}),
+                    StreamEvent::Kept { name, .. } => serde_json::json!({"at": at, "track": n, "kept": name}),
                 };
                 eprintln!("{said}");
                 log.lock().unwrap().push(said);

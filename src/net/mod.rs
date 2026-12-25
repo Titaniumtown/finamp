@@ -83,6 +83,10 @@ struct Inner {
     ceiling: AtomicU64,
     /// Wakes whatever waits before trying again.
     nudge: Notify,
+    /// The fetches of files, which take turns: see `fetch.rs`.
+    turns: Mutex<Vec<std::sync::Weak<fetch::Control>>>,
+    serial: AtomicU64,
+    since: std::time::Instant,
     stop: Mutex<Option<oneshot::Sender<()>>>,
     thread: Mutex<Option<JoinHandle<()>>>,
     thread_id: ThreadId,
@@ -124,6 +128,9 @@ impl Net {
             options,
             ceiling: AtomicU64::new(0),
             nudge: Notify::new(),
+            turns: Mutex::new(Vec::new()),
+            serial: AtomicU64::new(1),
+            since: std::time::Instant::now(),
             stop: Mutex::new(Some(stop_tx)),
             thread_id: thread.thread().id(),
             thread: Mutex::new(Some(thread)),
@@ -144,6 +151,19 @@ impl Net {
 
     pub(crate) fn handle(&self) -> &tokio::runtime::Handle {
         &self.0.handle
+    }
+
+    pub(crate) fn turns(&self) -> &Mutex<Vec<std::sync::Weak<fetch::Control>>> {
+        &self.0.turns
+    }
+
+    pub(crate) fn next_serial(&self) -> u64 {
+        self.0.serial.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Milliseconds since the network side started; never 0.
+    pub(crate) fn clock(&self) -> u64 {
+        self.0.since.elapsed().as_millis() as u64 + 1
     }
 
     /// The most a track is to be fetched at on the network in use, in
