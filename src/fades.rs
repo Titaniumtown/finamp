@@ -138,6 +138,7 @@ mod tests {
                 start_ramp: ramp(fade_in),
                 end_ramp: ramp(fade_out),
                 gain_db: 0.0,
+                ..Default::default()
             },
             edges: TrackEdges::default(),
         }

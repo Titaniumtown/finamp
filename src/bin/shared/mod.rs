@@ -30,6 +30,7 @@ pub struct Options {
     /// Play without analysing: tracks join end to end.
     pub no_analysis: bool,
     pub paused: bool,
+    pub leveling: rustyamp::leveling::Leveling,
     pub tracks: Vec<PathBuf>,
     /// Options the tool handles itself, as `(name, value)`.
     pub extra: Vec<(String, String)>,
@@ -52,6 +53,7 @@ pub fn options(own: &[&str]) -> Result<Options, Error> {
         cache_dir: default_cache_dir(),
         no_analysis: false,
         paused: false,
+        leveling: Default::default(),
         tracks: Vec::new(),
         extra: Vec::new(),
     };
@@ -76,6 +78,15 @@ pub fn options(own: &[&str]) -> Result<Options, Error> {
             "--no-cache" => o.cache_dir = None,
             "--no-analysis" => o.no_analysis = true,
             "--paused" => o.paused = true,
+            "--leveling" => {
+                o.leveling.mode = match value("--leveling")?.as_str() {
+                    "off" => rustyamp::leveling::LevelMode::Off,
+                    "track" => rustyamp::leveling::LevelMode::Track,
+                    "album" => rustyamp::leveling::LevelMode::Album,
+                    other => return Err(format!("unknown leveling mode {other}").into()),
+                }
+            }
+            "--target" => o.leveling.target_lufs = value("--target")?.parse()?,
             name if own.contains(&name) => {
                 let v = value(name)?;
                 o.extra.push((name.to_string(), v));

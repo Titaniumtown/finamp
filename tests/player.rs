@@ -54,7 +54,7 @@ fn item(id: u64, bytes: Arc<[u8]>) -> QueueItem {
         }),
         analysis: None,
         tag: TrackTag::default(),
-        gain_db: 0.0,
+        level: Default::default(),
     }
 }
 
@@ -204,7 +204,7 @@ fn a_track_that_cannot_be_opened_is_reported_and_skipped() {
         open: Arc::new(|_| Err("no such file".into())),
         analysis: None,
         tag: TrackTag::default(),
-        gain_db: 0.0,
+        level: Default::default(),
     };
     player.set_queue(vec![item(1, wav(20_000, 0, 100)), broken, item(3, wav(20_000, 0, 300))], 0, 0);
     let audio = pull(&out, 45_000);
@@ -248,7 +248,7 @@ fn a_slow_track_makes_playback_wait_not_glitch() {
         }),
         analysis: None,
         tag: TrackTag::default(),
-        gain_db: 0.0,
+        level: Default::default(),
     };
     player.set_queue(vec![slow], 0, 0);
     pull(&out, 10_000);
@@ -303,4 +303,69 @@ fn appending_after_the_end_carries_on() {
     let audio = pull(&out, 9_600);
     assert_eq!(audio[5_000 * 2 + 1], 200.0 / 32768.0);
     assert!(events(&player).contains(&PlayerEvent::NowPlaying { id: 2, index: 1 }));
+}
+
+#[test]
+fn leveling_turns_a_track_by_its_gain_and_leaves_others_alone() {
+    use rustyamp::leveling::{LevelFacts, LevelMode, Leveling};
+    let (output, out) = ManualOutput::new(RATE);
+    let options = PlayerOptions { leveling: Leveling { mode: LevelMode::Track, ..Default::default() }, ..Default::default() };
+    let player = Player::new(Box::new(output), options).expect("starts");
+    let quiet = item(1, wav(20_000, 0, 8000)).with_level(LevelFacts { fixed_gain_db: Some(-6.0), ..Default::default() });
+    // Nothing is known about the second track, so it plays as it is.
+    player.set_queue(vec![quiet, item(2, wav(20_000, 0, 8000))], 0, 0);
+    let audio = pull(&out, 41_000);
+    let gain = 10f32.powf(-6.0 / 20.0);
+    for i in (0..20_000).step_by(97) {
+        assert_eq!(audio[(DELAY + i) * 2], left(i as u32) * gain, "leveled track, frame {i}");
+        assert_eq!(audio[(DELAY + 20_000 + i) * 2], left(i as u32), "plain track, frame {i}");
+    }
+    assert_eq!(audio[(DELAY + 100) * 2 + 1], 8000.0 / 32768.0 * gain);
+}
+
+fn analysed(mut item: QueueItem, frames: u64, album: &str, track: u32) -> QueueItem {
+    use rustyamp::analysis::TrackProfile;
+    use rustyamp::cache::TrackAnalysis;
+    let profile = TrackProfile { rate: RATE, frames_total: frames, ..Default::default() };
+    item.analysis = Some(Arc::new(TrackAnalysis { profile, edges: Default::default() }));
+    item.tag = TrackTag { album: Some(album.into()), disc: Some(1), track: Some(track), long_form: false };
+    item
+}
+
+fn planned_overlaps(player: &Player) -> Vec<f32> {
+    let mut overlaps = Vec::new();
+    for event in player.events().try_iter() {
+        if let PlayerEvent::JoinPlanned { plan, .. } = event {
+            overlaps.push(plan.overlap);
+        }
+    }
+    overlaps
+}
+
+#[test]
+fn an_album_in_order_plays_gapless_and_a_mix_crossfades() {
+    use rustyamp::fades::{FadeMode, FadeSettings};
+    let fades = FadeSettings { mode: FadeMode::Crossfade, crossfade_secs: 0.5, ..Default::default() };
+    let track = |id: u64, album: &str, number: u32| analysed(item(id, wav(96_000, 0, 100 * id as i16)), 96_000, album, number);
+
+    let (output, out) = ManualOutput::new(RATE);
+    let player = Player::new(Box::new(output), PlayerOptions { fades, ..Default::default() }).expect("starts");
+    player.set_queue(vec![track(1, "one", 1), track(2, "one", 2), track(3, "one", 3)], 0, 0);
+    let audio = pull(&out, 3 * 96_000 + 2_000);
+    assert_eq!(planned_overlaps(&player), [0.0, 0.0]);
+    // Each track runs to its last frame before the next begins.
+    assert_eq!(audio[(DELAY + 95_999) * 2 + 1], 100.0 / 32768.0);
+    assert_eq!(audio[(DELAY + 96_000) * 2 + 1], 200.0 / 32768.0);
+    assert_eq!(audio[(DELAY + 191_999) * 2 + 1], 200.0 / 32768.0);
+    assert_eq!(audio[(DELAY + 192_000) * 2 + 1], 300.0 / 32768.0);
+
+    let (output, out) = ManualOutput::new(RATE);
+    let player = Player::new(Box::new(output), PlayerOptions { fades, ..Default::default() }).expect("starts");
+    player.set_queue(vec![track(1, "one", 4), track(2, "two", 7), track(3, "three", 2)], 0, 0);
+    let audio = pull(&out, 3 * 96_000);
+    assert_eq!(planned_overlaps(&player), [0.5, 0.5]);
+    // Half a second before the first track's end the second is coming in.
+    let mid = audio[(DELAY + 96_000 - 12_000) * 2 + 1] * 32768.0;
+    // An equal-power crossfade: both at 0.707 in the middle.
+    assert!((mid - 212.13).abs() < 1.0, "both tracks sound: {mid}");
 }

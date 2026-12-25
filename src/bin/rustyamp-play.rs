@@ -3,12 +3,17 @@
 //! Usage: rustyamp-play [--fade off|crossfade|sweet|sweeter] [--max SECS]
 //!                [--crossfade SECS] [--cache DIR | --no-cache] [--tail SECS] [--start SECS]
 //!                [--output device|null] [--no-analysis] [--for SECS] [--report SECS]
+//!                [--leveling off|track|album] [--target LUFS]
 //!                TRACK [TRACK...]
 //!
 //! `--max` is the longest Sweet or Sweeter fade. `--tail` skips each track
 //! to that many seconds before its transition, and stops that many seconds
 //! into the last track, to audition transitions. Analyses are kept in the
 //! cache directory (default: the user cache directory).
+//!
+//! `--leveling` turns volume leveling on: by the files' ReplayGain or R128
+//! tags where they have them, by the engine's own measurement otherwise.
+//! `--target` is the loudness to aim for (default -18 LUFS).
 //!
 //! `--output null` plays to nowhere at the pace of a real device, at
 //! 48000 Hz or at the rate given as `null:HZ`.
@@ -90,10 +95,20 @@ fn main() -> Result<(), shared::Error> {
             item.analysis = Some(Arc::new(analysis));
         }
     }
+    // Tags give album, disc and track for the album rule, and gains for
+    // leveling.
+    for (item, path) in items.iter_mut().zip(&options.tracks) {
+        if let Ok(track) = rustyamp::decode::TrackDecoder::open_file(path) {
+            let tags = &track.info().tags;
+            item.tag = tags.track_tag();
+            item.level = rustyamp::leveling::LevelFacts::from_tags(tags);
+        }
+    }
     let last = items.len() - 1;
     let name = |index: usize| options.tracks[index].file_name().unwrap_or_default().to_string_lossy().into_owned();
 
-    let player = Player::new(output, PlayerOptions { fades: options.settings, ..Default::default() })?;
+    let player_options = PlayerOptions { fades: options.settings, leveling: options.leveling, ..Default::default() };
+    let player = Player::new(output, player_options)?;
     let mut meter = meter::Meter::start();
     let mut since = player.stats();
     let started = Instant::now();

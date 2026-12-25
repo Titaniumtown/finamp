@@ -1,16 +1,18 @@
 //! Decodes a file to raw interleaved stereo (32-bit float, little-endian)
 //! and reports what it found, for checking the decoder against others.
 //!
-//!   rustyamp-decode FILE [--out RAW] [--rate HZ] [--seek FRAME] [--frames N]
+//!   rustyamp-decode FILE [--out RAW] [--rate HZ] [--seek FRAME] [--frames N] [--loudness]
 //!
 //! Without `--rate` the track is decoded at its own rate. `--seek` starts
-//! at that frame; `--frames` stops after that many.
+//! at that frame; `--frames` stops after that many. `--loudness` also
+//! measures what was decoded: loudness in LUFS and the largest sample.
 
 use std::io::Write;
 use std::path::Path;
 use std::time::Instant;
 
 use rustyamp::decode::{opus_library, FileSource, TrackDecoder};
+use rustyamp::leveling::LoudnessMeter;
 use rustyamp::source::PcmSource;
 use rustyamp::CHANNELS;
 
@@ -18,6 +20,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut file = None;
     let (mut out, mut rate, mut seek, mut limit) = (None, None, None, u64::MAX);
+    let mut measure = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut value = || it.next().ok_or(format!("{a} needs a value"));
@@ -26,6 +29,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--rate" => rate = Some(value()?.parse::<u32>()?),
             "--seek" => seek = Some(value()?.parse::<u64>()?),
             "--frames" => limit = value()?.parse::<u64>()?,
+            "--loudness" => measure = true,
             _ => file = Some(a.clone()),
         }
     }
@@ -38,8 +42,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut track = TrackDecoder::open_file(Path::new(&file))?;
     let info = track.info().clone();
     let mut frames = 0u64;
+    let mut meter = measure.then(|| LoudnessMeter::new(rate.unwrap_or(info.rate)));
     let mut write = |block: &[f32], frames: &mut u64| -> std::io::Result<()> {
         let take = (block.len() / CHANNELS).min((limit - *frames) as usize);
+        if let Some(meter) = meter.as_mut() {
+            meter.push(&block[..take * CHANNELS]);
+        }
         if let Some(w) = sink.as_mut() {
             // Safety: f32 has no padding and any byte pattern is valid to write.
             let bytes = unsafe { std::slice::from_raw_parts(block.as_ptr() as *const u8, take * CHANNELS * 4) };
@@ -79,6 +87,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     let seconds = started.elapsed().as_secs_f64();
+    let (loudness, peak) = meter.as_ref().map_or((None, None), LoudnessMeter::finish);
     let text = |v: &Option<String>| serde_json::json!(v);
     println!(
         "{}",
@@ -91,6 +100,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "frames": frames,
             "seconds": seconds,
             "header_gain_db": info.header_gain_db,
+            "loudness_lufs": loudness,
+            "peak": peak,
             "opus_library": opus_library(),
             "tags": {
                 "title": text(&info.tags.title),

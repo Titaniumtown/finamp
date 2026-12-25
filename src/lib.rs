@@ -9,6 +9,7 @@ pub mod decode;
 pub mod device;
 pub mod dsp;
 pub mod fades;
+pub mod leveling;
 pub mod output;
 pub mod player;
 pub mod store;

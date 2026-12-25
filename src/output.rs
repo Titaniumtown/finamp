@@ -32,6 +32,9 @@ pub(crate) struct Shared {
     underrun_frames: AtomicU64,
     /// The engine has nothing more to play, so an empty buffer is expected.
     finished: AtomicBool,
+    /// The engine is getting the audio after a jump ready, so an empty
+    /// buffer is expected for a moment.
+    pending: AtomicBool,
     /// Delay between taking audio out and hearing it, in frames.
     latency_frames: AtomicU64,
     /// How many times the output has asked for audio.
@@ -79,6 +82,7 @@ pub fn buffer(rate: u32, buffer_secs: f32, wake_below_secs: f32, engine: Thread)
         taken: AtomicU64::new(0),
         underrun_frames: AtomicU64::new(0),
         finished: AtomicBool::new(false),
+        pending: AtomicBool::new(false),
         latency_frames: AtomicU64::new(0),
         pulls: AtomicU64::new(0),
     });
@@ -149,6 +153,10 @@ impl Feed {
         self.shared.finished.store(finished, Ordering::Release);
     }
 
+    pub fn set_pending(&self, pending: bool) {
+        self.shared.pending.store(pending, Ordering::Release);
+    }
+
     pub fn stats(&self) -> OutputStats {
         OutputStats {
             underrun_frames: self.shared.underrun_frames.load(Ordering::Relaxed),
@@ -163,6 +171,15 @@ impl Feed {
 }
 
 impl Shared {
+    /// Says that audio is on its way, from outside the engine thread.
+    pub(crate) fn expect_audio(&self) {
+        self.finished.store(false, Ordering::Release);
+    }
+
+    fn silence_expected(&self) -> bool {
+        self.finished.load(Ordering::Acquire) || self.pending.load(Ordering::Acquire)
+    }
+
     pub(crate) fn taken_frames(&self) -> u64 {
         self.taken.load(Ordering::Acquire) / CHANNELS as u64
     }
@@ -230,7 +247,7 @@ impl Drain {
             self.taken += n as u64;
             if n < out.len() {
                 out[n..].fill(0.0);
-                if !shared.finished.load(Ordering::Acquire) {
+                if !shared.silence_expected() {
                     shared.underrun_frames.fetch_add(((out.len() - n) / CHANNELS) as u64, Ordering::Relaxed);
                 }
             }
@@ -298,7 +315,7 @@ impl Drain {
                     frame.iter_mut().for_each(|s| *s *= gain);
                 }
             }
-            if n < out.len() - at && !self.shared.finished.load(Ordering::Acquire) {
+            if n < out.len() - at && !self.shared.silence_expected() {
                 self.shared.underrun_frames.fetch_add(((out.len() - at - n) / CHANNELS) as u64, Ordering::Relaxed);
             }
             at += n;

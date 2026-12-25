@@ -18,9 +18,10 @@ use crate::cache::TrackAnalysis;
 use crate::decode::FileSource;
 use crate::dsp::Limiter;
 use crate::fades::{plan_join, FadeSettings, JoinTrack};
+use crate::leveling::{LevelFacts, LevelMode, Leveling};
 use crate::output::{self, Feed, Output, OutputChange, OutputStats, SharedDrain};
-use crate::source::PcmSource;
-use crate::sweeter::policy::TrackTag;
+use crate::source::{PcmSource, Scaled};
+use crate::sweeter::policy::{is_consecutive_albums, TrackTag};
 use crate::sweeter::queue::{QueueEvent, QueueMixer};
 use crate::sweeter::Plan;
 use crate::CHANNELS;
@@ -49,8 +50,10 @@ pub struct QueueItem {
     /// its neighbours without a fade.
     pub analysis: Option<Arc<TrackAnalysis>>,
     pub tag: TrackTag,
-    /// Leveling gain in dB.
-    pub gain_db: f32,
+    /// What is known about the track's loudness, for volume leveling.
+    /// The engine's own measurement is taken from `analysis` when there
+    /// is none here.
+    pub level: LevelFacts,
 }
 
 impl QueueItem {
@@ -61,7 +64,7 @@ impl QueueItem {
             let source = FileSource::open(&path, rate).map_err(|e| format!("{}: {e}", path.display()))?;
             Ok(Box::new(source) as Box<dyn PcmSource>)
         });
-        Self { id, open, analysis: None, tag: TrackTag::default(), gain_db: 0.0 }
+        Self { id, open, analysis: None, tag: TrackTag::default(), level: LevelFacts::default() }
     }
 
     pub fn with_analysis(mut self, analysis: Arc<TrackAnalysis>) -> Self {
@@ -73,14 +76,19 @@ impl QueueItem {
         self.tag = tag;
         self
     }
+
+    pub fn with_level(mut self, level: LevelFacts) -> Self {
+        self.level = level;
+        self
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct PlayerOptions {
+    /// How tracks are joined. Its `leveling` flag is set by the engine
+    /// from `leveling`.
     pub fades: FadeSettings,
-    /// Whether the queue plays whole albums in order, which keeps album
-    /// tracks gapless.
-    pub queue_is_albums: bool,
+    pub leveling: Leveling,
     pub ahead: AheadOptions,
     /// Seconds of rendered audio kept ready for the output, and the level
     /// at which the engine wakes to render more.
@@ -93,7 +101,7 @@ impl Default for PlayerOptions {
     fn default() -> Self {
         Self {
             fades: FadeSettings::default(),
-            queue_is_albums: false,
+            leveling: Leveling::default(),
             ahead: AheadOptions::default(),
             output_buffer_secs: 1.0,
             output_refill_secs: 0.5,
@@ -165,6 +173,7 @@ enum Command {
     Audition(f32),
     Stop,
     SetFades(FadeSettings),
+    SetLeveling(Leveling),
     Shutdown,
 }
 
@@ -234,6 +243,13 @@ impl Player {
     }
 
     fn send(&self, command: Command) {
+        if matches!(command, Command::SetQueue { .. } | Command::Append(_) | Command::Jump(_) | Command::Next) {
+            // Audio is likely on its way: an output that waits for it
+            // should not take the silence until then for the end.
+            if let Some(shared) = self.status.output.lock().ok().and_then(|o| o.clone()) {
+                shared.expect_audio();
+            }
+        }
         if let Ok(mut queue) = self.status.commands.lock() {
             queue.push_back(command);
         }
@@ -293,6 +309,12 @@ impl Player {
 
     pub fn set_fades(&self, fades: FadeSettings) {
         self.send(Command::SetFades(fades));
+    }
+
+    /// Changes volume leveling. It applies from the next track that is
+    /// opened; the one playing keeps the gain it started with.
+    pub fn set_leveling(&self, leveling: Leveling) {
+        self.send(Command::SetLeveling(leveling));
     }
 
     /// What has happened since the last look.
@@ -363,6 +385,9 @@ struct Engine {
     limiter: Limiter,
     block: Vec<f32>,
     queue: Vec<QueueItem>,
+    /// The queue is whole albums in order, which are played gapless and
+    /// leveled as albums.
+    queue_is_albums: bool,
     /// Changes whenever the queue is replaced, so mixer events from an old
     /// queue are not mistaken for the new one's.
     generation: u64,
@@ -394,6 +419,8 @@ impl Engine {
         feed.set_finished(true);
         let mut limiter = Limiter::new(rate);
         limiter.enabled = options.limiter;
+        let mut options = options;
+        options.fades.leveling = options.leveling.mode != LevelMode::Off;
         let mut engine = Self {
             rate,
             realtime: output.realtime(),
@@ -407,6 +434,7 @@ impl Engine {
             limiter,
             block: vec![0.0; BLOCK_FRAMES * CHANNELS],
             queue: Vec::new(),
+            queue_is_albums: false,
             generation: 0,
             current: None,
             next: None,
@@ -420,6 +448,12 @@ impl Engine {
         };
         engine.output.start(engine.drain.clone())?;
         Ok(engine)
+    }
+
+    /// Works out what kind of queue this is, after it has changed.
+    fn judge_queue(&mut self) {
+        let tags: Vec<TrackTag> = self.queue.iter().map(|item| item.tag.clone()).collect();
+        self.queue_is_albums = is_consecutive_albums(&tags);
     }
 
     fn emit(&self, event: PlayerEvent) {
@@ -446,9 +480,25 @@ impl Engine {
         }
     }
 
+    /// The leveling gain for the track at `index`, in dB.
+    fn gain_db(&self, index: usize) -> f32 {
+        let item = &self.queue[index];
+        let mut facts = item.level;
+        if let Some(analysis) = item.analysis.as_ref() {
+            facts.measured_lufs = facts.measured_lufs.or(analysis.profile.loudness_lufs);
+            facts.measured_peak = facts.measured_peak.or(analysis.profile.peak);
+        }
+        self.options.leveling.gain_db(&facts, self.queue_is_albums).0
+    }
+
     fn open(&self, index: usize) -> (Box<dyn PcmSource>, Lined) {
         let (open, rate) = (self.queue[index].open.clone(), self.rate);
-        let source = DecodeAhead::start(rate, self.options.ahead, move || open(rate));
+        let gain_db = self.gain_db(index);
+        let source = DecodeAhead::start(rate, self.options.ahead, move || {
+            let source = open(rate)?;
+            // At 0 dB the audio is left exactly as it is.
+            Ok(if gain_db == 0.0 { source } else { Box::new(Scaled::new(source, 10f32.powf(gain_db / 20.0))) })
+        });
         let lined = Lined { index, probe: source.probe(), counted: 0 };
         (Box::new(source), lined)
     }
@@ -457,7 +507,7 @@ impl Engine {
     fn cut(&mut self) {
         self.feed.flush();
         // Silence until the new audio is ready is expected, not a fault.
-        self.feed.set_finished(true);
+        self.feed.set_pending(true);
         self.limiter = Limiter::new(self.rate);
         self.limiter.enabled = self.options.limiter;
         self.starting = true;
@@ -473,6 +523,8 @@ impl Engine {
             self.next = None;
             self.halted = true;
             self.cut();
+            // Report what the stop ended.
+            self.handle_mixer_events();
             return;
         }
         self.start(index, frame);
@@ -492,6 +544,7 @@ impl Engine {
         self.current = Some(lined);
         self.next = None;
         self.idle = false;
+        self.feed.set_finished(false);
         self.line_up();
     }
 
@@ -503,13 +556,14 @@ impl Engine {
         if self.next.is_some() || index >= self.queue.len() {
             return;
         }
+        let (gain_from, gain_to) = (self.gain_db(current), self.gain_db(index));
         let (from, to) = (&self.queue[current], &self.queue[index]);
         let plan = match (from.analysis.as_ref(), to.analysis.as_ref()) {
             (Some(a), Some(b)) => plan_join(
                 &self.options.fades,
-                self.options.queue_is_albums,
-                &JoinTrack { analysis: a, tag: &from.tag, gain_db: from.gain_db },
-                &JoinTrack { analysis: b, tag: &to.tag, gain_db: to.gain_db },
+                self.queue_is_albums,
+                &JoinTrack { analysis: a, tag: &from.tag, gain_db: gain_from },
+                &JoinTrack { analysis: b, tag: &to.tag, gain_db: gain_to },
             ),
             _ => Plan::default(),
         };
@@ -545,11 +599,13 @@ impl Engine {
         match command {
             Command::SetQueue { items, index, frame } => {
                 self.queue = items;
+                self.judge_queue();
                 self.generation += 1;
                 self.play(index, frame);
             }
             Command::Append(items) => {
                 self.queue.extend(items);
+                self.judge_queue();
                 // Carry on if the queue had run out; otherwise the new
                 // tracks may include the one to line up next.
                 let after = self.last_ended.map_or(0, |i| i + 1);
@@ -592,8 +648,12 @@ impl Engine {
                 let end = self.queue.len();
                 self.play(end, 0);
             }
+            Command::SetLeveling(leveling) => {
+                self.options.leveling = leveling;
+                self.options.fades.leveling = leveling.mode != LevelMode::Off;
+            }
             Command::SetFades(fades) => {
-                self.options.fades = fades;
+                self.options.fades = FadeSettings { leveling: self.options.leveling.mode != LevelMode::Off, ..fades };
                 // Plan the coming join again, unless it is already audible.
                 if self.next.is_some() && self.mixer.clear_next() {
                     self.next = None;
@@ -601,6 +661,9 @@ impl Engine {
                 }
             }
             Command::Shutdown => return false,
+        }
+        if self.idle {
+            self.feed.set_finished(true);
         }
         true
     }
@@ -725,7 +788,7 @@ impl Engine {
             self.feed.push(&self.block);
             if self.starting {
                 self.starting = false;
-                self.feed.set_finished(false);
+                self.feed.set_pending(false);
             }
             self.status.blocks.fetch_add(1, Ordering::Relaxed);
             if plain {

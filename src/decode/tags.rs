@@ -47,6 +47,16 @@ fn text(value: &RawValue) -> Option<String> {
 }
 
 impl Tags {
+    /// What the transition rules need to know: album, disc and track.
+    pub fn track_tag(&self) -> crate::sweeter::policy::TrackTag {
+        crate::sweeter::policy::TrackTag {
+            album: self.album.clone(),
+            disc: self.disc,
+            track: self.track,
+            long_form: false,
+        }
+    }
+
     fn take(&mut self, tag: &Tag) {
         fn set<T>(slot: &mut Option<T>, value: Option<T>) {
             if slot.is_none() {

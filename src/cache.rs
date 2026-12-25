@@ -20,7 +20,7 @@ use crate::sweeter::{EdgeProfile, TrackEdges};
 const MAGIC: &[u8; 3] = b"RAA";
 /// Bump when the analysis or this layout changes; older entries are then
 /// re-analysed.
-pub const FORMAT_VERSION: u8 = 1;
+pub const FORMAT_VERSION: u8 = 2;
 
 /// Everything kept about one track.
 #[derive(Clone, Debug)]
@@ -175,6 +175,10 @@ pub fn encode(a: &TrackAnalysis, vocal_id: u8) -> Vec<u8> {
     w.u64(a.profile.frames_total);
     w.ramp(&a.profile.start_ramp);
     w.ramp(&a.profile.end_ramp);
+    for measured in [a.profile.loudness_lufs, a.profile.peak] {
+        w.u8(u8::from(measured.is_some()));
+        w.f32(measured.unwrap_or(0.0));
+    }
     let e = &a.edges;
     w.f32(e.duration);
     w.f32(e.tail_start);
@@ -202,6 +206,13 @@ pub fn decode(data: &[u8], vocal_id: u8) -> Option<TrackAnalysis> {
     let frames_total = r.u64()?;
     let start_ramp = r.ramp()?;
     let end_ramp = r.ramp()?;
+    let mut measured = [None; 2];
+    for slot in &mut measured {
+        let present = r.u8()? != 0;
+        let value = r.f32()?;
+        *slot = present.then_some(value);
+    }
+    let [loudness_lufs, peak] = measured;
     let mut edges = TrackEdges { duration: r.f32()?, tail_start: r.f32()?, ..Default::default() };
     edges.body_db = r.f32()?;
     edges.bass_body_db = r.f32()?;
@@ -211,7 +222,7 @@ pub fn decode(data: &[u8], vocal_id: u8) -> Option<TrackAnalysis> {
     edges.phrases = r.millis()?;
     edges.bars = r.millis()?;
     (r.at == data.len()).then_some(TrackAnalysis {
-        profile: TrackProfile { rate, frames_total, start_ramp, end_ramp, gain_db: 0.0 },
+        profile: TrackProfile { rate, frames_total, start_ramp, end_ramp, gain_db: 0.0, loudness_lufs, peak },
         edges,
     })
 }
@@ -285,6 +296,8 @@ mod tests {
             start_ramp: vec![RampPoint { db: -30.0, t: 0.1 }, RampPoint { db: -16.0, t: 1.4 }],
             end_ramp: vec![RampPoint { db: -16.0, t: 2.5 }],
             gain_db: 0.0,
+            loudness_lufs: Some(-9.75),
+            peak: Some(0.98),
         };
         TrackAnalysis { profile, edges }
     }
@@ -303,6 +316,7 @@ mod tests {
         assert!(packed.len() < 60_000, "{} bytes", packed.len());
         let b = decode(&packed, 3).expect("decodes");
         assert_eq!(b.profile.frames_total, a.profile.frames_total);
+        assert_eq!((b.profile.loudness_lufs, b.profile.peak), (Some(-9.75), Some(0.98)));
         assert_eq!(b.profile.start_ramp.len(), 2);
         assert_eq!(b.profile.end_ramp[0].t, 2.5);
         assert_eq!(b.edges.duration, a.edges.duration);

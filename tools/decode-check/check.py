@@ -234,6 +234,22 @@ def downmix_check(src, stem):
                 wide["failed"].append(f"{layout} {ext}: " + e.stderr.decode(errors="replace").strip()[-120:])
 
 
+def loudness_check(src):
+    """The engine's loudness measurement against ffmpeg's EBU R128 meter."""
+    said = subprocess.run(["ffmpeg", "-v", "info", "-nostats", "-i", src, "-map", "0:a:0", "-af", "ebur128=peak=sample",
+                           "-f", "null", "-"], capture_output=True).stderr.decode(errors="replace")
+    summary = said[said.rfind("Summary:"):]
+    theirs = float(summary.split("I:")[1].split("LUFS")[0])
+    their_peak = float(summary.split("Peak:")[1].split("dBFS")[0])
+    mine = ours(src, None, "--loudness")
+    loud["n"] += 1
+    loud["lufs"] = max(loud["lufs"], abs(mine["loudness_lufs"] - theirs))
+    loud["peak"] = max(loud["peak"], abs(20 * np.log10(mine["peak"]) - their_peak))
+
+
+loud = dict(n=0, lufs=0.0, peak=0.0)
+
+
 def report(ok, text):
     results.append(ok)
     print(("PASS  " if ok else "FAIL  ") + text, flush=True)
@@ -339,6 +355,7 @@ for i, name in enumerate(picked):
         join_check(src, stem)
     if i == 0:
         downmix_check(src, stem)
+    loudness_check(src)
 
     # The other lossy formats, on a few tracks.
     if i < 4:
@@ -411,6 +428,8 @@ report(not wide["failed"] and wide["lossless"] <= -120.0 and wide["lossy"] <= LI
        f"lossless and {wide['lossy']:.1f} dB lossy from ffmpeg's, over {wide['n']} files, {len(wide['failed'])} failed")
 for row in wide["failed"][:5]:
     print("      ", row)
+report(loud["lufs"] <= 0.1 and loud["peak"] <= 0.1,
+       f"loudness: within {loud['lufs']:.2f} LU of ffmpeg's meter, peak within {loud['peak']:.2f} dB, over {loud['n']} tracks")
 print("\nNot supported (known gap): AAC with more than two channels.")
 
 print("\nSpeed (times real time on one core, processor time):")

@@ -227,6 +227,11 @@ pub struct TrackProfile {
     /// Normalization gain applied to the track, in dB. Zero when volume
     /// normalization is off.
     pub gain_db: f32,
+    /// Loudness of the whole track (EBU R128, integrated), in LUFS.
+    /// `None` when it was not measured or the track is silent.
+    pub loudness_lufs: Option<f32>,
+    /// The largest sample, as a fraction of full scale.
+    pub peak: Option<f32>,
 }
 
 #[cfg(test)]

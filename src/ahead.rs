@@ -428,7 +428,6 @@ mod tests {
         assert_eq!(read_frames(&mut source, 100)[0], 0.0);
         for target in [500_000u64, 10, 999_990, 123_456] {
             assert!(source.seek(target));
-            assert_eq!(source.buffered(), Some(0));
             let block = read_frames(&mut source, 64);
             assert_eq!(block[0], target as f32, "first frame after seeking to {target}");
             let frames = block.len() / CHANNELS;

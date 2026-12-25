@@ -167,6 +167,7 @@ pub fn analyze_full(
     use crate::sweeter::analyze::{Downsampler, EdgeCollector};
     let mut src = FileSource::open(path, out_rate)?;
     let mut meter = RampMeter::new();
+    let mut loudness = crate::leveling::LoudnessMeter::new(out_rate);
     let mut down = Downsampler::new(out_rate);
     let mut collector = EdgeCollector::new();
     let mut mono: Vec<f32> = Vec::new();
@@ -175,6 +176,7 @@ pub fn analyze_full(
     loop {
         let got = src.read(&mut buf);
         frames_total += got as u64;
+        loudness.push(&buf[..got * CHANNELS]);
         mono.clear();
         down.push(&buf[..got * CHANNELS], &mut mono);
         meter.push(&mono);
@@ -188,6 +190,8 @@ pub fn analyze_full(
     meter.push(&mono);
     collector.push(&mono);
     let (start_ramp, end_ramp) = meter.ramps();
-    let profile = TrackProfile { rate: out_rate, frames_total, start_ramp, end_ramp, gain_db: 0.0 };
+    let (loudness_lufs, peak) = loudness.finish();
+    let profile =
+        TrackProfile { rate: out_rate, frames_total, start_ramp, end_ramp, gain_db: 0.0, loudness_lufs, peak };
     Ok((profile, collector.finish()))
 }
