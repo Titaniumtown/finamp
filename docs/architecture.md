@@ -161,7 +161,7 @@ Rust one and does something needed that the Rust one does not:
 | --- | --- | --- |
 | Opus | libopus (C) | Faster than the Rust decoders, and the reference |
 | AAC, plain | symphonia (Rust) | 4.4 times as fast as FDK, and gives floating point where FDK gives 16 bits |
-| HE-AAC v1 and v2, AAC in 6.1 and 7.1 | FDK AAC (C) | The Rust decoder does not do them. About 190 times real time |
+| HE-AAC v1 and v2, AAC in 6.1 and 7.1 | FDK AAC (C), if the `fdk-aac` feature is on | The Rust decoder does not do them. About 190 times real time. Off by default: a second AAC library, under a licence of its own |
 | FLAC | symphonia (Rust) | As fast as libFLAC (within 4% over twelve tracks), which has nothing more that is needed |
 | MP3 | symphonia (Rust) | As fast as mpg123, which has nothing more that is needed |
 | Vorbis | symphonia (Rust) | 2.5 times as fast as libvorbis |
@@ -285,14 +285,14 @@ they have not been timed on a real device.
 | `device` | on | Output to the system's audio device (cpal). Off for a build that only renders or is given its own output |
 | `opus` | on | Opus, with the reference C library built from source (needs a C compiler and cmake) |
 | `mp3`, `aac`, `alac`, `vorbis`, `matroska`, `more-formats` | on | Those formats. FLAC, Ogg and WAV are always there |
-| `fdk-aac` | on | HE-AAC (v1 and v2) and AAC in 6.1 and 7.1, with Fraunhofer's FDK library built from the source in `vendor/` (needs a C++ compiler). Its licence is its own and grants no patent rights: read the top of `THIRD-PARTY.md` before shipping a build with it |
+| `fdk-aac` | off | HE-AAC (v1 and v2) and AAC in 6.1 and 7.1, with Fraunhofer's FDK library built from the source in `vendor/` (needs a C++ compiler). Its licence is its own and grants no patent rights: read the top of `THIRD-PARTY.md` before shipping a build with it |
 | `fast-stretch` | off | The time stretcher in single precision: faster, a less close match to Plexamp's |
 | `dev-reference-vocal` | off | Development only: the vocal network with parameters read from a file that is not part of the project |
 
 `cargo build --release` is for everyday work. `cargo build --profile ship`
 optimises across the whole program: the same output to the last bit, the
-same speed, and about a fifth smaller (the player tool is 6.3 MB
-stripped; 5.1 MB without FDK, 4.1 MB with only FLAC, Opus and WAV). A
+same speed, and about a fifth smaller (the player tool is 5.1 MB
+stripped; 6.3 MB with FDK, 4.1 MB with only FLAC, Opus and WAV). A
 third of that is the FFT library.
 
 It is developed and tested on x86-64 Linux, tested for 64-bit ARM under
@@ -306,7 +306,7 @@ a project that builds the engine as its own dependency gets them too.
 
 ## Known gaps
 
-* In a build without `fdk-aac`: HE-AAC plays without its upper half
+* Without `fdk-aac`, which is how it builds by default: HE-AAC plays without its upper half
   (nothing above about 11 kHz) when the file does not announce it, and is
   refused when it does; AAC in 6.1 or 7.1 is refused.
 * HE-AAC files from Apple's encoder state a lead-in that leaves out the

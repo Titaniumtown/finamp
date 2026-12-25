@@ -39,7 +39,7 @@ Around it, ours:
 
 The licence allows use and redistribution on conditions, and grants no
 patent licence: see the top of `THIRD-PARTY.md`. The engine builds
-without it when the `fdk-aac` feature is off.
+without it unless the `fdk-aac` feature is turned on; it is off by default.
 
 To move to a newer release: replace the nine folders in `fdk/` (they are
 under `cpp/` in the distribution) and its `NOTICE`, and check

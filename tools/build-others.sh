@@ -30,7 +30,7 @@ try() {
 
 # Windows, whole: the engine, the device output, Opus, every tool and test.
 CARGO_TARGET_DIR=target-win try "Windows (x86-64): everything" \
-  cargo build --release --target x86_64-pc-windows-gnu --all-targets
+  cargo build --release --target x86_64-pc-windows-gnu --all-targets --features fdk-aac
 
 # Android: the library as an app would link it, with the device output and Opus.
 if [ -d "$NDK" ]; then
@@ -42,7 +42,7 @@ if [ -d "$NDK" ]; then
     export "CARGO_TARGET_${upper}_LINKER=$BIN/${clang}${API}-clang"
     export "CC_${under}=$BIN/${clang}${API}-clang" "CXX_${under}=$BIN/${clang}${API}-clang++" "AR_${under}=$BIN/llvm-ar"
     CARGO_TARGET_DIR=target-android try "Android ($target): library and tools" \
-      cargo build --release --target "$target" --lib --bins
+      cargo build --release --target "$target" --lib --bins --features fdk-aac
   done
 else
   echo "      (no Android NDK at $NDK: Android not built)"

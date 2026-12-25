@@ -27,12 +27,14 @@ symphonia = { version = "0.6.1", default-features = false, features = [
 libc = "0.2"
 
 [features]
-default = ["device", "opus", "mp3", "aac", "fdk-aac", "alac", "vorbis", "matroska", "more-formats"]
+default = ["device", "opus", "mp3", "aac", "alac", "vorbis", "matroska", "more-formats"]
 # Formats beyond FLAC, Opus and WAV, which are always there. Leaving them
 # all out takes about 1 MB off a build (5.1 MB to 4.1 MB, stripped).
 mp3 = ["symphonia/mp3"]
 # AAC in MP4 files (.m4a). HE-AAC plays at half its sample rate.
 aac = ["dep:symphonia-codec-aac", "symphonia/isomp4"]
+# Off by default: a second AAC library beside the one always built, under
+# a licence of its own.
 # HE-AAC (v1 and v2) and AAC in 6.1 or 7.1, through Fraunhofer's FDK
 # library, built from source (needs a C++ compiler). Plain AAC stays with
 # the Rust decoder, which is faster. The library has a licence of its own,

@@ -123,7 +123,8 @@ tools/decode-check/run.sh [quick|full]     (from the host)
 ```
 
 Quick takes about five minutes. It makes Opus, MP3, AAC and Vorbis copies
-of lossless tracks and compares `rustyamp-decode` with ffmpeg.
+of lossless tracks and compares `rustyamp-decode` with ffmpeg. It builds
+the engine with the optional `fdk-aac` feature, to check that decoder too.
 
 | Check | Passes when |
 | --- | --- |
@@ -166,7 +167,9 @@ tools/fuzz/run.sh [RUNS_PER_ROUND] [ROUNDS]
 ```
 
 Makes a short file in every format (the kinds of AAC that go to the FDK
-library among them), then decodes many randomly damaged copies. Passes when none makes the decoder panic, hang or use memory
+library among them), then decodes many randomly damaged copies. It runs
+the tools in `target/release`: build them with `--features fdk-aac` first
+for the FDK decoder to be among what is tried, since it is off by default. Passes when none makes the decoder panic, hang or use memory
 without bound. A failing input is saved, and `rustyamp-fuzz --replay`
 runs it again.
 

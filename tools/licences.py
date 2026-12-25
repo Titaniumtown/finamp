@@ -21,12 +21,13 @@ KNOWN = {
 # Crates kept in vendor/ whose licence is not a standard one: what to
 # call it here. Its conditions are set out at the top of the list.
 OWN_TERMS = {
-    "rustyamp-fdk-aac": "Fraunhofer FDK AAC licence (`vendor/fdk-aac-decoder/fdk/NOTICE`)",
+    "rustyamp-fdk-aac": "Fraunhofer FDK AAC licence (`vendor/fdk-aac-decoder/fdk/NOTICE`); only with the `fdk-aac` feature",
 }
 
 
 def shipped(platform):
-    cmd = ["cargo", "metadata", "--format-version", "1"]
+    # With the optional FDK decoder, so that it is listed.
+    cmd = ["cargo", "metadata", "--format-version", "1", "--features", "fdk-aac"]
     if platform:
         cmd += ["--filter-platform", platform]
     meta = json.loads(subprocess.run(cmd, capture_output=True, text=True, check=True).stdout)
@@ -61,8 +62,8 @@ def main():
         "RustyAmp is under too.",
         "",
         "The exception is the decoder for HE-AAC and for AAC in 6.1 and 7.1: Fraunhofer's FDK AAC library, built",
-        "from the unchanged source in `vendor/fdk-aac-decoder/fdk` when the `fdk-aac` feature is on, which it is",
-        "by default. Its licence (`vendor/fdk-aac-decoder/fdk/NOTICE`) allows use and redistribution, in source",
+        "from the unchanged source in `vendor/fdk-aac-decoder/fdk` only when the `fdk-aac` feature is turned on;",
+        "it is off by default, and a build without it contains none of it. Its licence (`vendor/fdk-aac-decoder/fdk/NOTICE`) allows use and redistribution, in source",
         "or built, without fees, on these conditions:",
         "",
         "* the full licence text goes with the source, and with anything built from it, in its documentation;",
@@ -72,8 +73,8 @@ def main():
         "",
         "It grants **no patent licence**: it says the software may only be used where the patents on AAC are",
         "licensed, which is for whoever ships it to see to. For that reason some distributors (Debian, Fedora)",
-        "do not class it as free software. To build without it, leave `fdk-aac` out of the features: HE-AAC then",
-        "plays without the upper half of its spectrum, and AAC in 6.1 or 7.1 does not play.",
+        "do not class it as free software. Without it HE-AAC plays without the upper half of its spectrum or is",
+        "refused, and AAC in 6.1 or 7.1 does not play.",
         "",
         "The Opus decoder is the reference C library (BSD-3-Clause), built from the source that `opusic-sys` carries.",
         "On Linux the audio device is reached through the system's ALSA library (LGPL-2.1), linked at run time, not built in.",

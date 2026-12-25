@@ -6,8 +6,8 @@ With one exception, every licence here is either permissive (keep the notice) or
 RustyAmp is under too.
 
 The exception is the decoder for HE-AAC and for AAC in 6.1 and 7.1: Fraunhofer's FDK AAC library, built
-from the unchanged source in `vendor/fdk-aac-decoder/fdk` when the `fdk-aac` feature is on, which it is
-by default. Its licence (`vendor/fdk-aac-decoder/fdk/NOTICE`) allows use and redistribution, in source
+from the unchanged source in `vendor/fdk-aac-decoder/fdk` only when the `fdk-aac` feature is turned on;
+it is off by default, and a build without it contains none of it. Its licence (`vendor/fdk-aac-decoder/fdk/NOTICE`) allows use and redistribution, in source
 or built, without fees, on these conditions:
 
 * the full licence text goes with the source, and with anything built from it, in its documentation;
@@ -17,8 +17,8 @@ or built, without fees, on these conditions:
 
 It grants **no patent licence**: it says the software may only be used where the patents on AAC are
 licensed, which is for whoever ships it to see to. For that reason some distributors (Debian, Fedora)
-do not class it as free software. To build without it, leave `fdk-aac` out of the features: HE-AAC then
-plays without the upper half of its spectrum, and AAC in 6.1 or 7.1 does not play.
+do not class it as free software. Without it HE-AAC plays without the upper half of its spectrum or is
+refused, and AAC in 6.1 or 7.1 does not play.
 
 The Opus decoder is the reference C library (BSD-3-Clause), built from the source that `opusic-sys` carries.
 On Linux the audio device is reached through the system's ALSA library (LGPL-2.1), linked at run time, not built in.
@@ -37,7 +37,7 @@ On Linux the audio device is reached through the system's ALSA library (LGPL-2.1
 | Apache-2.0 | cpal 0.18.2 |
 | Apache-2.0/MIT | alsa 0.11.0 |
 | BSD-3-Clause | opusic-sys 0.7.9 |
-| Fraunhofer FDK AAC licence (`vendor/fdk-aac-decoder/fdk/NOTICE`) | rustyamp-fdk-aac 0.1.0 |
+| Fraunhofer FDK AAC licence (`vendor/fdk-aac-decoder/fdk/NOTICE`); only with the `fdk-aac` feature | rustyamp-fdk-aac 0.1.0 |
 | MIT/Apache-2.0 | bitflags 1.3.2 |
 | Unlicense OR MIT | memchr 2.8.4 |
 | Zlib OR Apache-2.0 OR MIT | bytemuck 1.25.2 |
