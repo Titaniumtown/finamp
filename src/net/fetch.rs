@@ -14,8 +14,9 @@
 //!   it breaks off, whoever plays it asks for a new one from where they
 //!   are.
 
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use reqwest::header::{HeaderValue, ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_RANGE};
@@ -45,6 +46,15 @@ pub(crate) struct Control {
     /// Fetched for later and not for playing: it goes after everything
     /// else.
     pub background: AtomicBool,
+    /// Where the fetch that serves the readers is: see [`helper`].
+    main_next: AtomicU64,
+    /// How many helpers there are, and whether they are wanted.
+    helpers: AtomicU32,
+    helping: AtomicBool,
+    /// What each helper is fetching.
+    claims: Mutex<Vec<Range<u64>>>,
+    /// Requests made by helpers.
+    pub helped: AtomicU64,
     /// The order it was started in: see [`Net::my_turn`].
     serial: u64,
     /// It has something to fetch and is not being held back.
@@ -74,6 +84,11 @@ impl Control {
             ahead_limit: AtomicU64::new(0),
             urgent: AtomicU64::new(1 << 20),
             background: AtomicBool::new(false),
+            main_next: AtomicU64::new(0),
+            helpers: AtomicU32::new(0),
+            helping: AtomicBool::new(false),
+            claims: Mutex::new(Vec::new()),
+            helped: AtomicU64::new(0),
             serial,
             wanting: AtomicBool::new(false),
             read_at: AtomicU64::new(0),
@@ -524,8 +539,222 @@ impl Drop for Over<'_> {
     }
 }
 
+/// More connections for a file whose every connection is slower than
+/// the link.
+///
+/// The fetch in [`ranged`] goes on as it would alone: it serves the
+/// readers, from where they are, and does everything that needs care
+/// (proving the file is the same, retrying, giving up). A helper only
+/// brings in pieces from the far end of the file, backwards, well ahead
+/// of it, and stops at the first thing that goes wrong. Where the two
+/// meet, the fetch finds the bytes there and goes elsewhere.
+///
+/// Whether it helps is tried once on each network: the rate with
+/// helpers against the rate without. On a link that is itself the
+/// limit they bring nothing, and are not used again there.
+mod help {
+    use super::*;
+
+    // `Inner::parallel_helps`; 0 is not known yet.
+    const HELPS: u8 = 1;
+    const NO_HELP: u8 = 2;
+    /// How long the rate is measured without helpers, and with them.
+    const ALONE: Duration = Duration::from_millis(1500);
+    const TOGETHER: Duration = Duration::from_millis(2500);
+    /// What they have to bring to be kept.
+    const GAIN: f64 = 1.25;
+
+    /// The fetch's side of it.
+    pub struct Trial {
+        /// Since when, and from how many bytes, the rate is counted.
+        since: Option<(Instant, u64)>,
+        last: Instant,
+        /// The rate alone, once measured, in bytes a second.
+        alone: Option<f64>,
+        trying: bool,
+    }
+
+    impl Trial {
+        pub fn new() -> Self {
+            Self { since: None, last: Instant::now(), alone: None, trying: false }
+        }
+
+        /// Called when bytes have arrived. Starts helpers, and judges them.
+        pub fn arrived(
+            &mut self,
+            net: &Net,
+            request: &Request,
+            filler: &Arc<Filler>,
+            control: &Arc<Control>,
+            validator: Option<&HeaderValue>,
+        ) {
+            let options = net.options();
+            let Some(len) = filler.len() else { return };
+            let verdict = net.0.parallel_helps.load(Ordering::Acquire);
+            let wanted = options.parallel > 0
+                && verdict != NO_HELP
+                && validator.is_some()
+                && !net.metered()
+                && !control.background.load(Ordering::Acquire)
+                && !control.hold.load(Ordering::Acquire)
+                && control.ahead_limit.load(Ordering::Relaxed) == 0
+                && net.my_turn(control);
+            if !wanted {
+                control.helping.store(false, Ordering::Release);
+                self.since = None;
+                self.trying = false;
+                return;
+            }
+            let now = Instant::now();
+            let bytes = control.bytes.load(Ordering::Relaxed);
+            // The rate counts only while bytes keep coming.
+            if now.duration_since(self.last) > Duration::from_millis(500) {
+                self.since = None;
+            }
+            self.last = now;
+            let (since, from) = *self.since.get_or_insert((now, bytes));
+            let rate = |over: Duration| (bytes - from) as f64 / over.as_secs_f64();
+            let left = len.saturating_sub(filler.have_bytes());
+            let start = |control: &Arc<Control>, rate: f64| {
+                control.helping.store(true, Ordering::Release);
+                while control.helpers.load(Ordering::Acquire) < options.parallel {
+                    control.helpers.fetch_add(1, Ordering::AcqRel);
+                    let validator = validator.cloned();
+                    net.handle().spawn(helper(net.clone(), request.clone(), filler.clone(), control.clone(), validator, rate));
+                }
+            };
+            if verdict == HELPS {
+                let fast = net.meter().speed().map_or(0.0, |s| s.bits_per_second);
+                if left >= options.parallel_least && fast >= options.parallel_from && !control.helping.load(Ordering::Acquire) {
+                    start(control, fast / 8.0);
+                }
+                return;
+            }
+            let over = now.duration_since(since);
+            if !self.trying {
+                if over < ALONE {
+                    return;
+                }
+                let alone = rate(over);
+                if left < options.parallel_least || alone * 8.0 < options.parallel_from {
+                    return;
+                }
+                self.alone = Some(alone);
+                self.trying = true;
+                self.since = Some((now, bytes));
+                start(control, alone);
+            } else if over >= TOGETHER {
+                let helps = self.alone.is_some_and(|alone| rate(over) >= alone * GAIN);
+                trace_help(|| format!("alone {:.0} kB/s, with help {:.0} kB/s", self.alone.unwrap_or(0.0) / 1e3, rate(over) / 1e3));
+                net.0.parallel_helps.store(if helps { HELPS } else { NO_HELP }, Ordering::Release);
+                self.trying = false;
+                if !helps {
+                    control.helping.store(false, Ordering::Release);
+                }
+            }
+        }
+    }
+
+    fn trace_help(what: impl FnOnce() -> String) {
+        if std::env::var_os("RUSTYAMP_FETCH_TRACE").is_some() {
+            eprintln!("fetch: {}", what());
+        }
+    }
+
+    /// The piece a helper takes next: the last of what is missing, no
+    /// nearer the fetch than it will need for itself.
+    fn far_piece(filler: &Filler, control: &Control, rate: f64) -> Option<Range<u64>> {
+        let len = filler.len()?;
+        let piece = ((rate * 2.0) as u64).clamp(512 << 10, 8 << 20);
+        let floor = control.main_next.load(Ordering::Acquire).saturating_add((piece * 2).max((rate * 4.0) as u64));
+        let have = filler.have();
+        let mut claims = control.claims.lock().unwrap_or_else(|p| p.into_inner());
+        let mut end = len;
+        while end > floor {
+            // What is there, or taken, just below `end`: go under it.
+            let taken = have.iter().chain(claims.iter()).filter(|r| r.start < end && r.end >= end).map(|r| r.start).min();
+            if let Some(start) = taken {
+                end = start;
+                continue;
+            }
+            let below = have.iter().chain(claims.iter()).filter(|r| r.end <= end).map(|r| r.end).max().unwrap_or(0);
+            let start = below.max(end.saturating_sub(piece)).max(floor);
+            if start >= end {
+                return None;
+            }
+            claims.push(start..end);
+            return Some(start..end);
+        }
+        None
+    }
+
+    struct Helping<'a>(&'a Control, Option<Range<u64>>);
+
+    impl Drop for Helping<'_> {
+        fn drop(&mut self) {
+            if let Some(piece) = self.1.take() {
+                self.0.claims.lock().unwrap_or_else(|p| p.into_inner()).retain(|c| *c != piece);
+            }
+            self.0.helpers.fetch_sub(1, Ordering::AcqRel);
+            // The fetch may have been waiting for this piece.
+            self.0.wake();
+        }
+    }
+
+    async fn helper(
+        net: Net,
+        request: Request,
+        filler: Arc<Filler>,
+        control: Arc<Control>,
+        validator: Option<HeaderValue>,
+        rate: f64,
+    ) {
+        let mut helping = Helping(&control, None);
+        let wanted = |control: &Control| {
+            control.helping.load(Ordering::Acquire)
+                && !control.over.load(Ordering::Acquire)
+                && !control.hold.load(Ordering::Acquire)
+                && !control.orphan.load(Ordering::Acquire)
+                && net.online()
+        };
+        while wanted(&control) {
+            let Some(piece) = far_piece(&filler, &control, rate) else { return };
+            helping.1 = Some(piece.clone());
+            control.helped.fetch_add(1, Ordering::Relaxed);
+            let Ok(begun) = begin(&net, &request, Some((piece.start, Some(piece.end))), validator.as_ref(), &control).await
+            else {
+                return;
+            };
+            // Anything but the piece asked for, of the same file: leave it.
+            if !begun.ranged || begun.start != piece.start || begun.validator != validator || begun.total != filler.len() {
+                return;
+            }
+            let mut body = Body::new(&net, begun.response, piece.start, Some(piece.end));
+            while body.next < piece.end && wanted(&control) {
+                let quiet = net.options().quiet_timeout;
+                let Ok(Ok(Some(mut data))) = timeout(quiet, body.response.chunk()).await else { return };
+                data.truncate((piece.end - body.next).min(data.len() as u64) as usize);
+                if filler.write(body.next, &data).is_err() {
+                    return;
+                }
+                body.next += data.len() as u64;
+                control.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+                net.meter().arrived(data.len());
+                net.count(data.len());
+            }
+            if body.next < piece.end {
+                return;
+            }
+            control.claims.lock().unwrap_or_else(|p| p.into_inner()).retain(|c| *c != piece);
+            helping.1 = None;
+            control.wake();
+        }
+    }
+}
+
 async fn ranged(net: Net, request: Request, filler: Arc<Filler>, control: Arc<Control>) {
     let _over = Over(&control, &net);
+    let mut trial = help::Trial::new();
     let mut body: Option<Body> = None;
     // Whether the server sends ranges: not known until it has, or has not.
     let mut takes_ranges: Option<bool> = None;
@@ -576,6 +805,14 @@ async fn ranged(net: Net, request: Request, filler: Arc<Filler>, control: Arc<Co
         if !awaited && (held || (!urgent && !net.my_turn(&control))) {
             body = None;
             pause(&net, &control, Duration::from_secs(2)).await;
+            continue;
+        }
+        // A helper is bringing that in: unless a reader waits there, it
+        // is left to it.
+        let claimed = control.claims.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|c| c.contains(&gap.start));
+        if claimed && !awaited {
+            body = None;
+            pause(&net, &control, Duration::from_millis(250)).await;
             continue;
         }
         if takes_ranges == Some(false) {
@@ -663,6 +900,15 @@ async fn ranged(net: Net, request: Request, filler: Arc<Filler>, control: Arc<Co
                 net.count(data.len());
                 failures = 0;
                 progress = Instant::now();
+                control.main_next.store(open.next, Ordering::Release);
+                let reached = open.next;
+                if takes_ranges == Some(true) {
+                    trial.arrived(&net, &request, &filler, &control, validator.as_ref());
+                }
+                if filler.ready(reached) > 0 {
+                    // What comes next is here already, from a helper.
+                    body = None;
+                }
             }
             Ok(None) => {
                 let (next, end) = (open.next, open.end);
@@ -928,6 +1174,70 @@ mod tests {
         assert_eq!(read_all(feed.reader(), 0).unwrap(), &data[..]);
         let usage = net.usage();
         assert_eq!((usage[0].id.as_str(), usage[0].bytes), ("home", 600_000), "{usage:?}");
+    }
+
+    fn rig_parallel(name: &str) -> Rig {
+        let mut rig = rig(name);
+        let options = NetOptions {
+            quiet_timeout: Duration::from_millis(400),
+            give_up: Duration::from_secs(4),
+            parallel_from: 1_000_000.0,
+            parallel_least: 1 << 20,
+            ..NetOptions::default()
+        };
+        rig.net = Net::new(options).unwrap();
+        rig
+    }
+
+    #[test]
+    fn a_server_slow_on_each_connection_is_fetched_from_over_several() {
+        let rig = rig_parallel("several");
+        let data = bytes(6 << 20);
+        rig.server.file("/a", data.clone());
+        rig.server.set_rate_each(500_000);
+        let feed = Feed::ranged(&rig.net, &rig.cache, "a", true, Request::get(rig.server.url("/a"))).unwrap();
+        let started = Instant::now();
+        assert!(read_all(feed.reader(), 0).unwrap() == data[..]);
+        // Alone it would take twelve and a half seconds.
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(9), "{took:?}");
+        assert!(feed.control.helped.load(Ordering::Relaxed) >= 2);
+        assert_eq!(rig.net.0.parallel_helps.load(Ordering::Acquire), 1);
+        // Next to nothing is fetched twice.
+        let sent = rig.server.sent();
+        assert!(sent < (6 << 20) + 400_000, "{sent}");
+        // The next file has them from the start.
+        rig.server.file("/b", data.clone());
+        let feed = Feed::ranged(&rig.net, &rig.cache, "b", true, Request::get(rig.server.url("/b"))).unwrap();
+        let started = Instant::now();
+        assert!(read_all(feed.reader(), 0).unwrap() == data[..]);
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(7), "{took:?}");
+    }
+
+    #[test]
+    fn where_the_link_is_the_limit_more_connections_are_tried_once_and_dropped() {
+        let rig = rig_parallel("no-gain");
+        let data = bytes(6 << 20);
+        rig.server.file("/a", data.clone());
+        rig.server.file("/b", data.clone());
+        rig.server.set_rate(1_000_000);
+        let feed = Feed::ranged(&rig.net, &rig.cache, "a", true, Request::get(rig.server.url("/a"))).unwrap();
+        let started = Instant::now();
+        assert!(read_all(feed.reader(), 0).unwrap() == data[..]);
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(8), "{took:?}");
+        assert_eq!(rig.net.0.parallel_helps.load(Ordering::Acquire), 2);
+        let helped = feed.control.helped.load(Ordering::Relaxed);
+        assert!((1..=6).contains(&helped), "{helped}");
+        let sent = rig.server.sent();
+        assert!(sent < (6 << 20) + 400_000, "{sent}");
+        // Not again on this network, until it is another.
+        let feed = Feed::ranged(&rig.net, &rig.cache, "b", true, Request::get(rig.server.url("/b"))).unwrap();
+        assert!(read_all(feed.reader(), 0).unwrap() == data[..]);
+        assert_eq!(feed.control.helped.load(Ordering::Relaxed), 0);
+        rig.net.set_network(crate::net::Network { id: Some("another".into()), ..crate::net::Network::default() });
+        assert_eq!(rig.net.0.parallel_helps.load(Ordering::Acquire), 0);
     }
 
     /// How many downloads are set aside under `dir`.

@@ -63,6 +63,8 @@ struct Shared {
     hits: Mutex<Vec<Hit>>,
     /// Bytes a second for all connections together; 0 for no limit.
     rate: AtomicU64,
+    /// Bytes a second for each connection by itself; 0 for no limit.
+    rate_each: AtomicU64,
     /// When the link is next free, as nanoseconds since `epoch`.
     free_at: Mutex<Instant>,
     stop: AtomicBool,
@@ -82,6 +84,7 @@ impl Server {
             routes: Mutex::new(HashMap::new()),
             hits: Mutex::new(Vec::new()),
             rate: AtomicU64::new(0),
+            rate_each: AtomicU64::new(0),
             free_at: Mutex::new(Instant::now()),
             stop: AtomicBool::new(false),
             sent: AtomicU64::new(0),
@@ -132,6 +135,13 @@ impl Server {
         *self.shared.free_at.lock().unwrap() = Instant::now();
     }
 
+    /// A limit on every connection by itself: what a server that is
+    /// the slow part, and not the link, looks like.
+    #[allow(dead_code)]
+    pub fn set_rate_each(&self, bytes_per_second: u64) {
+        self.shared.rate_each.store(bytes_per_second, Ordering::Release);
+    }
+
     pub fn hits(&self) -> Vec<Hit> {
         self.shared.hits.lock().unwrap().clone()
     }
@@ -159,7 +169,15 @@ fn send(stream: &mut TcpStream, shared: &Shared, data: &[u8], framed: bool) -> b
     let mut at = 0;
     while at < data.len() {
         let rate = shared.rate.load(Ordering::Acquire);
-        let piece = if rate == 0 { data.len() - at } else { ((rate / 25).max(1) as usize).min(data.len() - at) };
+        let each = shared.rate_each.load(Ordering::Acquire);
+        let piece = match (rate, each) {
+            (0, 0) => data.len() - at,
+            (0, each) => ((each / 25).max(1) as usize).min(data.len() - at),
+            (rate, _) => ((rate / 25).max(1) as usize).min(data.len() - at),
+        };
+        if each > 0 {
+            thread::sleep(Duration::from_secs_f64(piece as f64 / each as f64));
+        }
         if rate > 0 {
             // Each piece takes its turn on the link.
             let wait = {

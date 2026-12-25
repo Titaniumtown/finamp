@@ -234,6 +234,13 @@ arrive. A program makes one `Net` and hands it to its tracks.
   next, then what nobody plays any more, then what is fetched for
   later. Twenty seconds past each reader are fetched whoever's turn it
   is. Two tracks that are the same file share one fetch.
+* Where each connection is slower than the link (a server or a path
+  that limits them one by one), two more fetch the file being played
+  from its far end backwards, so that it is all here, and the radio
+  quiet, sooner. Whether that helps is tried once on each network, for
+  a few seconds, on a link of 5 Mbit/s or more with 8 MB still to come:
+  kept at a quarter faster, otherwise not used there again. Never on a
+  network paid for by the byte.
 * A fetch that is broken off (a skip, the program closing) is set aside
   in the cache with a note of which bytes it has and what the server
   called the file. The next fetch of that file takes it up, and reads

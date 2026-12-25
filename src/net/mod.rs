@@ -66,6 +66,15 @@ pub struct NetOptions {
     /// Certificates to trust besides the system's, each in PEM: for a
     /// server with a certificate of its owner's own making.
     pub trusted_pem: Vec<Vec<u8>>,
+    /// How many more connections fetch the file that is being played,
+    /// from its far end, when that is found to bring it in sooner: it
+    /// does where the server or the path limits each connection, and
+    /// then the radio is done sooner. 0 for never.
+    pub parallel: u32,
+    /// Only on a link at least this fast, in bits a second, and
+    pub parallel_from: f64,
+    /// with at least this many bytes still to come.
+    pub parallel_least: u64,
 }
 
 /// Whether a server answers over HTTP/3.
@@ -136,6 +145,9 @@ impl Default for NetOptions {
             told_bits_per_second: None,
             memory: None,
             trusted_pem: Vec::new(),
+            parallel: 2,
+            parallel_from: 5_000_000.0,
+            parallel_least: 8 << 20,
         }
     }
 }
@@ -155,6 +167,9 @@ struct Inner {
     /// file wanted twice at once is fetched once.
     feeds: Mutex<std::collections::HashMap<String, std::sync::Weak<fetch::Feed>>>,
     networks: Mutex<Networks>,
+    /// Whether more connections bring a file in sooner on this
+    /// network: 0 not known, 1 they do, 2 they do not.
+    pub(crate) parallel_helps: std::sync::atomic::AtomicU8,
     /// By server ("host:port"): see [`Quic`].
     #[cfg(feature = "http3")]
     quic: Mutex<std::collections::HashMap<String, Quic>>,
@@ -213,6 +228,7 @@ impl Net {
             turns: Mutex::new(Vec::new()),
             feeds: Mutex::new(std::collections::HashMap::new()),
             networks: Mutex::new(remembered),
+            parallel_helps: std::sync::atomic::AtomicU8::new(0),
             #[cfg(feature = "http3")]
             quic: Mutex::new(std::collections::HashMap::new()),
             #[cfg(feature = "http3")]
@@ -313,6 +329,7 @@ impl Net {
                 // What it carried the last time, unless told otherwise.
                 let remembered = network.id.as_ref().and_then(|id| networks.known.get(id)).and_then(|known| known.1);
                 self.0.meter.reset(network.told_bits_per_second.or(remembered));
+                self.0.parallel_helps.store(0, Ordering::Release);
             }
             networks.now = network.clone();
             (self.0.offline.swap(!network.online, Ordering::AcqRel), same)
