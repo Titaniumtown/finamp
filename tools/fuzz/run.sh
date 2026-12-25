@@ -33,9 +33,18 @@ make a.caf -c:a pcm_s16le
 make mono.opus -ac 1 -c:a libopus -b:a 48k
 make wide.opus -af "pan=5.1|FL=c0|FR=c1|FC=c0|LFE=c1|BL=c0|BR=c1" -c:a libopus -b:a 128k
 status=0
+# A limit on memory, so that a file that makes the decoder ask for
+# gigabytes fails at once instead of filling the machine.
+ulimit -v "${FUZZ_MEMORY_KB:-4000000}"
 for round in $(seq 1 "$rounds"); do
-  # A time limit as well: a hang inside one run would otherwise go on for ever.
-  timeout 3600 "$engine/rustyamp-fuzz" --runs "$runs" --seed "$round" --save "$tmp/failures" "$tmp"/seeds/* || status=$?
+  # A time limit as well: a hang inside one run would otherwise go on for
+  # ever. To find the run that hung or died, run the round again with
+  # RUSTYAMP_FUZZ_TRACE=1, which names each run before it starts.
+  timeout 3600 "$engine/rustyamp-fuzz" --runs "$runs" --seed "$round" --save "$tmp/failures" "$tmp"/seeds/* || {
+    status=$?
+    echo "round $round ended with status $status"
+    break
+  }
 done
 [ "$status" = 0 ] && echo "PASS  no damaged file made the decoder panic, hang or run away" || echo "FAIL  see $tmp/failures (status $status)"
 exit "$status"

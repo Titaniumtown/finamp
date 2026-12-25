@@ -25,7 +25,14 @@ device = ["dep:cpal"]
 # Development only: run a reference vocal network from an external parameter
 # file (never shipped). See src/sweeter/analyze/vocal_ref.rs.
 dev-reference-vocal = []
-# Runs the time stretcher in single precision: quicker, and no longer
-# sample-identical to the double-precision default.
+# The stretcher in single precision instead of double. Measured against
+# Plexamp's stretcher (research/parity, 28 cases): median difference
+# -75.8 dB instead of -87.0 dB, worst case the same (-38.8 dB), all checks
+# pass either way. On x86-64 with AVX2 it is about 1.4 times as fast
+# (58x real time instead of 42x on one Steam Deck core). The stretcher only
+# runs for the seconds of a transition that change tempo, so the default
+# stays double, the closer match. For ARM, where single precision fits
+# twice as many values in a NEON register, turn this on once it has been
+# timed on a real device; it has only been run under emulation so far.
 fast-stretch = []
 

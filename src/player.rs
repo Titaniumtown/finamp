@@ -399,6 +399,8 @@ struct Engine {
     paused: bool,
     /// No audio has been rendered since playback (re)started.
     starting: bool,
+    /// Frames fed when playback last jumped; what was fed before is dropped.
+    cut_fed: u64,
     held_since: Option<Instant>,
     hold_reported: bool,
     idle: bool,
@@ -442,6 +444,7 @@ impl Engine {
             halted: false,
             paused: false,
             starting: true,
+            cut_fed: 0,
             held_since: None,
             hold_reported: false,
             idle: true,
@@ -505,7 +508,10 @@ impl Engine {
 
     /// Drops what is buffered for the output, after a jump of any kind.
     fn cut(&mut self) {
+        // The output fades out by itself before it drops what it holds.
+        self.mixer.drop_cut_tail();
         self.feed.flush();
+        self.cut_fed = self.feed.fed_frames();
         // Silence until the new audio is ready is expected, not a fault.
         self.feed.set_pending(true);
         self.limiter = Limiter::new(self.rate);
@@ -620,17 +626,47 @@ impl Engine {
                 self.status.paused.store(self.paused, Ordering::Release);
                 self.feed.set_paused(self.paused);
             }
-            Command::Seek(frame) => {
-                if self.mixer.seek_current(frame) {
-                    self.cut();
+            // The engine renders ahead of what is heard, by up to the length
+            // of the output buffer, and may already be in the next track or
+            // in a transition the listener has not reached. Seeking and
+            // skipping go by what is heard.
+            Command::Seek(frame) => match self.heard() {
+                Some((index, _, _)) if self.shown_index() != Some(index) => self.play(index, frame),
+                _ => {
+                    if self.mixer.seek_current(frame) {
+                        self.cut();
+                    }
                 }
-            }
+            },
             Command::Next => {
-                let after = self.shown_index().map_or(0, |i| i + 1);
-                if self.next.as_ref().is_some_and(|n| n.index == after) && self.mixer.skip_to_next() {
-                    self.cut();
+                let heard = self.heard();
+                let after = heard.map(|(index, _, _)| index + 1).or(self.shown_index().map(|i| i + 1)).unwrap_or(0);
+                // How far into the track after this one the listener
+                // already is: past zero only inside a transition.
+                let ahead = heard.map_or(0, |(_, _, ahead)| ahead);
+                let into = [self.mixer.current_position(), self.mixer.next_position()]
+                    .into_iter()
+                    .flatten()
+                    .find(|(id, _)| self.index_of(*id) == Some(after))
+                    .map_or(0, |(_, at)| at.saturating_sub(ahead));
+                let lined_up = self.next.as_ref().is_some_and(|n| n.index == after);
+                if into == 0 {
+                    // Not heard yet: it plays from its beginning.
+                    let untouched = self.mixer.next_position().is_some_and(|(_, at)| at == 0);
+                    if lined_up && untouched && self.mixer.skip_to_next() {
+                        self.cut();
+                    } else {
+                        self.play(after, 0);
+                    }
                 } else {
-                    self.play(after, 0);
+                    // Already coming in: it carries on from where the
+                    // listener is in it, and the outgoing track is cut.
+                    let have = (lined_up && self.mixer.skip_to_next()) || self.shown_index() == Some(after);
+                    if have && self.mixer.seek_current(into) {
+                        self.cut();
+                    } else {
+                        self.play(after, into);
+                    }
                 }
             }
             Command::Jump(index) => self.play(index, 0),
@@ -666,6 +702,32 @@ impl Engine {
             self.feed.set_finished(true);
         }
         true
+    }
+
+    /// The track the listener is hearing, the frame of it, and how many
+    /// frames the engine has rendered past that point. Audio dropped by a
+    /// jump that the output has not carried out yet counts as gone.
+    fn heard(&self) -> Option<(usize, u64, u64)> {
+        let shared = self.feed.shared();
+        let taken = shared.taken_frames().saturating_sub(shared.latency_frames()).max(self.cut_fed);
+        let fed = self.feed.fed_frames() + self.limiter.latency() as u64;
+        let ahead = fed.saturating_sub(taken);
+        let markers = self.status.markers.lock().ok()?;
+        let mut live = markers.iter().filter(|m| m.fed >= self.cut_fed);
+        let first = live.next();
+        let at = markers.iter().rev().find(|m| m.fed >= self.cut_fed && m.fed <= taken).or(first);
+        match at {
+            Some(m) if m.index < self.queue.len() && self.queue[m.index].id == m.id => {
+                Some((m.index, m.frame + if m.moving { taken.saturating_sub(m.fed) } else { 0 }, ahead))
+            }
+            Some(_) => None,
+            // Nothing rendered since the jump: the mixer is where the
+            // listener will be.
+            None => {
+                let (id, frame) = self.mixer.shown_position()?;
+                Some((self.index_of(id)?, frame, 0))
+            }
+        }
     }
 
     fn shown_index(&self) -> Option<usize> {
@@ -760,6 +822,11 @@ impl Engine {
     fn render(&mut self) -> Duration {
         let rate = self.rate as f32;
         while !self.idle && self.feed.room() >= BLOCK_FRAMES {
+            // An output that takes audio as fast as it is rendered would
+            // keep this loop going for the whole queue: commands come first.
+            if self.status.commands.lock().is_ok_and(|q| !q.is_empty()) {
+                return Duration::ZERO;
+            }
             // A track that is behind: wait for it instead of stalling the
             // whole engine inside a read.
             let need = if self.held_since.is_some() { (RESUME_WITH_SECS * rate) as u64 } else { 4 * BLOCK_FRAMES as u64 };
@@ -819,6 +886,7 @@ impl Engine {
             markers.clear();
         }
         self.feed = feed;
+        self.cut_fed = 0;
         self.drain = Arc::new(Mutex::new(drain));
         self.mixer = QueueMixer::new(rate);
         self.current = None;

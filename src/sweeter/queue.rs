@@ -150,6 +150,12 @@ const CUT_FADE: f64 = 0.05;
 /// Length of the fade into and out of pause, in seconds.
 const PAUSE_FADE: f64 = 0.02;
 
+/// A join with no overlap and no shaping: it changes no sample.
+fn is_bare(tr: &PlannedTransition) -> bool {
+    let plan = tr.plan();
+    plan.overlap <= 0.0 && !plan.ramps && plan.lifts.is_empty() && tr.lead_frames() == 0
+}
+
 impl QueueMixer {
     pub fn new(rate: u32) -> Self {
         Self {
@@ -311,6 +317,14 @@ impl QueueMixer {
         true
     }
 
+    /// Forgets the short fade-out of a track that was just replaced, for
+    /// a caller that fades its output itself and drops what was buffered:
+    /// there the old track would otherwise be heard coming back for a
+    /// moment on top of the new one.
+    pub fn drop_cut_tail(&mut self) {
+        self.dying = None;
+    }
+
     /// Drops the lined-up track unless it is already audible.
     pub fn clear_next(&mut self) -> bool {
         if self.next.as_ref().is_some_and(|n| n.pos > 0) {
@@ -357,6 +371,12 @@ impl QueueMixer {
         self.current.as_ref().map(|c| (c.id, c.pos))
     }
 
+    /// The lined-up track and how far into it playback is; zero until its
+    /// transition starts.
+    pub fn next_position(&self) -> Option<(u64, u64)> {
+        self.next.as_ref().map(|n| (n.id, n.pos))
+    }
+
     /// The track to show as playing and how far into it playback is. During
     /// a transition this moves to the incoming track at the handover.
     pub fn shown_position(&self) -> Option<(u64, u64)> {
@@ -384,11 +404,7 @@ impl QueueMixer {
     /// Tracks joined end to end without a fade count as plain.
     pub fn is_plain(&self, frames: u64) -> bool {
         let Some(current) = self.current.as_ref() else { return self.dying.is_none() };
-        // A join with no overlap and no shaping changes no sample.
-        let bare = |tr: &PlannedTransition| {
-            let plan = tr.plan();
-            plan.overlap <= 0.0 && !plan.ramps && plan.lifts.is_empty() && tr.lead_frames() == 0
-        };
+        let bare = is_bare;
         let leaving = match self.exit.as_ref() {
             Some((tr, _)) if !bare(tr) => {
                 current.pos + frames + tr.lead_frames() + u64::from(self.rate) >= tr.incoming_start_frame()
@@ -495,7 +511,10 @@ impl QueueMixer {
             // Mix in the next track from the frame its plan says it starts.
             let mut next_reach = 0usize;
             if let (Some(next), Some((tr, _))) = (self.next.as_mut(), self.exit.as_ref()) {
-                let start = tr.incoming_start_frame();
+                // A join end to end waits for the track to really end: its
+                // stated length may be off, and starting on a stated frame
+                // would then play the two on top of each other.
+                let start = if is_bare(tr) { u64::MAX } else { tr.incoming_start_frame() };
                 let span = if current_done { got } else { want };
                 let offset = if next.pos > 0 {
                     0

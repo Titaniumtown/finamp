@@ -84,6 +84,12 @@ pub struct TrackDecoder {
     broken: bool,
 }
 
+/// Sample rates outside this range are taken for damage.
+const MIN_RATE: u32 = 2_000;
+const MAX_RATE: u32 = 768_000;
+/// The rate Opus decodes at.
+const OPUS_RATE: u32 = 48_000;
+
 impl TrackDecoder {
     pub fn open_file(path: &Path) -> Result<Self, DecodeError> {
         let bytes = FileBytes::open(path).map_err(DecodeError::Io)?;
@@ -113,7 +119,17 @@ impl TrackDecoder {
             .as_ref()
             .and_then(|p| p.audio())
             .ok_or_else(|| unsupported("no audio parameters"))?;
-        let rate = params.sample_rate.ok_or_else(|| unsupported("unknown sample rate"))?;
+        // Opus always decodes at its own rate, whatever the container says.
+        let rate = if params.codec == CODEC_ID_OPUS {
+            OPUS_RATE
+        } else {
+            params.sample_rate.ok_or_else(|| unsupported("unknown sample rate"))?
+        };
+        // A damaged header can claim anything; what follows sizes buffers
+        // by the rate.
+        if !(MIN_RATE..=MAX_RATE).contains(&rate) {
+            return Err(unsupported("sample rate out of range"));
+        }
         let track_id = track.id;
         #[allow(unused_mut)]
         let mut frames = track.num_frames;
