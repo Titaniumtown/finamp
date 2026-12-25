@@ -1,0 +1,480 @@
+//! RustyAmp as a shared library, for applications not written in Rust.
+//!
+//! The interface is small on purpose. What happens often (reading the
+//! position, setting the volume) is a plain call; everything else is a
+//! command given as JSON, and what the engine has to say comes back as
+//! JSON through a function the application registers. No call here
+//! waits for audio or the network.
+//!
+//! ```text
+//! handle = rustyamp_new(config)          or NULL: rustyamp_last_error()
+//! rustyamp_set_listener(handle, fn)      events, each a string to free
+//! rustyamp_command(handle, command)      0, or -1: rustyamp_last_error()
+//! rustyamp_position(handle, &position)   1 if something is playing
+//! rustyamp_set_volume(handle, volume)
+//! rustyamp_free(handle)
+//! ```
+//!
+//! Configuration (every field may be left out):
+//!
+//! ```json
+//! {"cache_dir": "/…", "cache_bytes": 2000000000, "output": "device",
+//!  "user_agent": "…", "headers": {"X-Any": "…"},
+//!  "jellyfin": {"server": "https://…", "token": "…", "client": "…",
+//!               "device": "…", "device_id": "…", "version": "…"},
+//!  "ladder": [192000, 128000, 96000, 64000]}
+//! ```
+//!
+//! Commands: `{"op": "set_queue", "items": […], "index": 0,
+//! "position_ms": 0}`, `{"op": "set_upcoming", "items": […]}`,
+//! `{"op": "pause"}`, `{"op": "resume"}`, `{"op": "seek", "position_ms":
+//! 0}`, `{"op": "next"}`, `{"op": "stop"}`, `{"op": "ceiling", "bits":
+//! 128000}` (or null), `{"op": "network_changed", "bits": null}`,
+//! `{"op": "fades", "mode": "sweet"|"crossfade"|"off",
+//! "max_fade_secs": 8, "crossfade_secs": 4}`, `{"op": "configure", …}`
+//! with the fields of the configuration that have to do with the server.
+//!
+//! An item is `{"id": 7, "path": "/a/file.flac"}`, or `{"id": 7,
+//! "jellyfin": {"id": "…", "seconds": 201.3, "bits_per_second": 900000,
+//! "container": "flac", "revision": "…"}}`, or `{"id": 7, "url": "…",
+//! "headers": {…}, "seconds": 201.3, "extension": "flac", "cache_key":
+//! "…"}`. The id comes back in events and must not be used twice in a
+//! queue.
+//!
+//! Events: `{"event": "now_playing"|"started"|"ended", "id": 7}`,
+//! `{"event": "error", "id": 7, "kind": "not_found", "message": "…"}`,
+//! `{"event": "buffering", "waiting": true}`, `{"event": "queue_ended"}`,
+//! `{"event": "quality", "id": 7, "name": "opus 128", "why": "slow",
+//! "seconds": 31.2, "cached": false}`, `{"event": "output_lost"}`,
+//! `{"event": "output_restored"}`.
+
+use std::cell::RefCell;
+use std::ffi::{c_char, CStr, CString};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+
+use rustyamp::fades::{FadeMode, FadeSettings};
+use rustyamp::net::jellyfin::{Jellyfin, JellyfinTrack, LADDER};
+use rustyamp::net::stream::{Delivery, StreamEvent, StreamOptions, StreamSpec, StreamTrack, Variant, Why};
+use rustyamp::net::{Net, NetOptions, Request};
+use rustyamp::output::{ManualOutput, Output};
+use rustyamp::player::{Player, PlayerEvent, PlayerOptions, QueueItem};
+use rustyamp::store::{Namespace, Store};
+use serde_json::{json, Value};
+
+/// Given each event as a string made by this library: hand it back to
+/// [`rustyamp_free_string`] when read. Called from a thread of the
+/// engine's, so it must be safe to call from any thread.
+pub type Listener = extern "C" fn(*mut c_char);
+
+/// Where playback is. `id` is the item's.
+#[repr(C)]
+pub struct RaPosition {
+    pub id: u64,
+    pub position_us: i64,
+    pub paused: i32,
+}
+
+thread_local! {
+    static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
+}
+
+fn fail(message: impl std::fmt::Display) {
+    let text = message.to_string().replace('\0', " ");
+    LAST_ERROR.with(|slot| *slot.borrow_mut() = CString::new(text).unwrap_or_default());
+}
+
+/// The listener, kept as a number so that every thread can read it
+/// without a lock: 0 is none.
+#[derive(Default)]
+struct Ears(AtomicUsize);
+
+impl Ears {
+    fn tell(&self, event: Value) {
+        let address = self.0.load(Ordering::Acquire);
+        if address == 0 {
+            return;
+        }
+        // SAFETY: the number was a `Listener` when it was stored.
+        let listener: Listener = unsafe { std::mem::transmute::<usize, Listener>(address) };
+        if let Ok(text) = CString::new(event.to_string()) {
+            listener(text.into_raw());
+        }
+    }
+}
+
+struct Server {
+    net: Net,
+    jellyfin: Option<Jellyfin>,
+    ladder: Vec<u32>,
+}
+
+pub struct Handle {
+    player: Player,
+    cache: Arc<Namespace>,
+    server: Option<Server>,
+    ears: Arc<Ears>,
+    events: Option<JoinHandle<()>>,
+    /// Tells the thread that plays to nowhere, if there is one, to end.
+    stopped: Arc<AtomicBool>,
+}
+
+fn text(value: &Value) -> Option<String> {
+    value.as_str().map(str::to_string)
+}
+
+fn headers(value: &Value) -> Vec<(String, String)> {
+    value
+        .as_object()
+        .map(|map| map.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect())
+        .unwrap_or_default()
+}
+
+fn server(config: &Value) -> Result<Server, String> {
+    let jellyfin = config.get("jellyfin").filter(|j| j.is_object()).map(|j| Jellyfin {
+        server: text(&j["server"]).unwrap_or_default(),
+        token: text(&j["token"]).unwrap_or_default(),
+        client: text(&j["client"]).unwrap_or_else(|| "RustyAmp".into()),
+        device: text(&j["device"]).unwrap_or_else(|| "RustyAmp".into()),
+        device_id: text(&j["device_id"]).unwrap_or_else(|| "rustyamp".into()),
+        version: text(&j["version"]).unwrap_or_else(|| env!("CARGO_PKG_VERSION").into()),
+    });
+    // Without a token the application sends its own `Authorization`,
+    // among `headers`.
+    let mut all = jellyfin.as_ref().filter(|j| !j.token.is_empty()).map(Jellyfin::headers).unwrap_or_default();
+    all.extend(headers(&config["headers"]));
+    let mut options = NetOptions { headers: all, ..NetOptions::default() };
+    if let Some(agent) = text(&config["user_agent"]) {
+        options.user_agent = agent;
+    }
+    let net = Net::new(options).map_err(|e| e.to_string())?;
+    let ladder = match config["ladder"].as_array() {
+        Some(rungs) => rungs.iter().filter_map(|r| r.as_u64()).map(|r| r as u32).collect(),
+        None => LADDER.to_vec(),
+    };
+    Ok(Server { net, jellyfin, ladder })
+}
+
+fn why(why: Why) -> &'static str {
+    match why {
+        Why::Start => "start",
+        Why::Slow => "slow",
+        Why::Limit => "limit",
+        Why::Room => "room",
+        Why::Failed => "failed",
+        Why::Seek => "seek",
+    }
+}
+
+impl Handle {
+    fn new(config: &Value) -> Result<Self, String> {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let output: Box<dyn Output> = match config["output"].as_str().unwrap_or("device") {
+            "device" => Box::new(rustyamp::device::DeviceOutput::open_default()?),
+            // Plays to nowhere at the pace of time: for tests, and for
+            // machines without a sound device.
+            "null" => {
+                let (output, pull) = ManualOutput::new(48_000);
+                let stop = stopped.clone();
+                std::thread::Builder::new()
+                    .name("rustyamp-null".into())
+                    .spawn(move || {
+                        let mut block = vec![0.0f32; 4800 * 2];
+                        while !stop.load(Ordering::Acquire) {
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                            pull.fill(&mut block);
+                        }
+                    })
+                    .map_err(|e| e.to_string())?;
+                Box::new(output.paced())
+            }
+            other => return Err(format!("no output called {other}")),
+        };
+        let cache_dir = text(&config["cache_dir"]).map_or_else(|| std::env::temp_dir().join("rustyamp"), PathBuf::from);
+        let cache = Arc::new(Store::new(cache_dir).namespace("audio", 1, config["cache_bytes"].as_u64()));
+        let mut player = Player::new(output, PlayerOptions::default()).map_err(|e| e.to_string())?;
+        let ears = Arc::new(Ears::default());
+        let incoming = player.take_events();
+        let told = ears.clone();
+        let events = std::thread::Builder::new()
+            .name("rustyamp-events".into())
+            .spawn(move || {
+                while let Ok(event) = incoming.recv() {
+                    let event = match event {
+                        PlayerEvent::NowPlaying { id, .. } => json!({"event": "now_playing", "id": id}),
+                        PlayerEvent::Started { id, .. } => json!({"event": "started", "id": id}),
+                        PlayerEvent::Ended { id, .. } => json!({"event": "ended", "id": id}),
+                        PlayerEvent::TrackError { id, error, .. } => json!({
+                            "event": "error", "id": id,
+                            "kind": format!("{:?}", error.kind).to_lowercase(), "message": error.message,
+                        }),
+                        PlayerEvent::TrackDamaged { id, gaps, .. } => json!({"event": "damaged", "id": id, "gaps": gaps}),
+                        PlayerEvent::Buffering { waiting } => json!({"event": "buffering", "waiting": waiting}),
+                        PlayerEvent::QueueEnded => json!({"event": "queue_ended"}),
+                        PlayerEvent::OutputLost { message } => json!({"event": "output_lost", "message": message}),
+                        PlayerEvent::OutputRestored { .. } => json!({"event": "output_restored"}),
+                        PlayerEvent::JoinPlanned { .. } | PlayerEvent::RateChanged { .. } => continue,
+                    };
+                    told.tell(event);
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        let server = if config.get("jellyfin").is_some() || config.get("headers").is_some() {
+            Some(server(config)?)
+        } else {
+            None
+        };
+        Ok(Self { player, cache, server, ears, events: Some(events), stopped })
+    }
+
+    fn net(&mut self) -> Result<&Server, String> {
+        if self.server.is_none() {
+            self.server = Some(server(&Value::Null)?);
+        }
+        Ok(self.server.as_ref().expect("just made"))
+    }
+
+    fn item(&mut self, item: &Value) -> Result<QueueItem, String> {
+        let id = item["id"].as_u64().ok_or("an item without an id")?;
+        if let Some(path) = item["path"].as_str() {
+            return Ok(QueueItem::file(id, path));
+        }
+        let ears = self.ears.clone();
+        let options = StreamOptions {
+            listener: Some(Arc::new(move |event| {
+                ears.tell(match event {
+                    StreamEvent::Playing { name, seconds, why: reason, cached, .. } => json!({
+                        "event": "quality", "id": id, "name": name, "why": why(reason), "seconds": seconds, "cached": cached,
+                    }),
+                    StreamEvent::Waiting { seconds } => json!({"event": "waiting", "id": id, "seconds": seconds}),
+                });
+            })),
+            ..StreamOptions::default()
+        };
+        let cache = self.cache.clone();
+        let server = self.net()?;
+        let spec = if let Some(track) = item.get("jellyfin").filter(|t| t.is_object()) {
+            let jellyfin = server.jellyfin.as_ref().ok_or("a Jellyfin item, and no Jellyfin server configured")?;
+            let track = JellyfinTrack {
+                id: text(&track["id"]).ok_or("a Jellyfin item without its id")?,
+                seconds: track["seconds"].as_f64(),
+                bits_per_second: track["bits_per_second"].as_u64().map(|b| b as u32),
+                container: text(&track["container"]),
+                revision: text(&track["revision"]),
+            };
+            jellyfin.spec(&track, &server.ladder)
+        } else if let Some(url) = item["url"].as_str() {
+            StreamSpec {
+                variants: vec![Variant {
+                    name: "original".into(),
+                    bits_per_second: item["bits_per_second"].as_u64().unwrap_or(1_000_000) as u32,
+                    delivery: Delivery::File(Request { url: url.to_string(), headers: headers(&item["headers"]) }),
+                    extension: text(&item["extension"]),
+                    cache_key: text(&item["cache_key"]),
+                }],
+                seconds: item["seconds"].as_f64(),
+            }
+        } else {
+            return Err(format!("item {id} has neither a path, a Jellyfin id nor a URL"));
+        };
+        Ok(StreamTrack::new(&server.net, &cache, spec, options).item(id))
+    }
+
+    fn items(&mut self, list: &Value) -> Result<Vec<QueueItem>, String> {
+        list.as_array().ok_or("no items")?.iter().map(|item| self.item(item)).collect()
+    }
+
+    fn command(&mut self, command: &Value) -> Result<(), String> {
+        let frames = |ms: &Value, rate: u32| (ms.as_f64().unwrap_or(0.0).max(0.0) / 1000.0 * f64::from(rate)) as u64;
+        match command["op"].as_str().ok_or("a command without an op")? {
+            "set_queue" => {
+                let items = self.items(&command["items"])?;
+                let index = command["index"].as_u64().unwrap_or(0) as usize;
+                let frame = frames(&command["position_ms"], self.player.rate());
+                self.player.set_queue(items, index, frame);
+            }
+            "set_upcoming" => {
+                let items = self.items(&command["items"])?;
+                self.player.set_upcoming(items);
+            }
+            "pause" => self.player.pause(),
+            "resume" => self.player.resume(),
+            "seek" => self.player.seek(frames(&command["position_ms"], self.player.rate())),
+            "next" => self.player.next(),
+            "stop" => self.player.stop(),
+            "ceiling" => self.net()?.net.set_ceiling(command["bits"].as_u64().map(|b| b as u32)),
+            "network_changed" => self.net()?.net.network_changed(command["bits"].as_f64()),
+            "fades" => {
+                let mut fades = FadeSettings::default();
+                match command["mode"].as_str() {
+                    Some("sweet") => fades.mode = FadeMode::Sweet,
+                    Some("crossfade") => fades.mode = FadeMode::Crossfade,
+                    Some("off") => fades.mode = FadeMode::Off,
+                    Some(other) => return Err(format!("no fade mode called {other}")),
+                    None => {}
+                }
+                if let Some(secs) = command["max_fade_secs"].as_f64() {
+                    fades.max_fade_secs = secs as f32;
+                }
+                if let Some(secs) = command["crossfade_secs"].as_f64() {
+                    fades.crossfade_secs = secs as f32;
+                }
+                self.player.set_fades(fades.sanitized());
+            }
+            "configure" => self.server = Some(server(command)?),
+            other => return Err(format!("no command called {other}")),
+        }
+        Ok(())
+    }
+}
+
+fn parse(json: *const c_char) -> Result<Value, String> {
+    if json.is_null() {
+        return Ok(Value::Null);
+    }
+    // SAFETY: the caller gives a string that ends in a zero byte.
+    let text = unsafe { CStr::from_ptr(json) }.to_str().map_err(|e| e.to_string())?;
+    serde_json::from_str(text).map_err(|e| e.to_string())
+}
+
+/// Starts an engine. `config` is JSON, or null for the defaults. Null
+/// comes back if it could not be started: see [`rustyamp_last_error`].
+///
+/// # Safety
+/// `config` is null or a string that ends in a zero byte.
+#[no_mangle]
+pub unsafe extern "C" fn rustyamp_new(config: *const c_char) -> *mut Handle {
+    let made = catch_unwind(|| parse(config).and_then(|config| Handle::new(&config)));
+    match made {
+        Ok(Ok(handle)) => Box::into_raw(Box::new(handle)),
+        Ok(Err(message)) => {
+            fail(message);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            fail("the engine could not be started");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Stops the engine and gives up everything it held. The listener is not
+/// called after this returns.
+///
+/// # Safety
+/// `handle` came from [`rustyamp_new`] and is not used again.
+#[no_mangle]
+pub unsafe extern "C" fn rustyamp_free(handle: *mut Handle) {
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: as the caller promises.
+    let mut handle = unsafe { Box::from_raw(handle) };
+    handle.ears.0.store(0, Ordering::Release);
+    handle.stopped.store(true, Ordering::Release);
+    let events = handle.events.take();
+    let _ = catch_unwind(AssertUnwindSafe(move || {
+        drop(handle);
+        // The player is gone, so its events have come to an end.
+        if let Some(events) = events {
+            let _ = events.join();
+        }
+    }));
+}
+
+/// Says where events go; null for nowhere.
+///
+/// # Safety
+/// `handle` came from [`rustyamp_new`].
+#[no_mangle]
+pub unsafe extern "C" fn rustyamp_set_listener(handle: *mut Handle, listener: Option<Listener>) {
+    // SAFETY: as the caller promises.
+    if let Some(handle) = unsafe { handle.as_ref() } {
+        handle.ears.0.store(listener.map_or(0, |l| l as usize), Ordering::Release);
+    }
+}
+
+/// Gives the engine a command, as JSON. 0 if it was taken, -1 if not:
+/// see [`rustyamp_last_error`].
+///
+/// # Safety
+/// `handle` came from [`rustyamp_new`]; `command` ends in a zero byte.
+#[no_mangle]
+pub unsafe extern "C" fn rustyamp_command(handle: *mut Handle, command: *const c_char) -> i32 {
+    // SAFETY: as the caller promises.
+    let Some(handle) = (unsafe { handle.as_mut() }) else {
+        fail("no engine");
+        return -1;
+    };
+    let done = catch_unwind(AssertUnwindSafe(|| parse(command).and_then(|command| handle.command(&command))));
+    match done {
+        Ok(Ok(())) => 0,
+        Ok(Err(message)) => {
+            fail(message);
+            -1
+        }
+        Err(_) => {
+            fail("the command failed");
+            -1
+        }
+    }
+}
+
+/// Where playback is: 1 and `out` filled in, or 0 if nothing is playing.
+///
+/// # Safety
+/// `handle` came from [`rustyamp_new`]; `out` points at an [`RaPosition`].
+#[no_mangle]
+pub unsafe extern "C" fn rustyamp_position(handle: *const Handle, out: *mut RaPosition) -> i32 {
+    // SAFETY: as the caller promises.
+    let (Some(handle), Some(out)) = (unsafe { handle.as_ref() }, unsafe { out.as_mut() }) else { return 0 };
+    out.paused = i32::from(handle.player.is_paused());
+    match handle.player.position() {
+        Some(position) => {
+            out.id = position.id;
+            out.position_us = (position.seconds() * 1e6) as i64;
+            1
+        }
+        None => 0,
+    }
+}
+
+/// Sets the volume: 1.0 is the audio as it is, 0.0 silence.
+///
+/// # Safety
+/// `handle` came from [`rustyamp_new`].
+#[no_mangle]
+pub unsafe extern "C" fn rustyamp_set_volume(handle: *const Handle, volume: f32) {
+    // SAFETY: as the caller promises.
+    if let Some(handle) = unsafe { handle.as_ref() } {
+        handle.player.set_volume(volume);
+    }
+}
+
+/// What went wrong in the last call on this thread that said it failed.
+/// The string is this library's and stays good until the next call here.
+#[no_mangle]
+pub extern "C" fn rustyamp_last_error() -> *const c_char {
+    LAST_ERROR.with(|slot| slot.borrow().as_ptr())
+}
+
+/// Gives back a string the listener was handed.
+///
+/// # Safety
+/// `text` was given to the listener, and is not used again.
+#[no_mangle]
+pub unsafe extern "C" fn rustyamp_free_string(text: *mut c_char) {
+    if !text.is_null() {
+        // SAFETY: as the caller promises.
+        drop(unsafe { CString::from_raw(text) });
+    }
+}
+
+/// The version of the engine, as "0.1.0".
+#[no_mangle]
+pub extern "C" fn rustyamp_version() -> *const c_char {
+    concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast()
+}

@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle, Thread};
@@ -221,6 +221,7 @@ enum Command {
     SetFades(FadeSettings),
     SetLeveling(Leveling),
     SetAnalysis(u64, Arc<TrackAnalysis>),
+    SetUpcoming(Vec<QueueItem>),
     Shutdown,
 }
 
@@ -242,6 +243,9 @@ struct Status {
     output: Mutex<Option<Arc<output::Shared>>>,
     rate: AtomicU64,
     paused: AtomicBool,
+    /// The volume, as the bits of an `f32`; kept here so that it outlives
+    /// an output that is rebuilt.
+    volume: AtomicU32,
     engine_wakes: AtomicU64,
     blocks: AtomicU64,
     plain_blocks: AtomicU64,
@@ -265,6 +269,7 @@ impl Player {
             output: Mutex::new(None),
             rate: AtomicU64::new(u64::from(output.rate())),
             paused: AtomicBool::new(false),
+            volume: AtomicU32::new(1f32.to_bits()),
             engine_wakes: AtomicU64::new(0),
             blocks: AtomicU64::new(0),
             plain_blocks: AtomicU64::new(0),
@@ -293,7 +298,10 @@ impl Player {
     }
 
     fn send(&self, command: Command) {
-        if matches!(command, Command::SetQueue { .. } | Command::Append(_) | Command::Jump(_) | Command::Next) {
+        if matches!(
+            command,
+            Command::SetQueue { .. } | Command::Append(_) | Command::Jump(_) | Command::Next | Command::SetUpcoming(_)
+        ) {
             // Audio is likely on its way: an output that waits for it
             // should not take the silence until then for the end.
             if let Some(shared) = self.status.output.lock().ok().and_then(|o| o.clone()) {
@@ -372,11 +380,41 @@ impl Player {
 
     /// Changes volume leveling. It applies from the next track that is
     /// opened; the one playing keeps the gain it started with.
+    /// Replaces everything in the queue after the track that is playing:
+    /// for an application that keeps the queue itself (its order,
+    /// shuffling, repeating) and tells the engine only what comes next.
+    /// A transition that can already be heard is left to finish: then
+    /// the track coming in stays, and `items` follow it.
+    pub fn set_upcoming(&self, items: Vec<QueueItem>) {
+        self.send(Command::SetUpcoming(items));
+    }
+
+    /// Sets the volume: 1.0 leaves the audio untouched, 0.0 is silence.
+    /// It is applied where the audio leaves for the device, so a change
+    /// is heard within one device buffer, as a short ramp.
+    pub fn set_volume(&self, volume: f32) {
+        let volume = if volume.is_finite() { volume.clamp(0.0, 4.0) } else { 1.0 };
+        self.status.volume.store(volume.to_bits(), Ordering::Release);
+        if let Some(output) = self.status.output.lock().ok().and_then(|o| o.clone()) {
+            output.set_volume(volume);
+        }
+    }
+
+    pub fn volume(&self) -> f32 {
+        f32::from_bits(self.status.volume.load(Ordering::Acquire))
+    }
+
     pub fn set_leveling(&self, leveling: Leveling) {
         self.send(Command::SetLeveling(leveling));
     }
 
     /// What has happened since the last look.
+    /// Takes the events away to be read elsewhere, on another thread for
+    /// instance; [`Player::events`] gives none after this.
+    pub fn take_events(&mut self) -> Receiver<PlayerEvent> {
+        std::mem::replace(&mut self.events, channel().1)
+    }
+
     pub fn events(&self) -> &Receiver<PlayerEvent> {
         &self.events
     }
@@ -526,6 +564,7 @@ impl Engine {
         let rate = output.rate();
         let (feed, drain) = output::buffer(rate, options.output_buffer_secs, options.output_refill_secs, thread::current());
         if let Ok(mut slot) = status.output.lock() {
+            feed.shared().set_volume(f32::from_bits(status.volume.load(Ordering::Acquire)));
             *slot = Some(feed.shared());
         }
         feed.set_finished(true);
@@ -944,6 +983,27 @@ impl Engine {
                 let end = self.queue.len();
                 self.play(end, 0);
             }
+            Command::SetUpcoming(items) => {
+                // What the engine has rendered up to may be ahead of what
+                // is heard; the queue is kept as far as the engine is.
+                let keep = match (self.current.as_ref(), self.next.as_ref()) {
+                    (Some(current), Some(_)) if !self.mixer.clear_next() => current.index + 2,
+                    (Some(current), _) => current.index + 1,
+                    (None, _) => self.last_ended.map_or(0, |i| i + 1).min(self.queue.len()),
+                };
+                if self.next.as_ref().is_some_and(|n| n.index >= keep) {
+                    self.next = None;
+                }
+                let was = self.queue.len();
+                self.queue.truncate(keep);
+                self.queue.extend(items);
+                self.judge_queue();
+                if self.idle && !self.halted && self.current.is_none() && keep < self.queue.len() && keep == was {
+                    self.play(keep, 0);
+                } else {
+                    self.line_up();
+                }
+            }
             Command::SetLeveling(leveling) => {
                 self.options.leveling = leveling;
                 self.options.fades.leveling = leveling.mode != LevelMode::Off;
@@ -1251,6 +1311,7 @@ impl Engine {
             output::buffer(rate, self.options.output_buffer_secs, self.options.output_refill_secs, thread::current());
         feed.set_paused(self.paused);
         if let Ok(mut slot) = self.status.output.lock() {
+            feed.shared().set_volume(f32::from_bits(self.status.volume.load(Ordering::Acquire)));
             *slot = Some(feed.shared());
         }
         if let Ok(mut markers) = self.status.markers.lock() {

@@ -39,6 +39,10 @@ aac = ["dep:symphonia-codec-aac", "symphonia/isomp4"]
 # Fetching tracks over HTTP while they play, and changing quality with the
 # connection (src/net, src/stream).
 net = ["dep:reqwest", "dep:tokio"]
+# HTTP/3. Builds, and is not used yet: choosing it for a server that
+# offers it, and falling back, is still to be written; it goes into the
+# defaults with that. Needs `--cfg reqwest_unstable`: see .cargo/config.toml.
+http3 = ["net", "reqwest/http3"]
 # Off by default: a second AAC library beside the one always built, under
 # a licence of its own.
 # HE-AAC (v1 and v2) and AAC in 6.1 or 7.1, through Fraunhofer's FDK
@@ -81,3 +85,15 @@ fast-stretch = []
 inherits = "release"
 lto = "fat"
 codegen-units = 1
+
+[[bin]]
+name = "rustyamp-stream"
+path = "src/bin/rustyamp-stream.rs"
+required-features = ["net"]
+
+# The C interface (a shared library for applications not written in
+# Rust) is a package of its own, so that the engine itself stays a plain
+# Rust library.
+[workspace]
+members = ["capi"]
+exclude = ["vendor"]

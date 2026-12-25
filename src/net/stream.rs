@@ -840,8 +840,9 @@ impl StreamSource {
             Some(speed) => {
                 better.iter().copied().find(|&i| f64::from(variants[i].bits_per_second) * options.up_margin <= speed)
             }
-            // Nothing is arriving to measure: the next one up is the test.
-            None => better.last().copied(),
+            // Nothing is arriving to measure. The best is tried: it is
+            // moved to only once enough of it has come to show it holds.
+            None => better.first().copied(),
         };
         if let Some(variant) = target {
             let from = self.pos + self.frames(LEAD_IN + 1.0);
@@ -941,7 +942,7 @@ impl StreamSource {
     /// The leg that plays has stopped before the track's end: carries
     /// on from another, waiting for one if it has to. False when
     /// nothing can be had.
-    fn recover(&mut self, mut error: Error) -> bool {
+    fn recover(&mut self, mut error: Error, seeking: bool) -> bool {
         trace(|| format!("at {:.3} s the leg stopped: {}", self.seconds(self.pos), error.message));
         let waited = Instant::now();
         let mut told = false;
@@ -984,7 +985,11 @@ impl StreamSource {
                 }
                 let eye = Arc::new(Eye::default());
                 let gate = gate(&self.shared, variant, eye.clone(), self.pending_ready.clone());
-                let why = if below.is_some() { Why::Slow } else { Why::Failed };
+                let why = match below {
+                    _ if seeking => Why::Seek,
+                    Some(_) => Why::Slow,
+                    None => Why::Failed,
+                };
                 (prepare(&self.shared, variant, self.pos, self.rate, eye, gate).map_err(|e| (variant, e)), why)
             };
             match leg {
@@ -1149,7 +1154,7 @@ impl PcmSource for StreamSource {
             match said.and_then(|said| stopped(&self.leg.eye, self.leg.feed.as_ref(), Some(said))) {
                 None => self.over = true,
                 Some(error) => {
-                    if !self.recover(error) {
+                    if !self.recover(error, false) {
                         self.over = true;
                     }
                 }
@@ -1177,7 +1182,7 @@ impl PcmSource for StreamSource {
         }
         self.pos = frame;
         let error = Error::new(ErrorKind::Io, "moving to another part of the track");
-        if self.recover(error) {
+        if self.recover(error, true) {
             return true;
         }
         self.over = true;

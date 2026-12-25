@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Drives the engine through its C interface, as an application would.
+
+    check.py LIBRUSTYAMP.SO FILE1 FILE2 FILE3 [SESSION.json]
+
+Plays to nowhere (the "null" output) at the pace of time. With a
+session file from tools/jellyfin-check, also streams from that server.
+"""
+import ctypes, json, sys, tempfile, threading, time
+
+lib = ctypes.CDLL(sys.argv[1])
+files = sys.argv[2:5]
+session = json.load(open(sys.argv[5])) if len(sys.argv) > 5 else None
+
+
+class Position(ctypes.Structure):
+    _fields_ = [("id", ctypes.c_uint64), ("position_us", ctypes.c_int64), ("paused", ctypes.c_int32)]
+
+
+LISTENER = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+lib.rustyamp_new.restype = ctypes.c_void_p
+lib.rustyamp_new.argtypes = [ctypes.c_char_p]
+lib.rustyamp_free.argtypes = [ctypes.c_void_p]
+lib.rustyamp_set_listener.argtypes = [ctypes.c_void_p, LISTENER]
+lib.rustyamp_command.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+lib.rustyamp_position.argtypes = [ctypes.c_void_p, ctypes.POINTER(Position)]
+lib.rustyamp_set_volume.argtypes = [ctypes.c_void_p, ctypes.c_float]
+lib.rustyamp_last_error.restype = ctypes.c_char_p
+lib.rustyamp_version.restype = ctypes.c_char_p
+lib.rustyamp_free_string.argtypes = [ctypes.c_void_p]
+
+events, arrived = [], threading.Condition()
+
+
+@LISTENER
+def listener(text):
+    event = json.loads(ctypes.string_at(text))
+    lib.rustyamp_free_string(text)
+    with arrived:
+        events.append(event)
+        arrived.notify_all()
+
+
+passed = failed = 0
+
+
+def say(ok, what):
+    global passed, failed
+    passed, failed = passed + bool(ok), failed + (not ok)
+    print(("PASS  " if ok else "FAIL  ") + what, flush=True)
+
+
+def command(handle, **fields):
+    return lib.rustyamp_command(handle, json.dumps(fields).encode())
+
+
+def wait(test, seconds=10.0):
+    """The first event `test` accepts among those not yet looked at."""
+    deadline = time.time() + seconds
+    with arrived:
+        while True:
+            for event in events[wait.seen:]:
+                wait.seen += 1
+                if test(event):
+                    return event
+            left = deadline - time.time()
+            if left <= 0:
+                return None
+            arrived.wait(left)
+
+
+wait.seen = 0
+
+
+def position(handle):
+    at = Position()
+    return (at.id, at.position_us / 1e6) if lib.rustyamp_position(handle, ctypes.byref(at)) else None
+
+
+say(lib.rustyamp_new(b"{not json") is None and lib.rustyamp_last_error(), "a bad configuration is refused, with a reason")
+
+cache = tempfile.mkdtemp(prefix="rustyamp-capi-")
+config = {"output": "null", "cache_dir": cache}
+if session:
+    config["jellyfin"] = {"server": session["server"], "token": session["token"]}
+handle = lib.rustyamp_new(json.dumps(config).encode())
+say(handle, f"the engine starts: version {lib.rustyamp_version().decode()}")
+lib.rustyamp_set_listener(handle, listener)
+
+say(command(handle, op="no such thing") == -1 and b"no such thing" in lib.rustyamp_last_error(), "an unknown command is refused")
+say(command(handle, op="set_queue", items=[{"id": 1}]) == -1, "an item with nothing to play is refused")
+
+# A queue of one, then what comes next.
+say(command(handle, op="set_queue", items=[{"id": 1, "path": files[0]}], index=0, position_ms=0) == 0, "a queue is taken")
+say(wait(lambda e: e["event"] == "now_playing" and e["id"] == 1), "the first track is said to play")
+time.sleep(1.0)
+at = position(handle)
+say(at and at[0] == 1 and 0.5 < at[1] < 1.6, f"its position runs: {at}")
+
+command(handle, op="pause")
+time.sleep(0.3)
+a = position(handle)
+time.sleep(0.5)
+b = position(handle)
+say(a and b and abs(a[1] - b[1]) < 0.05, f"paused, the position stays: {a} {b}")
+command(handle, op="resume")
+
+command(handle, op="seek", position_ms=60_000)
+time.sleep(1.0)
+at = position(handle)
+say(at and at[0] == 1 and 60.0 < at[1] < 61.6, f"a seek is followed: {at}")
+
+# The queue after the playing track is replaced, twice; only the last counts.
+command(handle, op="set_upcoming", items=[{"id": 2, "path": files[1]}])
+command(handle, op="set_upcoming", items=[{"id": 3, "path": files[2]}, {"id": 4, "path": files[1]}])
+command(handle, op="next")
+event = wait(lambda e: e["event"] == "now_playing")
+say(event and event["id"] == 3, f"after replacing what is upcoming, the next track is the new one: {event}")
+time.sleep(0.6)
+at = position(handle)
+say(at and at[0] == 3 and at[1] < 1.5, f"and it plays from its start: {at}")
+
+# The same file again, as repeating one track does.
+command(handle, op="set_upcoming", items=[{"id": 5, "path": files[2]}])
+command(handle, op="next")
+event = wait(lambda e: e["event"] == "now_playing")
+say(event and event["id"] == 5, f"a track can follow itself: {event}")
+
+# Running out.
+command(handle, op="set_upcoming", items=[])
+command(handle, op="next")
+say(wait(lambda e: e["event"] == "queue_ended"), "with nothing upcoming, the queue ends")
+command(handle, op="set_queue", items=[{"id": 6, "path": files[0]}], index=0, position_ms=30_000)
+event = wait(lambda e: e["event"] == "now_playing")
+time.sleep(0.6)
+at = position(handle)
+say(event and event["id"] == 6 and at and 30.0 < at[1] < 31.5, f"and a new queue starts where it is told: {at}")
+
+command(handle, op="set_queue", items=[{"id": 7, "path": "/nowhere/at-all.flac"}, {"id": 8, "path": files[0]}], index=0)
+error = wait(lambda e: e["event"] == "error")
+after = wait(lambda e: e["event"] == "now_playing" and e["id"] == 8)
+say(error and error["id"] == 7 and error["kind"] == "notfound" and after, f"a missing file is reported and passed over: {error}")
+
+for volume in (0.5, 0.0, 1.0):
+    lib.rustyamp_set_volume(handle, volume)
+say(True, "the volume is set")
+
+if session:
+    tracks = session["tracks"]
+    item = lambda n, t: {"id": n, "jellyfin": {"id": t["id"], "seconds": t.get("seconds"), "bits_per_second": t.get("bits_per_second"), "container": t.get("container")}}
+    command(handle, op="set_queue", items=[item(20, tracks[0])], index=0, position_ms=0)
+    quality = wait(lambda e: e["event"] == "quality" and e["id"] == 20)
+    say(quality and quality["name"] == "original", f"a track of the server's plays as the file itself: {quality}")
+    time.sleep(1.5)
+    at = position(handle)
+    say(at and at[0] == 20 and 0.8 < at[1] < 2.5, f"and its position runs: {at}")
+    command(handle, op="ceiling", bits=100_000)
+    command(handle, op="set_queue", items=[item(21, tracks[1])], index=0, position_ms=0)
+    quality = wait(lambda e: e["event"] == "quality" and e["id"] == 21)
+    say(quality and quality["name"].startswith("opus"), f"under a limit, a lesser quality is asked for: {quality}")
+    command(handle, op="ceiling", bits=None)
+
+started = time.time()
+lib.rustyamp_free(handle)
+say(time.time() - started < 2.0, f"the engine stops in {1000 * (time.time() - started):.0f} ms")
+before = len(events)
+time.sleep(0.5)
+say(len(events) == before, "and says nothing afterwards")
+
+print(f"{passed} of {passed + failed} checks passed")
+sys.exit(1 if failed else 0)

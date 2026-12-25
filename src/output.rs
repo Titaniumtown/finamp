@@ -6,7 +6,7 @@
 //! done on the drain side, so they take effect within milliseconds however
 //! much audio is buffered.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
@@ -41,6 +41,9 @@ pub(crate) struct Shared {
     latency_frames: AtomicU64,
     /// How many times the output has asked for audio.
     pulls: AtomicU64,
+    /// The listener's volume, as the bits of an `f32`: 1.0 leaves the
+    /// audio untouched.
+    volume: AtomicU32,
 }
 
 /// The engine's end of the output buffer.
@@ -67,6 +70,8 @@ pub struct Drain {
     /// Whether what follows the drop in hand fades in.
     fade_in_after_drop: bool,
     taken: u64,
+    /// The volume the last call ended at.
+    volume: f32,
 }
 
 /// A drain that survives the output being rebuilt, for instance when the
@@ -93,6 +98,7 @@ pub fn buffer(rate: u32, buffer_secs: f32, wake_below_secs: f32, engine: Thread)
         pending: AtomicBool::new(false),
         latency_frames: AtomicU64::new(0),
         pulls: AtomicU64::new(0),
+        volume: AtomicU32::new(1f32.to_bits()),
     });
     let feed = Feed { tx, shared: shared.clone(), fed: 0 };
     let steps = ((FADE_SECS * rate as f32) as u32).max(1);
@@ -109,6 +115,7 @@ pub fn buffer(rate: u32, buffer_secs: f32, wake_below_secs: f32, engine: Thread)
         drying: false,
         fade_in_after_drop: true,
         taken: 0,
+        volume: 1.0,
     };
     (feed, drain)
 }
@@ -208,6 +215,12 @@ impl Shared {
 
     fn silence_expected(&self) -> bool {
         self.finished.load(Ordering::Acquire) || self.pending.load(Ordering::Acquire)
+    }
+
+    /// Sets the volume: 1.0 leaves the audio as it is, 0.0 is silence.
+    pub(crate) fn set_volume(&self, volume: f32) {
+        let volume = if volume.is_finite() { volume.clamp(0.0, 4.0) } else { 1.0 };
+        self.volume.store(volume.to_bits(), Ordering::Relaxed);
     }
 
     pub(crate) fn taken_frames(&self) -> u64 {
@@ -313,6 +326,20 @@ impl Drain {
             }
         } else {
             self.fill_ramped(out, silent);
+        }
+
+        // The volume is applied here, after the buffer, so that a change
+        // is heard at once. It moves across one call's worth of audio.
+        let volume = f32::from_bits(shared.volume.load(Ordering::Relaxed));
+        if volume != 1.0 || self.volume != 1.0 {
+            let frames = (out.len() / CHANNELS).max(1);
+            let step = (volume - self.volume) / frames as f32;
+            let mut gain = self.volume;
+            for frame in out.chunks_exact_mut(CHANNELS) {
+                gain += step;
+                frame.iter_mut().for_each(|s| *s *= gain);
+            }
+            self.volume = volume;
         }
 
         shared.taken.store(self.taken, Ordering::Release);

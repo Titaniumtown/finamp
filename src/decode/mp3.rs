@@ -24,6 +24,9 @@ pub fn length_is_a_guess(source: &mut dyn ByteSource) -> bool {
     if &start[..3] == b"ID3" {
         let size = start[6..10].iter().fold(0u64, |n, &b| (n << 7) | u64::from(b & 0x7F));
         at = 10 + size + if start[5] & 0x10 != 0 { 10 } else { 0 };
+    } else if !(start[0] == 0xFF && start[1] & 0xE0 == 0xE0) {
+        // Not an MP3 file: no need to wait for more of it to know.
+        return false;
     }
     let mut buf = vec![0u8; SEARCH_BYTES];
     let mut have = 0;

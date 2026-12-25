@@ -1,0 +1,15 @@
+[package]
+name = "rustyamp-capi"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+description = "RustyAmp as a shared library with a C interface"
+publish = false
+
+[lib]
+name = "rustyamp"
+crate-type = ["cdylib"]
+
+[dependencies]
+rustyamp = { path = ".." }
+serde_json = "1.0.157"

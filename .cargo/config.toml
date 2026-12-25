@@ -1,0 +1,7 @@
+# HTTP/3 in the HTTP client is behind this switch as well as a feature
+# (the `http3` feature of this crate turns the feature on). A project
+# that builds the engine as a dependency with `http3` on needs the same
+# line in its own .cargo/config.toml, or RUSTFLAGS: cargo reads this
+# file only when building from this directory.
+[build]
+rustflags = ["--cfg", "reqwest_unstable"]

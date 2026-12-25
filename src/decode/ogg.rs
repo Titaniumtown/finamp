@@ -25,10 +25,13 @@ const END_SCAN_BYTES: u64 = 65_307;
 /// for.
 pub fn end_not_there(source: &mut dyn ByteSource) -> bool {
     let mut magic = [0u8; 4];
-    let Some(len) = source.len() else { return false };
-    let tail = len.min(END_SCAN_BYTES);
-    if source.ready(len - tail) >= tail {
-        return false;
+    // A stream of no known length (one a server makes as it goes) has
+    // no end to look at yet, wherever it has got to.
+    if let Some(len) = source.len() {
+        let tail = len.min(END_SCAN_BYTES);
+        if source.ready(len - tail) >= tail {
+            return false;
+        }
     }
     matches!(source.read_at(0, &mut magic), Ok(4)) && &magic == b"OggS"
 }
