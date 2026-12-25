@@ -266,6 +266,15 @@ Drives the shared library as a program would, playing to nowhere: the
 queue, seeking, fades, analysis, and with the session file of the
 Jellyfin check, streaming, the network's state and fetching ahead.
 
+```
+python3 tools/http3-check/check.py LIBRUSTYAMP.SO FILE1 FILE2 FILE3    # in the container
+```
+
+Needs caddy. Serves the files over HTTPS on this machine and checks, by
+the server's own log, that fetches move to HTTP/3; that a server which
+offers it and has not got it costs nothing; and that fetches go back
+when it stops getting through.
+
 ### 10. Other systems
 
 ```

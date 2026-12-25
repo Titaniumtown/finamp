@@ -63,6 +63,20 @@ pub struct NetOptions {
     /// next: its speed, and how much was fetched over it. See
     /// [`Net::set_network`].
     pub memory: Option<Arc<crate::store::Namespace>>,
+    /// Certificates to trust besides the system's, each in PEM: for a
+    /// server with a certificate of its owner's own making.
+    pub trusted_pem: Vec<Vec<u8>>,
+}
+
+/// Whether a server answers over HTTP/3.
+#[cfg(feature = "http3")]
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Quic {
+    /// It says it does; a request is on its way to see.
+    Trying,
+    Works,
+    /// It did not answer, or broke off: not tried again before this.
+    Failed(std::time::Instant),
 }
 
 /// What the application knows of the network the device is on.
@@ -121,6 +135,7 @@ impl Default for NetOptions {
             give_up: Duration::from_secs(45),
             told_bits_per_second: None,
             memory: None,
+            trusted_pem: Vec::new(),
         }
     }
 }
@@ -140,6 +155,9 @@ struct Inner {
     /// file wanted twice at once is fetched once.
     feeds: Mutex<std::collections::HashMap<String, std::sync::Weak<fetch::Feed>>>,
     networks: Mutex<Networks>,
+    /// By server ("host:port"): see [`Quic`].
+    #[cfg(feature = "http3")]
+    quic: Mutex<std::collections::HashMap<String, Quic>>,
     offline: AtomicBool,
     metered: AtomicBool,
     /// Bytes fetched over the network in use that are not yet in `networks`.
@@ -192,6 +210,8 @@ impl Net {
             turns: Mutex::new(Vec::new()),
             feeds: Mutex::new(std::collections::HashMap::new()),
             networks: Mutex::new(remembered),
+            #[cfg(feature = "http3")]
+            quic: Mutex::new(std::collections::HashMap::new()),
             offline: AtomicBool::new(false),
             metered: AtomicBool::new(false),
             uncounted: AtomicU64::new(0),
@@ -289,6 +309,11 @@ impl Net {
                 let remembered = network.id.as_ref().and_then(|id| networks.known.get(id)).and_then(|known| known.1);
                 self.0.meter.reset(network.told_bits_per_second.or(remembered));
             }
+            if !same {
+                // Whether HTTP/3 gets through is a matter of the network.
+                #[cfg(feature = "http3")]
+                self.0.quic.lock().unwrap_or_else(|p| p.into_inner()).clear();
+            }
             networks.now = network.clone();
             (self.0.offline.swap(!network.online, Ordering::AcqRel), same)
         };
@@ -299,6 +324,27 @@ impl Net {
             self.turns_changed();
         }
         self.remember();
+    }
+
+    #[cfg(feature = "http3")]
+    pub(crate) fn quic(&self, server: &str) -> Option<Quic> {
+        self.0.quic.lock().unwrap_or_else(|p| p.into_inner()).get(server).copied()
+    }
+
+    #[cfg(feature = "http3")]
+    pub(crate) fn set_quic(&self, server: &str, state: Quic) {
+        self.0.quic.lock().unwrap_or_else(|p| p.into_inner()).insert(server.to_string(), state);
+    }
+
+    /// The servers that are being talked to over HTTP/3.
+    pub fn http3_servers(&self) -> Vec<String> {
+        #[cfg(feature = "http3")]
+        {
+            let quic = self.0.quic.lock().unwrap_or_else(|p| p.into_inner());
+            return quic.iter().filter(|(_, state)| **state == Quic::Works).map(|(server, _)| server.clone()).collect();
+        }
+        #[cfg(not(feature = "http3"))]
+        Vec::new()
     }
 
     /// Whether there is a connection, as far as the application has said.
@@ -433,7 +479,17 @@ fn client(options: &NetOptions) -> Result<reqwest::Client, Error> {
         value.set_sensitive(true);
         headers.insert(name, value);
     }
-    reqwest::Client::builder()
+    let mut trusted = Vec::new();
+    for pem in &options.trusted_pem {
+        let certificate = reqwest::Certificate::from_pem(pem)
+            .map_err(|e| Error::new(ErrorKind::Other, format!("a certificate to trust could not be read: {e}")))?;
+        trusted.push(certificate);
+    }
+    let mut builder = reqwest::Client::builder();
+    if !trusted.is_empty() {
+        builder = builder.tls_certs_merge(trusted);
+    }
+    builder
         .user_agent(options.user_agent.clone())
         .default_headers(headers)
         .connect_timeout(options.connect_timeout)

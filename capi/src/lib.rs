@@ -21,6 +21,7 @@
 //! ```json
 //! {"cache_dir": "/…", "cache_bytes": 2000000000, "output": "device",
 //!  "user_agent": "…", "headers": {"X-Any": "…"},
+//!  "trusted_certificates": ["-----BEGIN CERTIFICATE-----…"],
 //!  "jellyfin": {"server": "https://…", "token": "…", "client": "…",
 //!               "device": "…", "device_id": "…", "version": "…"},
 //!  "ladder": [192000, 128000, 96000, 64000]}
@@ -204,6 +205,9 @@ fn server(config: &Value, memory: &Arc<Namespace>, network: &Network) -> Result<
     let mut all = jellyfin.as_ref().filter(|j| !j.token.is_empty()).map(Jellyfin::headers).unwrap_or_default();
     all.extend(headers(&config["headers"]));
     let mut options = NetOptions { headers: all, memory: Some(memory.clone()), ..NetOptions::default() };
+    for pem in config["trusted_certificates"].as_array().into_iter().flatten() {
+        options.trusted_pem.push(pem.as_str().ok_or("a certificate that is not text")?.as_bytes().to_vec());
+    }
     if let Some(agent) = text(&config["user_agent"]) {
         options.user_agent = agent;
     }
@@ -409,6 +413,7 @@ impl Handle {
                 Ok(json!({
                     "networks": networks,
                     "link_bits_per_second": link.map(|speed| speed.bits_per_second),
+                    "http3_servers": self.server.as_ref().map(|server| server.net.http3_servers()).unwrap_or_default(),
                     "cache_bytes": kept.bytes,
                 }))
             }

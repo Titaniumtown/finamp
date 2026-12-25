@@ -285,8 +285,16 @@ Gradle build. Certificates the user installed then count wherever the
 application's network security configuration trusts `user`. This has
 not been run on a device.
 
-Not done: HTTP/3 (the `http3` feature builds and is not used yet), and
-qualities made on request are not kept in the cache.
+HTTP/3 (the `http3` feature, on by default) is used with a server that
+offers it (`Alt-Svc`) once one request off to the side has been answered
+over it; until then, and with every other server, HTTP/2 or 1.1. A
+request over it that goes unanswered for 4 s is made again the other
+way, and the server is left alone for five minutes. All of it is found
+out afresh when the network changes: some let no UDP through. A
+connection is not carried from one network to the next; it is made
+anew.
+
+Not done: qualities made on request are not kept in the cache.
 
 ## The cache
 
@@ -355,7 +363,7 @@ they have not been timed on a real device.
 | --- | --- | --- |
 | `device` | on | Output to the system's audio device (cpal). Off for a build that only renders or is given its own output |
 | `net` | on | The fetcher and adaptive streams (reqwest, tokio, rustls with aws-lc: needs a C compiler and cmake) |
-| `http3` | off | Builds the HTTP client with HTTP/3; not used yet. Needs `--cfg reqwest_unstable` (see `.cargo/config.toml`) |
+| `http3` | on | HTTP/3 with servers that offer it (quinn). Needs `--cfg reqwest_unstable`, which `.cargo/config.toml` sets; a project that builds the engine as a dependency sets it too or turns the feature off |
 | `opus` | on | Opus, with the reference C library built from source (needs a C compiler and cmake) |
 | `mp3`, `aac`, `alac`, `vorbis`, `matroska`, `more-formats` | on | Those formats. FLAC, Ogg and WAV are always there |
 | `fdk-aac` | off | HE-AAC (v1 and v2) and AAC in 6.1 and 7.1, with Fraunhofer's FDK library built from the source in `vendor/` (needs a C++ compiler). Its licence is its own and grants no patent rights: read the top of `THIRD-PARTY.md` before shipping a build with it |

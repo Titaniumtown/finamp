@@ -30,7 +30,7 @@ symphonia = { version = "0.6.1", default-features = false, features = [
 libc = "0.2"
 
 [features]
-default = ["device", "net", "opus", "mp3", "aac", "alac", "vorbis", "matroska", "more-formats"]
+default = ["device", "net", "http3", "opus", "mp3", "aac", "alac", "vorbis", "matroska", "more-formats"]
 # Formats beyond FLAC, Opus and WAV, which are always there. Leaving them
 # all out takes about 1 MB off a build (5.1 MB to 4.1 MB, stripped).
 mp3 = ["symphonia/mp3"]
@@ -39,9 +39,9 @@ aac = ["dep:symphonia-codec-aac", "symphonia/isomp4"]
 # Fetching tracks over HTTP while they play, and changing quality with the
 # connection (src/net, src/stream).
 net = ["dep:reqwest", "dep:tokio"]
-# HTTP/3. Builds, and is not used yet: choosing it for a server that
-# offers it, and falling back, is still to be written; it goes into the
-# defaults with that. Needs `--cfg reqwest_unstable`: see .cargo/config.toml.
+# HTTP/3 with a server that offers it and is shown to answer over it;
+# HTTP/2 and 1.1 otherwise. Needs `--cfg reqwest_unstable`: see
+# .cargo/config.toml.
 http3 = ["net", "reqwest/http3"]
 # Off by default: a second AAC library beside the one always built, under
 # a licence of its own.

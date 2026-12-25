@@ -303,11 +303,35 @@ async fn begin(
     control.requests.fetch_add(1, Ordering::Relaxed);
     let sent = Instant::now();
     let patience = net.options().connect_timeout + net.options().quiet_timeout;
-    let response = match timeout(patience, ask.send()).await {
+    // Over HTTP/3 where the server has been shown to answer over it.
+    #[cfg(feature = "http3")]
+    let server = quic::server_of(&request.url);
+    #[cfg(feature = "http3")]
+    let over_quic = server.as_deref().is_some_and(|server| net.quic(server) == Some(super::Quic::Works));
+    #[cfg(feature = "http3")]
+    let patience = if over_quic {
+        // A network that has stopped letting it through is not waited
+        // on for long: the other way is there.
+        ask = ask.version(reqwest::Version::HTTP_3);
+        patience.min(quic::ANSWER_WITHIN)
+    } else {
+        patience
+    };
+    let answer = timeout(patience, ask.send()).await;
+    #[cfg(feature = "http3")]
+    if let (true, Some(server), true) = (over_quic, server.as_deref(), !matches!(answer, Ok(Ok(_)))) {
+        // Back to what worked before; the next try goes that way.
+        net.set_quic(server, super::Quic::Failed(Instant::now() + quic::AGAIN_AFTER));
+    }
+    let response = match answer {
         Ok(Ok(response)) => response,
         Ok(Err(e)) => return Err(Stop::Retry(said(e), Duration::ZERO)),
         Err(_) => return Err(Stop::Retry(io("the server did not answer in time"), Duration::ZERO)),
     };
+    #[cfg(feature = "http3")]
+    if let Some(server) = server.as_deref() {
+        quic::noticed(net, request, server, response.headers());
+    }
     net.meter().answered(sent.elapsed());
     let status = response.status();
     let headers = response.headers();
@@ -349,6 +373,64 @@ async fn begin(
             Err(Stop::Retry(io(format!("the server answered {status}")), wait))
         }
         _ => Err(Stop::Fatal(io(format!("the server answered {status}")))),
+    }
+}
+
+/// Finding out whether a server can be talked to over HTTP/3. A server
+/// that says it can (`Alt-Svc`) is asked once over it, off to the side;
+/// only when that is answered do fetches go that way. One that stops
+/// answering is left alone for a while, and everything is found out
+/// afresh on another network: some let no UDP through.
+#[cfg(feature = "http3")]
+mod quic {
+    use super::*;
+    use crate::net::Quic;
+
+    pub const AGAIN_AFTER: Duration = Duration::from_secs(300);
+    pub const ANSWER_WITHIN: Duration = Duration::from_secs(4);
+    const PROOF_WITHIN: Duration = Duration::from_secs(5);
+
+    /// "host:port" of an https address.
+    pub fn server_of(url: &str) -> Option<String> {
+        let url = reqwest::Url::parse(url).ok()?;
+        (url.scheme() == "https").then(|| format!("{}:{}", url.host_str().unwrap_or(""), url.port_or_known_default().unwrap_or(443)))
+    }
+
+    /// Whether `headers` offer HTTP/3 at the port `server` is on.
+    fn offered(server: &str, headers: &reqwest::header::HeaderMap) -> bool {
+        let port = server.rsplit(':').next().unwrap_or("443");
+        headers.get_all(reqwest::header::ALT_SVC).iter().filter_map(|v| v.to_str().ok()).any(|value| {
+            value.split(',').any(|service| {
+                let service = service.trim();
+                service.strip_prefix("h3=\"").and_then(|rest| rest.split('"').next()) == Some(&format!(":{port}"))
+            })
+        })
+    }
+
+    /// Looks at an answer: a server that offers HTTP/3 is put to the test.
+    pub fn noticed(net: &Net, request: &Request, server: &str, headers: &reqwest::header::HeaderMap) {
+        let due = match net.quic(server) {
+            None => true,
+            Some(Quic::Failed(until)) => Instant::now() >= until,
+            Some(Quic::Trying | Quic::Works) => false,
+        };
+        if !due || !offered(server, headers) {
+            return;
+        }
+        net.set_quic(server, Quic::Trying);
+        let (net, request, server) = (net.clone(), request.clone(), server.to_string());
+        net.clone().handle().spawn(async move {
+            let mut ask = net.client().head(&request.url).version(reqwest::Version::HTTP_3);
+            for (name, value) in &request.headers {
+                ask = ask.header(name.as_str(), value.as_str());
+            }
+            // Any answer at all shows that it gets through.
+            let state = match timeout(PROOF_WITHIN, ask.send()).await {
+                Ok(Ok(_)) => Quic::Works,
+                _ => Quic::Failed(Instant::now() + AGAIN_AFTER),
+            };
+            net.set_quic(&server, state);
+        });
     }
 }
 
