@@ -14,6 +14,12 @@ pub trait PcmSource: Send {
         false
     }
 
+    /// How many frames can be read right now without waiting for them to
+    /// be decoded or fetched. `None` when reading never waits.
+    fn buffered(&self) -> Option<u64> {
+        None
+    }
+
     /// Discards `frames` frames. Sources that can seek should override this.
     fn skip(&mut self, mut frames: u64) {
         let mut buf = [0.0f32; 4096];

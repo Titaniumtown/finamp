@@ -1,6 +1,7 @@
 //! RustyAmp, an audio engine: decoding, a queue mixer with planned transitions,
 //! signal processing, and output.
 
+pub mod ahead;
 pub mod analysis;
 pub mod cache;
 pub mod decode;

@@ -3,8 +3,10 @@
 
 use std::path::PathBuf;
 
+use rustyamp::ahead::{AheadOptions, DecodeAhead};
 use rustyamp::cache::{analysis_namespace, analyze_cached, TrackAnalysis};
 use rustyamp::decode::{analyze_full, FileSource};
+use rustyamp::source::PcmSource;
 use rustyamp::dsp::Limiter;
 use rustyamp::fades::{plan_join, FadeMode, FadeSettings, JoinTrack};
 use rustyamp::store::Store;
@@ -20,6 +22,8 @@ pub struct Options {
     /// Keep only this many seconds before each transition and after the
     /// last one.
     pub tail: Option<f32>,
+    /// Where in the first track to start, in seconds.
+    pub start: f32,
     pub cache_dir: Option<PathBuf>,
     pub tracks: Vec<PathBuf>,
     /// Options the tool handles itself, as `(name, value)`.
@@ -39,6 +43,7 @@ pub fn options(own: &[&str]) -> Result<Options, Error> {
     let mut o = Options {
         settings: FadeSettings { mode: FadeMode::Sweeter, max_fade_secs: 12.0, ..Default::default() },
         tail: None,
+        start: 0.0,
         cache_dir: default_cache_dir(),
         tracks: Vec::new(),
         extra: Vec::new(),
@@ -59,6 +64,7 @@ pub fn options(own: &[&str]) -> Result<Options, Error> {
             "--max" => o.settings.max_fade_secs = value("--max")?.parse()?,
             "--crossfade" => o.settings.crossfade_secs = value("--crossfade")?.parse()?,
             "--tail" | "--lead" => o.tail = Some(value("--tail")?.parse()?),
+            "--start" => o.start = value("--start")?.parse()?,
             "--cache" => o.cache_dir = Some(value("--cache")?.into()),
             "--no-cache" => o.cache_dir = None,
             name if own.contains(&name) => {
@@ -123,12 +129,23 @@ pub fn run(
         eprintln!("next: {} | {}", p.mv.name(), describe(&p));
         p
     };
-    let open = |i: usize| -> Result<Box<FileSource>, Error> { Ok(Box::new(FileSource::open(&tracks[i], rate)?)) };
+    // Each track is opened and decoded ahead on a thread of its own, so a
+    // track lined up next is ready long before its transition.
+    let open = |i: usize| -> Result<Box<DecodeAhead>, Error> {
+        let path = tracks[i].clone();
+        Ok(Box::new(DecodeAhead::start(rate, AheadOptions::default(), move || {
+            let source = FileSource::open(&path, rate).map_err(|e| format!("{}: {e}", path.display()))?;
+            Ok(Box::new(source) as Box<dyn PcmSource>)
+        })))
+    };
     let tail_frames = o.tail.map(|t| (t.max(0.0) * rate as f32) as u64);
 
     let mut mixer = QueueMixer::new(rate);
     let mut limiter = Limiter::new(rate);
     mixer.play_now(0, open(0)?, analysed[0].profile.frames_total);
+    if o.start > 0.0 {
+        mixer.seek_current((o.start as f64 * rate as f64) as u64);
+    }
     let mut next = 1usize;
     let queue_next = |mixer: &mut QueueMixer, next: usize| -> Result<(), Error> {
         if next < tracks.len() {

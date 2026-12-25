@@ -1,7 +1,7 @@
 //! Plays a list of tracks through the default audio device with transitions.
 //!
 //! Usage: rustyamp-play [--fade off|crossfade|sweet|sweeter] [--max SECS]
-//!                [--crossfade SECS] [--cache DIR | --no-cache] [--tail SECS]
+//!                [--crossfade SECS] [--cache DIR | --no-cache] [--tail SECS] [--start SECS]
 //!                TRACK TRACK [TRACK...]
 //!
 //! `--max` is the longest Sweet or Sweeter fade. `--tail` starts each track
