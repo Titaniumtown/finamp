@@ -202,7 +202,15 @@ struct Inner {
     turns: Mutex<Vec<std::sync::Weak<fetch::Control>>>,
     /// The fetches of files that are kept, by where they are kept: a
     /// file wanted twice at once is fetched once.
-    feeds: Mutex<std::collections::HashMap<String, std::sync::Weak<fetch::Feed>>>,
+    /// By cache and key: the fetch of a file, and what goes on of it
+    /// after everybody has let go.
+    #[allow(clippy::type_complexity)]
+    feeds: Mutex<
+        std::collections::HashMap<
+            String,
+            (std::sync::Weak<fetch::Feed>, (std::sync::Weak<fetch::Control>, std::sync::Weak<crate::growing::Filler>)),
+        >,
+    >,
     networks: Mutex<Networks>,
     /// Whether more connections bring a file in sooner on this
     /// network: 0 not known, 1 they do, 2 they do not.
@@ -326,12 +334,25 @@ impl Net {
     ) -> Result<Arc<fetch::Feed>, Error> {
         let name = format!("{}\0{key}", cache.dir().display());
         let mut feeds = self.0.feeds.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(feed) = feeds.get(&name).and_then(std::sync::Weak::upgrade).filter(|feed| !feed.failed()) {
+        if let Some(feed) = feeds.get(&name).and_then(|(feed, _)| feed.upgrade()).filter(|feed| !feed.failed()) {
             return Ok(feed);
         }
+        // One that everybody let go of may still be going, to finish for
+        // the cache or on its way out. It is stopped and waited for:
+        // what it had is set aside, and taken up by the one made here.
+        // Side by side they would fetch the file twice.
+        if let Some((_, (control, filler))) = feeds.get(&name).map(|(_, left)| ((), left.clone())) {
+            if let Some(control) = control.upgrade() {
+                control.stop();
+            }
+            let since = std::time::Instant::now();
+            while filler.strong_count() > 0 && since.elapsed() < Duration::from_secs(1) {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
         let feed = Arc::new(start()?);
-        feeds.retain(|_, feed| feed.strong_count() > 0);
-        feeds.insert(name, Arc::downgrade(&feed));
+        feeds.retain(|_, (feed, (_, filler))| feed.strong_count() > 0 || filler.strong_count() > 0);
+        feeds.insert(name, (Arc::downgrade(&feed), (Arc::downgrade(&feed.control), Arc::downgrade(&feed.filler))));
         Ok(feed)
     }
 

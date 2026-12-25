@@ -46,6 +46,8 @@ pub(crate) struct Control {
     /// Fetched for later and not for playing: it goes after everything
     /// else.
     pub background: AtomicBool,
+    /// It is to end now: another fetch of the same file takes over.
+    stop: AtomicBool,
     /// What a second of the file is in bytes, when whoever plays it
     /// knows: for fetching by the burst on a network paid for by the
     /// byte. 0 when not known.
@@ -88,6 +90,7 @@ impl Control {
             ahead_limit: AtomicU64::new(0),
             urgent: AtomicU64::new(1 << 20),
             background: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
             rate: AtomicU64::new(0),
             main_next: AtomicU64::new(0),
             helpers: AtomicU32::new(0),
@@ -149,6 +152,12 @@ impl Control {
             1
         };
         (class, self.serial)
+    }
+
+    /// Ends the fetch, which sets aside what it has.
+    pub(crate) fn stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.wake();
     }
 
     fn set_wanting(&self, wanting: bool, net: &Net) {
@@ -735,6 +744,7 @@ mod help {
         let wanted = |control: &Control| {
             control.helping.load(Ordering::Acquire)
                 && !control.over.load(Ordering::Acquire)
+                && !control.stop.load(Ordering::Acquire)
                 && !control.hold.load(Ordering::Acquire)
                 && !control.orphan.load(Ordering::Acquire)
                 && net.online()
@@ -789,6 +799,9 @@ async fn ranged(net: Net, request: Request, filler: Arc<Filler>, control: Arc<Co
     // Between bursts: see `NetOptions::metered_burst`.
     let mut resting = false;
     loop {
+        if control.stop.load(Ordering::Acquire) {
+            return;
+        }
         if control.orphan.load(Ordering::Acquire) && filler.readers() <= 1 {
             let whole = filler.len().unwrap_or(u64::MAX) as f64;
             // Held: the link is too slow for this, and nobody is left
@@ -1339,6 +1352,33 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(later.filler.is_whole());
+    }
+
+    #[test]
+    fn a_file_let_go_of_and_asked_for_again_is_not_fetched_twice() {
+        for (name, first) in [("again-most", 1_300_000u64), ("again-little", 700_000)] {
+            let rig = rig(name);
+            let data = bytes(2_000_000);
+            rig.server.file("/a", data.clone());
+            rig.server.set_rate(500_000);
+            let ask = || {
+                rig.net.feed(&rig.cache, "a", || Feed::ranged(&rig.net, &rig.cache, "a", true, Request::get(rig.server.url("/a"))))
+            };
+            let feed = ask().unwrap();
+            let mut reader = feed.reader();
+            let mut buf = vec![0u8; 50_000];
+            let mut at = 0u64;
+            while at < first {
+                at += reader.read_at(at, &mut buf).unwrap() as u64;
+            }
+            // Skipped away from, and come straight back to.
+            drop(reader);
+            drop(feed);
+            let feed = ask().unwrap();
+            assert!(read_all(feed.reader(), 0).unwrap() == data[..]);
+            let sent = rig.server.sent();
+            assert!(sent < 2_000_000 + 150_000, "{name}: {sent} bytes sent for a file of two million");
+        }
     }
 
     fn rig_parallel(name: &str) -> Rig {
