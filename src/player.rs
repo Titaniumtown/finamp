@@ -130,8 +130,11 @@ pub enum PlayerEvent {
     JoinPlanned { to: usize, plan: Box<Plan> },
     /// The output changed its sample rate and playback was rebuilt for it.
     RateChanged { rate: u32 },
-    /// The output stopped working.
+    /// The output stopped working. Playback stays where it is, and goes on
+    /// by itself when there is an output again.
     OutputLost { message: String },
+    /// There is an output again after [`PlayerEvent::OutputLost`].
+    OutputRestored { rate: u32 },
 }
 
 /// Where playback is.
@@ -346,9 +349,18 @@ impl Player {
     /// own delay are taken into account.
     pub fn position(&self) -> Option<Position> {
         let shared = self.status.output.lock().ok()?.clone()?;
-        let heard = shared.taken_frames().saturating_sub(shared.latency_frames());
+        // What a jump is dropping counts as gone already: the position is
+        // where playback goes on, also while the output is not running.
+        let cut = shared.cut_frames();
+        let heard = shared.taken_frames().saturating_sub(shared.latency_frames()).max(cut);
         let markers = self.status.markers.lock().ok()?;
-        let marker = markers.iter().rev().find(|m| m.fed <= heard).or(markers.first())?;
+        let since_cut = || markers.iter().filter(|m| m.fed >= cut);
+        let marker = since_cut()
+            .rev()
+            .find(|m| m.fed <= heard)
+            .or(since_cut().next())
+            .or(markers.iter().rev().find(|m| m.fed <= heard))
+            .or(markers.first())?;
         Some(Position {
             id: marker.id,
             index: marker.index,
@@ -430,6 +442,8 @@ struct Engine {
     starting: bool,
     /// Frames fed when playback last jumped; what was fed before is dropped.
     cut_fed: u64,
+    /// The output is gone and has been reported so.
+    output_lost: bool,
     held_since: Option<Instant>,
     hold_reported: bool,
     idle: bool,
@@ -476,6 +490,7 @@ impl Engine {
             paused: false,
             starting: true,
             cut_fed: 0,
+            output_lost: false,
             held_since: None,
             hold_reported: false,
             idle: true,
@@ -543,12 +558,18 @@ impl Engine {
         self.mixer.drop_cut_tail();
         self.feed.flush();
         self.cut_fed = self.feed.fed_frames();
+        // Notes about audio that will not be heard now are of no use, and
+        // where playback goes on from is known at once.
+        if let Ok(mut markers) = self.status.markers.lock() {
+            markers.retain(|m| m.fed < self.cut_fed);
+        }
         // Silence until the new audio is ready is expected, not a fault.
         self.feed.set_pending(true);
         self.limiter = Limiter::new(self.rate);
         self.limiter.enabled = self.options.limiter;
         self.starting = true;
         self.release_hold();
+        self.mark();
     }
 
     /// Plays from `index` now, dropping what was buffered before.
@@ -963,9 +984,10 @@ impl Engine {
         Duration::from_secs(2)
     }
 
-    fn rebuild_for_rate(&mut self, rate: u32) {
-        // Where the listener is, in seconds, to carry on from there.
-        let shown = self.mixer.shown_position().and_then(|(id, frame)| Some((self.index_of(id)?, frame)));
+    fn rebuild_for_rate(&mut self, rate: u32) -> Result<(), String> {
+        // Where the listener is, to carry on from there: not where the
+        // engine has got to, which is up to a second further on.
+        let shown = self.heard().map(|(index, frame, _)| (index, frame));
         let old_rate = self.rate;
         self.output.stop();
         self.rate = rate;
@@ -992,10 +1014,16 @@ impl Engine {
             self.cut();
             self.feed.set_finished(true);
         }
-        if let Err(message) = self.output.start(self.drain.clone()) {
+        let started = self.output.start(self.drain.clone());
+        self.emit(PlayerEvent::RateChanged { rate });
+        started
+    }
+
+    /// The output is gone. Said once, however often it fails to come back.
+    fn lost(&mut self, message: String) {
+        if !std::mem::replace(&mut self.output_lost, true) {
             self.emit(PlayerEvent::OutputLost { message });
         }
-        self.emit(PlayerEvent::RateChanged { rate });
     }
 
     fn run(&mut self) {
@@ -1014,13 +1042,26 @@ impl Engine {
                 }
             }
             match self.output.poll() {
-                Some(OutputChange::Rate(rate)) if rate != self.rate => self.rebuild_for_rate(rate),
-                Some(OutputChange::Rate(_)) => {
-                    if let Err(message) = self.output.start(self.drain.clone()) {
-                        self.emit(PlayerEvent::OutputLost { message });
+                Some(OutputChange::Rate(rate)) => {
+                    let started = if rate != self.rate {
+                        self.rebuild_for_rate(rate)
+                    } else {
+                        // What was waiting to be played still is, and
+                        // comes in gently.
+                        if let Ok(mut drain) = self.drain.lock() {
+                            drain.start_from_silence();
+                        }
+                        self.output.start(self.drain.clone())
+                    };
+                    match started {
+                        Ok(()) if std::mem::take(&mut self.output_lost) => {
+                            self.emit(PlayerEvent::OutputRestored { rate });
+                        }
+                        Ok(()) => {}
+                        Err(message) => self.lost(message),
                     }
                 }
-                Some(OutputChange::Lost(message)) => self.emit(PlayerEvent::OutputLost { message }),
+                Some(OutputChange::Lost(message)) => self.lost(message),
                 None => {}
             }
             let sleep = self.render();

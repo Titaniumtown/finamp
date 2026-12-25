@@ -87,15 +87,29 @@ impl Output for DeviceOutput {
 
     fn poll(&mut self) -> Option<OutputChange> {
         let mut broken = None;
+        let mut moved = false;
         while let Ok((kind, message)) = self.trouble.try_recv() {
             match kind {
-                // The system moved the stream to another device by itself,
-                // or a buffer came late: playback carries on.
-                ErrorKind::DeviceChanged | ErrorKind::Xrun => {}
+                // The system moved the stream to another device by itself.
+                ErrorKind::DeviceChanged => moved = true,
+                // A buffer came late: playback carries on.
+                ErrorKind::Xrun => {}
                 _ => broken = Some(message),
             }
         }
         if broken.is_none() && !self.lost {
+            // Playback carries on by itself on the new device. If that one
+            // runs at another rate, though, the system is converting what
+            // it is given: better to give it its own rate.
+            if moved {
+                if let Ok(format) = self.probe() {
+                    if format.rate != self.format.rate {
+                        self.format = format;
+                        return Some(OutputChange::Rate(format.rate));
+                    }
+                    self.format = format;
+                }
+            }
             return None;
         }
         // The stream is gone. See what the default device is now; the

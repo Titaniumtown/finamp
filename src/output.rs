@@ -199,6 +199,12 @@ impl Shared {
         self.taken.load(Ordering::Acquire) / CHANNELS as u64
     }
 
+    /// Everything fed before this frame was, or is about to be, dropped
+    /// by a jump.
+    pub(crate) fn cut_frames(&self) -> u64 {
+        self.flush_boundary.load(Ordering::Acquire) / CHANNELS as u64
+    }
+
     pub(crate) fn latency_frames(&self) -> u64 {
         self.latency_frames.load(Ordering::Relaxed)
     }
@@ -234,6 +240,13 @@ impl Drain {
     /// Frames that can be taken right now.
     pub fn available(&self) -> usize {
         self.rx.slots() / CHANNELS
+    }
+
+    /// Makes the next audio fade in from silence: for an output that is
+    /// starting again after it had stopped.
+    pub fn start_from_silence(&mut self) {
+        self.level = 0;
+        self.drying = false;
     }
 
     /// The length of the fades this side makes by itself, in frames. With
@@ -470,18 +483,33 @@ pub struct ManualOutput {
     rate: u32,
     realtime: bool,
     drain: Arc<Mutex<Option<SharedDrain>>>,
+    happenings: Arc<Mutex<std::collections::VecDeque<Happening>>>,
+    lost: bool,
+}
+
+/// What a test makes happen to a [`ManualOutput`].
+enum Happening {
+    /// The device is gone.
+    Lost(String),
+    /// A device is there (again), running at this rate.
+    Device(u32),
 }
 
 /// The pulling end of a [`ManualOutput`].
 #[derive(Clone)]
 pub struct ManualPull {
     drain: Arc<Mutex<Option<SharedDrain>>>,
+    happenings: Arc<Mutex<std::collections::VecDeque<Happening>>>,
 }
 
 impl ManualOutput {
     pub fn new(rate: u32) -> (Self, ManualPull) {
         let drain = Arc::new(Mutex::new(None));
-        (Self { rate, realtime: false, drain: drain.clone() }, ManualPull { drain })
+        let happenings = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+        (
+            Self { rate, realtime: false, drain: drain.clone(), happenings: happenings.clone(), lost: false },
+            ManualPull { drain, happenings },
+        )
     }
 
     /// Makes the engine treat this output as one that plays in real time.
@@ -492,6 +520,28 @@ impl ManualOutput {
 }
 
 impl ManualPull {
+    /// Stands in for the device going away, as when it is unplugged. The
+    /// engine hears of it the next time it looks: within two seconds, or
+    /// as soon as it is given a command.
+    pub fn lose_device(&self, message: &str) {
+        if let Ok(mut h) = self.happenings.lock() {
+            h.push_back(Happening::Lost(message.to_string()));
+        }
+    }
+
+    /// Stands in for a device appearing, or the system's choice of device
+    /// changing, to one that runs at `rate`.
+    pub fn device_at(&self, rate: u32) {
+        if let Ok(mut h) = self.happenings.lock() {
+            h.push_back(Happening::Device(rate));
+        }
+    }
+
+    /// Whether the engine has the output running.
+    pub fn is_running(&self) -> bool {
+        self.drain.lock().is_ok_and(|slot| slot.is_some())
+    }
+
     /// Takes the next audio into `out`. Returns false until the engine has
     /// started the output.
     pub fn fill(&self, out: &mut [f32]) -> bool {
@@ -559,6 +609,23 @@ impl Output for ManualOutput {
     fn stop(&mut self) {
         if let Ok(mut slot) = self.drain.lock() {
             *slot = None;
+        }
+    }
+
+    fn poll(&mut self) -> Option<OutputChange> {
+        let happening = self.happenings.lock().ok()?.pop_front()?;
+        match happening {
+            Happening::Lost(message) => {
+                self.stop();
+                let first = !self.lost;
+                self.lost = true;
+                first.then_some(OutputChange::Lost(message))
+            }
+            Happening::Device(rate) => {
+                self.lost = false;
+                self.rate = rate;
+                Some(OutputChange::Rate(rate))
+            }
         }
     }
 }
