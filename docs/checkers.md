@@ -127,7 +127,7 @@ of lossless tracks and compares `rustyamp-decode` with ffmpeg.
 | Tags | Same as ffprobe |
 | MP3, AAC, Vorbis | Length exact, audio and seeks within -90 dB |
 | Gapless joins, each format | A stretch of music cut in two at an odd sample, each half encoded by itself, decoded and put end to end: for FLAC identical to the uncut original; for lossy formats the error at the join no more than 12 dB above the codec's own error |
-| Fold-down to stereo | 3.0, quad, 5.1, 6.1, 7.1 and mono match ffmpeg's fold-down |
+| Fold-down to stereo | 3.0, quad, 5.1, 6.1, 7.1 and mono match ffmpeg's fold-down, in FLAC, Opus, Vorbis and (3.0, 5.1, mono) AAC |
 | Odd files | Files with known quirks decode as ffmpeg decodes them |
 | Loudness | Within 0.1 LU and 0.1 dB of ffmpeg's meter |
 

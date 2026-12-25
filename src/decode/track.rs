@@ -781,7 +781,13 @@ impl TrackDecoder {
                         self.scratch.clear();
                         audio.copy_to_vec_interleaved(&mut self.scratch);
                         if self.downmix.as_ref().is_none_or(|d| d.channels() != channels) {
-                            self.downmix = Some(Downmix::for_layout(layout));
+                            // AAC gives its channels in the stream's own
+                            // order, not the layout's.
+                            let aac = Some(()).filter(|_| self.info.codec == "aac");
+                            self.downmix = Some(match aac.and_then(|_| super::downmix::aac_order(channels)) {
+                                Some(places) => Downmix::from_places(places),
+                                None => Downmix::for_layout(layout),
+                            });
                         }
                         if let Some(downmix) = &self.downmix {
                             downmix.apply(&self.scratch, &mut self.block);

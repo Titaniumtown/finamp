@@ -274,12 +274,14 @@ It is developed and tested on x86-64 Linux, tested for 64-bit ARM under
 emulation, and builds for Windows, for Android 8.0 and later on three
 processors, and (the engine's own code) for macOS and iOS; on those it
 has not been run. The licences of everything it is built from are in
-`THIRD-PARTY.md`.
+`THIRD-PARTY.md`. One dependency, the AAC decoder, is built from a changed
+copy kept in `vendor/` (see `vendor/README.md`).
 
 ## Known gaps
 
-* HE-AAC plays at half its sample rate (no SBR in the decoder), and AAC
-  with more than two channels does not play.
+* HE-AAC plays without its upper half: the decoder has no SBR, so such a
+  file sounds dull (nothing above about 11 kHz).
+* AAC in 6.1 or 7.1 does not play; up to 5.1 does, folded down to stereo.
 * Opus in WebM or Matroska has no known length up front (the file does
   not say it exactly); it plays and seeks exactly all the same.
 * A fragmented MP4 file that does not state its length has none while it

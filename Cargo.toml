@@ -57,6 +57,10 @@ dev-reference-vocal = []
 fast-stretch = []
 
 
+# Changed copies of dependencies: see vendor/README.md.
+[patch.crates-io]
+symphonia-codec-aac = { path = "vendor/symphonia-codec-aac" }
+
 # For what is handed to people: smaller and a little faster, at the price
 # of a build several times as long. Symbols stay in, so that a crash
 # report still names functions; strip when packaging.

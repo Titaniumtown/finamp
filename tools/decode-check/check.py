@@ -201,7 +201,13 @@ WIDE_FORMATS = (
     ("flac", ["-c:a", "flac"], False),
     ("opus", ["-c:a", "libopus", "-b:a", "256k"], True),
     ("ogg", ["-c:a", "libvorbis", "-q:a", "6"], True),
+    # Without noise substitution: each decoder makes up its own noise for
+    # that, so no two give the same samples.
+    ("m4a", ["-c:a", "aac", "-b:a", "320k", "-aac_pns", "0"], True),
 )
+# What an AAC stream can be without describing its own layout, which is
+# all the decoder takes.
+AAC_LAYOUTS = ("3.0", "5.1", "mono")
 wide = dict(n=0, lossless=-200.0, lossy=-200.0, failed=[])
 
 
@@ -214,6 +220,8 @@ def downmix_check(src, stem):
             run(["ffmpeg", "-v", "error", "-y", "-ss", "30", "-t", "10", "-i", src, "-af", pan,
                  "-c:a", "pcm_s16le", wav])
         for ext, args, lossy in WIDE_FORMATS:
+            if ext == "m4a" and layout not in AAC_LAYOUTS:
+                continue
             path = f"{stem}.wide.{layout}.{ext}"
             try:
                 encode(wav, path, args)
@@ -503,7 +511,7 @@ for label, row in joins.items():
                f"{row['join']:.1f} dB against {row['body']:.1f} dB overall ({over:+.1f} dB)")
 
 report(not wide["failed"] and wide["lossless"] <= -120.0 and wide["lossy"] <= LIMITS["lossy_db"],
-       f"fold-down to stereo (3.0, quad, 5.1, 6.1, 7.1, mono; FLAC, Opus, Vorbis): worst {wide['lossless']:.1f} dB "
+       f"fold-down to stereo (3.0, quad, 5.1, 6.1, 7.1, mono; FLAC, Opus, Vorbis, AAC): worst {wide['lossless']:.1f} dB "
        f"lossless and {wide['lossy']:.1f} dB lossy from ffmpeg's, over {wide['n']} files, {len(wide['failed'])} failed")
 for row in wide["failed"][:5]:
     print("      ", row)
@@ -513,7 +521,7 @@ for row in odd["bad"][:6]:
     print("      ", row)
 report(loud["lufs"] <= 0.1 and loud["peak"] <= 0.1,
        f"loudness: within {loud['lufs']:.2f} LU of ffmpeg's meter, peak within {loud['peak']:.2f} dB, over {loud['n']} tracks")
-print("\nNot supported (known gap): AAC with more than two channels.")
+print("\nNot supported (known gaps): AAC in 6.1 or 7.1, and the high band of HE-AAC.")
 
 print("\nSpeed (times real time on one core, processor time):")
 for label, rows in speed.items():

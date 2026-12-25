@@ -57,6 +57,21 @@ pub fn vorbis_order(channels: usize) -> Option<&'static [Place]> {
     })
 }
 
+/// The channels of an AAC stream in one of its standard layouts, which
+/// come in the order the stream holds them: centre first.
+pub fn aac_order(channels: usize) -> Option<&'static [Place]> {
+    use Place::*;
+    Some(match channels {
+        3 => &[Centre, Left, Right],
+        4 => &[Centre, Left, Right, RearCentre],
+        5 => &[Centre, Left, Right, SurroundLeft, SurroundRight],
+        6 => &[Centre, Left, Right, SurroundLeft, SurroundRight, Unused],
+        7 => &[Centre, Left, Right, SurroundLeft, SurroundRight, RearCentre, Unused],
+        8 => &[Centre, Left, Right, SurroundLeft, SurroundRight, SurroundLeft, SurroundRight, Unused],
+        _ => return None,
+    })
+}
+
 fn place_of(position: Position) -> Place {
     const LEFT: Position = Position::FRONT_LEFT.union(Position::FRONT_LEFT_CENTER).union(Position::FRONT_LEFT_WIDE);
     const RIGHT: Position = Position::FRONT_RIGHT.union(Position::FRONT_RIGHT_CENTER).union(Position::FRONT_RIGHT_WIDE);
@@ -202,5 +217,15 @@ mod tests {
             assert_eq!(vorbis_order(channels).map(<[Place]>::len), Some(channels));
         }
         assert_eq!(vorbis_order(2), None);
+    }
+
+    #[test]
+    fn the_aac_orders_have_one_place_per_channel_and_start_with_the_centre() {
+        for channels in 3..=8 {
+            let order = aac_order(channels).expect("a standard layout");
+            assert_eq!(order.len(), channels);
+            assert_eq!(order[..3], [Place::Centre, Place::Left, Place::Right]);
+        }
+        assert_eq!(aac_order(2), None);
     }
 }
