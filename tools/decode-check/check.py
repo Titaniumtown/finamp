@@ -189,6 +189,51 @@ def join_check(src, stem):
     os.remove(whole + ".f32")
 
 
+LAYOUTS = {
+    "3.0": "pan=3.0|FL=c0|FR=c1|FC=0.6*c0-0.4*c1",
+    "quad": "pan=quad|FL=c0|FR=c1|BL=0.8*c1|BR=-0.7*c0",
+    "5.1": "pan=5.1|FL=c0|FR=c1|FC=0.6*c0+0.4*c1|LFE=0.5*c0|BL=0.8*c1|BR=-0.7*c0",
+    "6.1": "pan=6.1|FL=c0|FR=c1|FC=0.6*c0+0.4*c1|LFE=0.5*c0|BC=0.5*c1|SL=0.3*c0-0.5*c1|SR=0.9*c1",
+    "7.1": "pan=7.1|FL=c0|FR=c1|FC=0.6*c0+0.4*c1|LFE=0.5*c0|BL=0.8*c1|BR=-0.7*c0|SL=0.3*c0-0.5*c1|SR=0.9*c1",
+    "mono": "pan=mono|c0=0.5*c0+0.5*c1",
+}
+WIDE_FORMATS = (
+    ("flac", ["-c:a", "flac"], False),
+    ("opus", ["-c:a", "libopus", "-b:a", "256k"], True),
+    ("ogg", ["-c:a", "libvorbis", "-q:a", "6"], True),
+)
+wide = dict(n=0, lossless=-200.0, lossy=-200.0, failed=[])
+
+
+def downmix_check(src, stem):
+    """Surround and mono versions of a stretch of `src`, folded down to
+    stereo by the engine and by ffmpeg."""
+    for layout, pan in LAYOUTS.items():
+        wav = f"{stem}.wide.{layout}.wav"
+        if not os.path.exists(wav):
+            run(["ffmpeg", "-v", "error", "-y", "-ss", "30", "-t", "10", "-i", src, "-af", pan,
+                 "-c:a", "pcm_s16le", wav])
+        for ext, args, lossy in WIDE_FORMATS:
+            path = f"{stem}.wide.{layout}.{ext}"
+            try:
+                encode(wav, path, args)
+                pre = ["-c:a", "libopus", "-request_sample_fmt", "flt"] if ext == "opus" else []
+                # ffmpeg turns mono down by 3 dB when making it stereo; a
+                # player puts it on both sides as it is, and so do we.
+                fold = ["-af", "pan=stereo|c0=c0|c1=c0"] if layout == "mono" else ["-ac", "2"]
+                run(["ffmpeg", "-v", "error", "-y"] + pre + ["-i", path] + fold + ["-f", "f32le", path + ".ref"])
+                ours(path, path + ".f32")
+                ref, got = load(path + ".ref"), load(path + ".f32")
+                level = db(got, ref) if len(got) == len(ref) and len(ref) else 0.0
+                key = "lossy" if lossy else "lossless"
+                wide[key] = max(wide[key], level)
+                wide["n"] += 1
+                os.remove(path + ".f32")
+                os.remove(path + ".ref")
+            except subprocess.CalledProcessError as e:
+                wide["failed"].append(f"{layout} {ext}: " + e.stderr.decode(errors="replace").strip()[-120:])
+
+
 def report(ok, text):
     results.append(ok)
     print(("PASS  " if ok else "FAIL  ") + text, flush=True)
@@ -292,6 +337,8 @@ for i, name in enumerate(picked):
 
     if i < JOINS:
         join_check(src, stem)
+    if i == 0:
+        downmix_check(src, stem)
 
     # The other lossy formats, on a few tracks.
     if i < 4:
@@ -358,6 +405,13 @@ for label, row in joins.items():
         report(lengths_ok and over <= LIMITS["join_over_body_db"],
                f"gapless join, {label}: {row['length_bad']} of {row['n']} with a wrong length, error at the join "
                f"{row['join']:.1f} dB against {row['body']:.1f} dB overall ({over:+.1f} dB)")
+
+report(not wide["failed"] and wide["lossless"] <= -120.0 and wide["lossy"] <= LIMITS["lossy_db"],
+       f"fold-down to stereo (3.0, quad, 5.1, 6.1, 7.1, mono; FLAC, Opus, Vorbis): worst {wide['lossless']:.1f} dB "
+       f"lossless and {wide['lossy']:.1f} dB lossy from ffmpeg's, over {wide['n']} files, {len(wide['failed'])} failed")
+for row in wide["failed"][:5]:
+    print("      ", row)
+print("\nNot supported (known gap): AAC with more than two channels.")
 
 print("\nSpeed (times real time on one core, processor time):")
 for label, rows in speed.items():

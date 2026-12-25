@@ -12,6 +12,7 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::packet::Packet;
 use symphonia::core::units::Timestamp;
 
+use super::downmix::Downmix;
 use super::input::{ByteSource, Cursor, FileBytes};
 #[cfg(feature = "opus")]
 use super::opus;
@@ -69,6 +70,8 @@ pub struct TrackDecoder {
     /// The last decoded packet as stereo.
     block: Vec<f32>,
     scratch: Vec<f32>,
+    /// Folds the codec's channels down to stereo, once their layout is seen.
+    downmix: Option<Downmix>,
     /// The frame the next block starts at.
     pos: u64,
     /// A block decoded while opening that has not been handed out.
@@ -186,6 +189,7 @@ impl TrackDecoder {
             run_up,
             block: Vec::new(),
             scratch: Vec::new(),
+            downmix: None,
             pos: 0,
             held: false,
             landing: false,
@@ -349,20 +353,19 @@ impl TrackDecoder {
         let decoded = match &mut self.codec {
             Codec::Symphonia(decoder) => match decoder.decode(packet) {
                 Ok(audio) => {
-                    let channels = audio.spec().channels().count();
+                    let layout = audio.spec().channels();
+                    let channels = layout.count();
                     if channels == CHANNELS {
                         audio.copy_to_vec_interleaved(&mut self.block);
                     } else if channels > 0 {
                         self.scratch.clear();
                         audio.copy_to_vec_interleaved(&mut self.scratch);
-                        // Mono is doubled; anything wider keeps its front pair.
-                        self.block.extend(self.scratch.chunks_exact(channels).flat_map(|f| {
-                            if channels == 1 {
-                                [f[0], f[0]]
-                            } else {
-                                [f[0], f[1]]
-                            }
-                        }));
+                        if self.downmix.as_ref().is_none_or(|d| d.channels() != channels) {
+                            self.downmix = Some(Downmix::for_layout(layout));
+                        }
+                        if let Some(downmix) = &self.downmix {
+                            downmix.apply(&self.scratch, &mut self.block);
+                        }
                     }
                     channels > 0
                 }

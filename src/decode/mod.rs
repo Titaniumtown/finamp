@@ -4,6 +4,7 @@
 //! positions; [`FileSource`] puts it at the engine's output rate as a
 //! [`PcmSource`]. Bytes come through a [`ByteSource`].
 
+mod downmix;
 mod input;
 mod mp4;
 #[cfg(feature = "opus")]

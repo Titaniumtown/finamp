@@ -4,7 +4,7 @@ use std::ffi::c_int;
 
 use opusic_sys as sys;
 
-use crate::CHANNELS;
+use super::downmix::{vorbis_order, Downmix};
 
 /// The longest packet Opus allows, in frames at 48 kHz (120 ms).
 const MAX_PACKET_FRAMES: usize = 5760;
@@ -20,6 +20,8 @@ pub struct Head {
     pub pre_skip: u16,
     /// Gain to apply to the decoded audio, in 1/256 dB.
     pub gain_q8: i16,
+    /// Whether the channels are in the standard order for their count.
+    placed: bool,
     streams: u8,
     coupled: u8,
     mapping: Vec<u8>,
@@ -46,7 +48,7 @@ impl Head {
             let table = data.get(21..21 + channels as usize)?;
             (data[19], data[20], table.to_vec())
         };
-        Some(Head { channels, pre_skip, gain_q8, streams, coupled, mapping })
+        Some(Head { channels, pre_skip, gain_q8, placed: family == 1, streams, coupled, mapping })
     }
 
     pub fn gain_db(&self) -> f32 {
@@ -57,9 +59,12 @@ impl Head {
 /// One Opus stream being decoded to interleaved stereo.
 pub struct Decoder {
     state: *mut sys::OpusMSDecoder,
-    /// Channels the library writes: one or two.
+    /// Channels the library writes.
     width: usize,
-    mono: Vec<f32>,
+    /// What the library wrote, when that is not stereo.
+    wide: Vec<f32>,
+    /// Folds it down to stereo.
+    downmix: Option<Downmix>,
 }
 
 // The decoder state is only ever touched through `&mut self`.
@@ -68,16 +73,17 @@ unsafe impl Sync for Decoder {}
 
 impl Decoder {
     pub fn new(head: &Head) -> Result<Self, String> {
-        // Wider layouts keep their front left and right, which the library
-        // can pick out itself. Their position follows the Vorbis channel
-        // order: right is second for two and four channels, third otherwise.
-        let width = (head.channels as usize).min(CHANNELS);
-        let right = if matches!(head.channels, 2 | 4) { 1 } else { 2 };
-        let picked: Vec<u8> = match head.channels {
-            1 => vec![head.mapping[0]],
-            2 => head.mapping.clone(),
-            _ => vec![head.mapping[0], head.mapping[right]],
+        // Surround in the standard order is decoded whole and folded down.
+        // Other wide layouts keep their first two channels, which the
+        // library can pick out itself.
+        let places = if head.placed { vorbis_order(head.channels as usize) } else { None };
+        let (picked, downmix): (Vec<u8>, Option<Downmix>) = match (head.channels, places) {
+            (1, _) => (vec![head.mapping[0]], Some(Downmix::unplaced(1))),
+            (2, _) => (head.mapping.clone(), None),
+            (_, Some(places)) => (head.mapping.clone(), Some(Downmix::from_places(places))),
+            _ => (head.mapping[..2].to_vec(), None),
         };
+        let width = picked.len();
         let mut error: c_int = 0;
         // Safety: `picked` has one entry per output channel, as required.
         let state = unsafe {
@@ -93,7 +99,7 @@ impl Decoder {
         if state.is_null() || error != sys::OPUS_OK {
             return Err(format!("opus decoder: error {error}"));
         }
-        let decoder = Self { state, width, mono: Vec::new() };
+        let decoder = Self { state, width, wide: Vec::new(), downmix };
         if head.gain_q8 != 0 {
             // Safety: the state is valid and the request takes one integer.
             unsafe {
@@ -123,7 +129,7 @@ impl Decoder {
             out.clear();
             return None;
         }
-        let target = if self.width == CHANNELS { &mut *out } else { &mut self.mono };
+        let target = if self.downmix.is_none() { &mut *out } else { &mut self.wide };
         target.clear();
         target.resize(MAX_PACKET_FRAMES * self.width, 0.0);
         // Safety: the buffer holds the longest packet for this many channels.
@@ -143,9 +149,9 @@ impl Decoder {
         }
         let frames = frames as usize;
         target.truncate(frames * self.width);
-        if self.width == 1 {
+        if let Some(downmix) = &self.downmix {
             out.clear();
-            out.extend(self.mono.iter().flat_map(|&s| [s, s]));
+            downmix.apply(&self.wide, out);
         }
         Some(frames)
     }
