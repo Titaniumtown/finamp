@@ -131,9 +131,17 @@ impl Default for PlayerOptions {
 }
 
 /// Something the player reports. `index` is the track's place in the queue.
+///
+/// What is about a moment in the audio (`Started`, `NowPlaying`, `Ended`,
+/// `TrackError`, `TrackDamaged`, `QueueEnded`) is sent when the listener
+/// reaches that moment, not when the engine renders it, which is up to
+/// the length of the output buffer earlier. After a seek or a skip, what
+/// the engine had rendered ahead is never heard: a track that had both
+/// started and ended in that stretch is not reported at all, and anything
+/// else from it is sent at once.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlayerEvent {
-    /// The track's first frame was mixed in.
+    /// The track's first frame is heard.
     Started { id: u64, index: usize },
     /// The track became the one to show as playing.
     NowPlaying { id: u64, index: usize },
@@ -424,6 +432,15 @@ struct DeckNote {
     queue: u64,
 }
 
+/// Something to report once the listener has got to it.
+struct Timed {
+    /// The output frame it belongs to.
+    due: u64,
+    /// The deck it is about, for the events that are about one.
+    deck: Option<u64>,
+    event: PlayerEvent,
+}
+
 struct Lined {
     /// The name this deck goes by in the mixer; never used twice.
     deck: u64,
@@ -475,6 +492,18 @@ struct Engine {
     held_since: Option<Instant>,
     hold_reported: bool,
     idle: bool,
+    /// What is waiting to be reported, in order.
+    timed: VecDeque<Timed>,
+    /// The output frame at which the last track of the queue ended.
+    end_due: u64,
+    /// Frames of the block being rendered that are before the present
+    /// moment in the mixer.
+    partial: u64,
+    /// When the first of `timed` (told by its frame) should be heard.
+    expected: Option<(u64, Instant)>,
+    /// What had been heard at the last look, to tell an output that has
+    /// stopped taking audio.
+    last_heard: u64,
 }
 
 impl Engine {
@@ -524,6 +553,11 @@ impl Engine {
             held_since: None,
             hold_reported: false,
             idle: true,
+            timed: VecDeque::new(),
+            end_due: 0,
+            partial: 0,
+            expected: None,
+            last_heard: 0,
         };
         engine.output.start(engine.drain.clone())?;
         Ok(engine)
@@ -537,6 +571,98 @@ impl Engine {
 
     fn emit(&self, event: PlayerEvent) {
         let _ = self.events.send(event);
+    }
+
+    /// The output frame of a moment `age` frames back in what the mixer
+    /// has rendered.
+    fn output_frame(&self, age: u64) -> u64 {
+        (self.feed.fed_frames() + self.limiter_holds() + self.partial).saturating_sub(age)
+    }
+
+    /// Reports something that happened in the mixer `age` frames ago, once
+    /// the listener gets there.
+    fn emit_heard(&mut self, deck: Option<u64>, age: u64, event: PlayerEvent) {
+        let due = self.output_frame(age);
+        self.timed.push_back(Timed { due, deck, event });
+    }
+
+    /// What the output has taken, and what of that has been heard.
+    fn taken_and_heard(&self) -> (u64, u64) {
+        let shared = self.feed.shared();
+        let taken = shared.taken_frames().max(self.cut_fed);
+        (taken, shared.taken_frames().saturating_sub(shared.latency_frames()).max(self.cut_fed))
+    }
+
+    /// Sends what the listener has reached.
+    fn release(&mut self) {
+        if self.timed.is_empty() {
+            return;
+        }
+        let (taken, heard) = self.taken_and_heard();
+        let now = Instant::now();
+
+        while let Some(first) = self.timed.front() {
+            // At the end of the queue the output takes nothing more, and
+            // its own delay can only be waited out.
+            let waited_out =
+                taken >= first.due && self.expected.is_some_and(|(due, at)| due == first.due && now >= at);
+            if heard < first.due && !waited_out {
+                break;
+            }
+            if let Some(timed) = self.timed.pop_front() {
+                let _ = self.events.send(timed.event);
+            }
+        }
+    }
+
+    /// How long until the next thing to report is heard.
+    fn next_report(&mut self) -> Option<Duration> {
+        let due = self.timed.front()?.due;
+        if self.paused || self.output_lost {
+            // Nothing moves; a command or the output wakes the engine.
+            self.expected = None;
+            return None;
+        }
+        let (_, heard) = self.taken_and_heard();
+        let stalled = std::mem::replace(&mut self.last_heard, heard) == heard;
+        if !self.realtime {
+            return Some(Duration::from_millis(5));
+        }
+        let wait = Duration::from_secs_f64(due.saturating_sub(heard) as f64 / f64::from(self.rate.max(1)));
+        if self.expected.is_none_or(|(of, _)| of != due) {
+            self.expected = Some((due, Instant::now() + wait));
+        }
+        Some(wait.max(Duration::from_millis(if stalled { 100 } else { 3 })))
+    }
+
+    /// After a jump: nothing the engine had rendered ahead will be heard.
+    /// A track that started and ended in that stretch is not reported;
+    /// what else was waiting is sent now.
+    fn settle_reports(&mut self) {
+        let started: Vec<u64> = self
+            .timed
+            .iter()
+            .filter(|t| matches!(t.event, PlayerEvent::Started { .. }))
+            .filter_map(|t| t.deck)
+            .collect();
+        let unheard: Vec<u64> = self
+            .timed
+            .iter()
+            .filter(|t| matches!(t.event, PlayerEvent::Ended { .. }))
+            .filter_map(|t| t.deck)
+            .filter(|deck| started.contains(deck))
+            .collect();
+        self.timed.retain(|t| {
+            let about_playing = matches!(
+                t.event,
+                PlayerEvent::Started { .. } | PlayerEvent::NowPlaying { .. } | PlayerEvent::Ended { .. }
+            );
+            !(about_playing && t.deck.is_some_and(|deck| unheard.contains(&deck)))
+        });
+        for timed in self.timed.drain(..) {
+            let _ = self.events.send(timed.event);
+        }
+        self.expected = None;
     }
 
 
@@ -584,6 +710,7 @@ impl Engine {
 
     /// Drops what is buffered for the output, after a jump of any kind.
     fn cut(&mut self) {
+        self.release();
         // The output fades out by itself before it drops what it holds.
         self.mixer.drop_cut_tail();
         // From the middle of a track the audio fades in; a track's own
@@ -603,8 +730,13 @@ impl Engine {
         self.lead = self.limiter.latency();
         self.tail = 0;
         self.starting = true;
+        self.partial = 0;
         self.release_hold();
         self.mark();
+        // What the jump itself ended and started is known to the mixer
+        // already.
+        self.handle_mixer_events();
+        self.settle_reports();
     }
 
     /// Plays from `index` now, dropping what was buffered before.
@@ -876,18 +1008,18 @@ impl Engine {
     }
 
     fn handle_mixer_events(&mut self) {
-        let events: Vec<QueueEvent> = self.mixer.drain_events().collect();
+        let events: Vec<(QueueEvent, u64)> = self.mixer.drain_events_aged().collect();
         self.mixer.drop_retired();
-        for event in events {
+        for (event, age) in events {
             match event {
                 QueueEvent::Started { id } => {
                     if let Some(index) = self.index_of(id) {
-                        self.emit(PlayerEvent::Started { id: self.queue[index].id, index });
+                        self.emit_heard(Some(id), age, PlayerEvent::Started { id: self.queue[index].id, index });
                     }
                 }
                 QueueEvent::NowPlaying { id } => {
                     if let Some(index) = self.index_of(id) {
-                        self.emit(PlayerEvent::NowPlaying { id: self.queue[index].id, index });
+                        self.emit_heard(Some(id), age, PlayerEvent::NowPlaying { id: self.queue[index].id, index });
                     }
                 }
                 QueueEvent::Ended { id: deck } => {
@@ -898,11 +1030,11 @@ impl Engine {
                     let lined = self.current.iter().chain(self.next.iter()).find(|l| l.deck == deck);
                     let gaps = lined.map_or(0, |l| l.probe.gaps());
                     if let Some(error) = lined.and_then(|l| l.probe.error()) {
-                        self.emit(PlayerEvent::TrackError { id, index, error });
+                        self.emit_heard(None, age, PlayerEvent::TrackError { id, index, error });
                     } else if gaps > 0 {
-                        self.emit(PlayerEvent::TrackDamaged { id, index, gaps });
+                        self.emit_heard(None, age, PlayerEvent::TrackDamaged { id, index, gaps });
                     }
-                    self.emit(PlayerEvent::Ended { id, index });
+                    self.emit_heard(Some(deck), age, PlayerEvent::Ended { id, index });
                     if note.queue == self.generation {
                         self.last_ended = Some(index);
                     }
@@ -917,7 +1049,7 @@ impl Engine {
                 // by a seek in the outgoing one.
                 QueueEvent::NextDropped { id: deck } => {
                     if let Some(note) = self.decks.iter().find(|d| d.deck == deck).copied() {
-                        self.emit(PlayerEvent::Ended { id: note.id, index: note.index });
+                        self.emit_heard(Some(deck), age, PlayerEvent::Ended { id: note.id, index: note.index });
                     }
                     if self.next.as_ref().is_some_and(|n| n.deck == deck) {
                         self.next = None;
@@ -934,6 +1066,7 @@ impl Engine {
                     }
                     // The limiter still holds the last few milliseconds
                     // of the last track: those are played out first.
+                    self.end_due = self.output_frame(age);
                     self.tail = self.limiter_holds() as usize;
                     if self.tail == 0 {
                         self.finish_queue();
@@ -961,7 +1094,9 @@ impl Engine {
                 markers.push(Marker { fed, frame, moving: false, ..last });
             }
         }
-        self.emit(PlayerEvent::QueueEnded);
+        // Said where the audio ends, not where the silence after it does.
+        let due = self.end_due.min(fed);
+        self.timed.push_back(Timed { due, deck: None, event: PlayerEvent::QueueEnded });
     }
 
     /// Renders until the output buffer is full, the queue runs out, or a
@@ -1032,8 +1167,10 @@ impl Engine {
                 if filled == BLOCK_FRAMES {
                     break;
                 }
+                self.partial = filled as u64;
                 self.handle_mixer_events();
             }
+            self.partial = filled as u64;
             if filled < BLOCK_FRAMES {
                 self.mixer.render(&mut self.block[filled * CHANNELS..]);
             }
@@ -1044,6 +1181,7 @@ impl Engine {
             let skip = self.lead.min(BLOCK_FRAMES);
             self.lead -= skip;
             self.feed.push(&self.block[skip * CHANNELS..]);
+            self.partial = 0;
             if self.starting {
                 self.starting = false;
                 self.feed.set_pending(false);
@@ -1105,6 +1243,7 @@ impl Engine {
     fn run(&mut self) {
         loop {
             self.status.engine_wakes.fetch_add(1, Ordering::Relaxed);
+            self.release();
             loop {
                 let command = self.status.commands.lock().ok().and_then(|mut q| q.pop_front());
                 match command {
@@ -1141,6 +1280,8 @@ impl Engine {
                 None => {}
             }
             let sleep = self.render();
+            self.release();
+            let sleep = self.next_report().map_or(sleep, |until| sleep.min(until));
             // A command that arrived meanwhile has already unparked us.
             thread::park_timeout(sleep);
         }

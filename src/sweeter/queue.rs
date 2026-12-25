@@ -119,6 +119,10 @@ pub struct QueueMixer {
     exit: Option<(PlannedTransition, Shaper)>,
     next: Option<Deck>,
     events: Vec<QueueEvent>,
+    /// Frames rendered so far, and what that count was when each of
+    /// `events` happened (those not yet given one happened just now).
+    clock: u64,
+    stamps: Vec<u64>,
     scratch: Vec<f32>,
     dying: Option<Dying>,
     /// A seek moved the current track past the point where the next one
@@ -164,6 +168,8 @@ impl QueueMixer {
             exit: None,
             next: None,
             events: Vec::with_capacity(EVENT_ROOM),
+            clock: 0,
+            stamps: Vec::with_capacity(EVENT_ROOM),
             scratch: vec![0.0; SCRATCH_FRAMES * CHANNELS],
             retired: Vec::with_capacity(RETIRED_ROOM),
             dying: None,
@@ -441,7 +447,18 @@ impl QueueMixer {
     }
 
     pub fn drain_events(&mut self) -> std::vec::Drain<'_, QueueEvent> {
+        self.stamps.clear();
         self.events.drain(..)
+    }
+
+    /// Like [`drain_events`](Self::drain_events), with how many rendered
+    /// frames ago each thing happened: a track that ends in the middle of
+    /// a block ended that many frames before the end of what `render`
+    /// wrote.
+    pub fn drain_events_aged(&mut self) -> impl Iterator<Item = (QueueEvent, u64)> + '_ {
+        let clock = self.clock;
+        self.stamps.resize(self.events.len(), clock);
+        self.events.drain(..).zip(self.stamps.drain(..)).map(move |(event, at)| (event, clock - at))
     }
 
     /// Makes `deck` the current track.
@@ -498,6 +515,7 @@ impl QueueMixer {
         }
         let out = &mut out[..live * CHANNELS];
         self.mix(out, false);
+        self.clock += (frames - live) as u64;
 
         // Ramp into or out of pause.
         let target = if self.paused { 0.0 } else { 1.0 };
@@ -532,6 +550,9 @@ impl QueueMixer {
         let mut frames = out.len() / CHANNELS;
         out.fill(0.0);
         let mut done = 0usize;
+        // What happened between renders happened at this point.
+        let base = self.clock;
+        self.stamps.resize(self.events.len(), base);
         while done < frames {
             let Some(current) = self.current.as_mut() else { break };
             let seg = &mut out[done * CHANNELS..frames * CHANNELS];
@@ -581,12 +602,14 @@ impl QueueMixer {
                         next.announced = true;
                         self.events.push(QueueEvent::NowPlaying { id: next.id });
                     }
+                    self.stamps.resize(self.events.len(), base + (done + offset) as u64);
                 }
             }
 
             if current_done {
                 done += got.max(next_reach.min(got));
                 self.promote();
+                self.stamps.resize(self.events.len(), base + done as u64);
                 if got == 0 && next_reach == 0 && self.current.is_none() {
                     break;
                 }
@@ -621,6 +644,7 @@ impl QueueMixer {
                 }
             }
         }
+        self.clock = base + frames as u64;
         frames
     }
 }

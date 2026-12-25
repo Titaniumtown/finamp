@@ -231,7 +231,11 @@ for event in player.events() { /* Started, NowPlaying, Ended, TrackError, Buffer
   for a person to read.
 
 All commands return at once; the engine thread carries them out and
-reports through events.
+reports through events. Events about a moment in the audio (a track
+starting, ending, the queue running out) are sent when the listener gets
+to that moment, which is up to a second after the engine rendered it;
+tracks the engine had rendered ahead and a seek or skip then threw away
+are not reported.
 
 ## Processor-specific code
 
@@ -272,8 +276,6 @@ has not been run. The licences of everything it is built from are in
 * Opus in WebM keeps the encoder's padding at the end, and seeks in it are
   slow (the file does not say enough).
 * Fragmented MP4 without a stated duration has no known length up front.
-* Events such as `Started` and `Ended` are sent when the engine renders
-  the moment, up to a second before it is heard; `position` is exact.
 * Nothing has been judged by ear in a controlled way yet, and the device
   output has been exercised on one machine only.
 * The time stretcher in single precision (`fast-stretch`) has not been
