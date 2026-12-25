@@ -1,0 +1,364 @@
+//! Decodes one track at its own sample rate, with exact positions.
+
+use std::path::Path;
+
+use symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
+use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
+use symphonia::core::errors::{Error as SymError, SeekErrorKind};
+use symphonia::core::formats::probe::Hint;
+use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
+use symphonia::core::io::MediaSourceStream;
+use symphonia::core::meta::MetadataOptions;
+use symphonia::core::packet::Packet;
+use symphonia::core::units::Timestamp;
+
+use super::input::{ByteSource, Cursor, FileBytes};
+#[cfg(feature = "opus")]
+use super::opus;
+use super::tags::Tags;
+use super::DecodeError;
+use crate::CHANNELS;
+
+/// What is known about a track once it is open.
+#[derive(Debug, Clone)]
+pub struct TrackInfo {
+    /// The rate the track decodes at.
+    pub rate: u32,
+    /// Channels in the file. The decoder always gives stereo.
+    pub channels: usize,
+    /// Frames of audio, leaving out what the encoder added at either end.
+    pub frames: Option<u64>,
+    pub codec: String,
+    /// Gain the decoder applies because the file's header asks for it.
+    pub header_gain_db: f32,
+    pub tags: Tags,
+}
+
+enum Codec {
+    Symphonia(Box<dyn AudioDecoder>),
+    #[cfg(feature = "opus")]
+    Opus(opus::Decoder),
+}
+
+/// A track being decoded to interleaved stereo at its own rate.
+///
+/// Frame 0 is the first frame of audio: what encoders add before it and
+/// after the last one is left out, so tracks join without gaps.
+pub struct TrackDecoder {
+    format: Box<dyn FormatReader>,
+    codec: Codec,
+    track_id: u32,
+    info: TrackInfo,
+    /// Units of the container's clock per second.
+    ticks_per_second: (u64, u64),
+    /// The container's time for the first frame decoded.
+    first: Option<i64>,
+    /// Frames between the first one decoded and frame 0.
+    lead: u64,
+    /// Frames still to drop, counted from the first one decoded.
+    skip: u64,
+    /// Whether the container's clock counts frames. If it is coarser, a
+    /// seek cannot be placed by the clock.
+    exact_clock: bool,
+    /// How far before a seek target decoding restarts. Lossy codecs carry
+    /// state from one packet to the next, and need a while before their
+    /// output is what playing through would have given.
+    run_up: u64,
+    /// The last decoded packet as stereo.
+    block: Vec<f32>,
+    scratch: Vec<f32>,
+    /// The frame the next block starts at.
+    pos: u64,
+    /// A block decoded while opening that has not been handed out.
+    held: bool,
+    /// Set by a seek: the next blocks are cut to start exactly at `pos`.
+    landing: bool,
+    ended: bool,
+}
+
+impl TrackDecoder {
+    pub fn open_file(path: &Path) -> Result<Self, DecodeError> {
+        let bytes = FileBytes::open(path).map_err(DecodeError::Io)?;
+        Self::open(Box::new(bytes), path.extension().and_then(|e| e.to_str()))
+    }
+
+    /// Opens a track. `extension` is a hint for telling the format.
+    pub fn open(source: Box<dyn ByteSource>, extension: Option<&str>) -> Result<Self, DecodeError> {
+        let stream = MediaSourceStream::new(Box::new(Cursor::new(source)), Default::default());
+        let mut hint = Hint::new();
+        if let Some(ext) = extension {
+            hint.with_extension(ext);
+        }
+        let mut format = symphonia::default::get_probe()
+            .probe(&hint, stream, FormatOptions::default(), MetadataOptions::default())
+            .map_err(|e| DecodeError::Unsupported(e.to_string()))?;
+        let unsupported = |m: &str| DecodeError::Unsupported(m.into());
+        let track = format.default_track(TrackType::Audio).ok_or_else(|| unsupported("no audio track"))?;
+        let params = track
+            .codec_params
+            .as_ref()
+            .and_then(|p| p.audio())
+            .ok_or_else(|| unsupported("no audio parameters"))?;
+        let rate = params.sample_rate.ok_or_else(|| unsupported("unknown sample rate"))?;
+        let track_id = track.id;
+        #[allow(unused_mut)]
+        let mut frames = track.num_frames;
+        #[cfg(feature = "opus")]
+        let delay = track.delay.map(u64::from);
+        let channels = params.channels.as_ref().map_or(0, |c| c.count());
+        let ticks_per_second = match track.time_base {
+            Some(tb) if tb.numer.get() > 0 => (u64::from(tb.denom.get()), u64::from(tb.numer.get())),
+            _ => (u64::from(rate), 1),
+        };
+        #[allow(unused_mut)]
+        let mut header_gain_db = 0.0;
+        // Frames at the start that the container leaves for us to drop.
+        #[allow(unused_mut)]
+        let mut lead = 0;
+        let (codec, name) = if params.codec == CODEC_ID_OPUS {
+            #[cfg(feature = "opus")]
+            {
+                let head = params
+                    .extra_data
+                    .as_deref()
+                    .and_then(opus::Head::parse)
+                    .ok_or_else(|| unsupported("bad Opus header"))?;
+                header_gain_db = head.gain_db();
+                match delay {
+                    // The Ogg reader counts the encoder's lead-in as audio.
+                    Some(delay) => {
+                        lead = delay;
+                        frames = frames.map(|n| n.saturating_sub(delay));
+                    }
+                    // WebM says nothing usable about either end. The start
+                    // is in the Opus header; the padding at the end stays.
+                    None => {
+                        lead = u64::from(head.pre_skip);
+                        frames = None;
+                    }
+                }
+                let decoder = opus::Decoder::new(&head).map_err(DecodeError::Unsupported)?;
+                (Codec::Opus(decoder), "opus".to_string())
+            }
+            #[cfg(not(feature = "opus"))]
+            return Err(unsupported("built without Opus"));
+        } else {
+            let decoder = symphonia::default::get_codecs()
+                .make_audio_decoder(params, &AudioDecoderOptions::default())
+                .map_err(|e| DecodeError::Unsupported(e.to_string()))?;
+            let name = decoder.codec_info().short_name.to_string();
+            (Codec::Symphonia(decoder), name)
+        };
+        // A second costs a few milliseconds to decode and leaves nothing of
+        // the restart: for Opus the output is then the same to the last bit,
+        // where the 80 ms its specification asks for leaves it 25 dB off.
+        let lossless = name.starts_with("pcm") || matches!(name.as_str(), "flac" | "alac" | "wavpack");
+        let run_up = if lossless { 0 } else { u64::from(rate) };
+        let tags = Tags::read(format.as_mut(), track_id);
+        let info = TrackInfo { rate, channels, frames, codec: name, header_gain_db, tags };
+        let mut decoder = Self {
+            format,
+            codec,
+            track_id,
+            info,
+            ticks_per_second,
+            first: None,
+            lead,
+            skip: lead,
+            exact_clock: ticks_per_second == (u64::from(rate), 1),
+            run_up,
+            block: Vec::new(),
+            scratch: Vec::new(),
+            pos: 0,
+            held: false,
+            landing: false,
+            ended: false,
+        };
+        // The first packet says where on the container's clock the audio
+        // starts, which every later position is counted from.
+        decoder.held = decoder.fill();
+        decoder.ended = !decoder.held;
+        Ok(decoder)
+    }
+
+    pub fn info(&self) -> &TrackInfo {
+        &self.info
+    }
+
+    /// The frame the next block starts at.
+    pub fn position(&self) -> u64 {
+        if self.held {
+            self.pos - (self.block.len() / CHANNELS) as u64
+        } else {
+            self.pos
+        }
+    }
+
+    /// The next stretch of audio, or `None` at the end.
+    pub fn next_block(&mut self) -> Option<&[f32]> {
+        if self.held {
+            self.held = false;
+            return Some(&self.block);
+        }
+        if self.ended || !self.fill() {
+            self.ended = true;
+            return None;
+        }
+        Some(&self.block)
+    }
+
+    /// Continues from `frame`. The audio that follows is what decoding from
+    /// the start would have given at that frame.
+    pub fn seek(&mut self, frame: u64) -> Result<(), DecodeError> {
+        let Some(first) = self.first else {
+            return Ok(());
+        };
+        if self.info.frames.is_some_and(|total| frame >= total) {
+            // At or past the end there is nothing to decode.
+            self.pos = self.info.frames.unwrap_or(frame);
+            self.block.clear();
+            self.held = false;
+            self.landing = false;
+            self.ended = true;
+            return Ok(());
+        }
+        // Near the start, go back to the first packet and count frames.
+        // That is also the only exact way when the container's clock is
+        // coarser than a frame (WebM counts milliseconds, and its reader
+        // does not always land before the target), at the cost of decoding
+        // everything up to the target.
+        let from_start = frame <= self.run_up || !self.exact_clock;
+        let origin = first.saturating_add(self.ticks(self.lead));
+        let ts = if from_start { first } else { origin + self.ticks(frame - self.run_up) };
+        let seek = |format: &mut dyn FormatReader, ts: i64, track_id: u32| {
+            format.seek(SeekMode::Accurate, SeekTo::Timestamp { ts: Timestamp::new(ts), track_id })
+        };
+        let mut result = seek(self.format.as_mut(), ts, self.track_id);
+        if from_start && result.is_err() && first < 0 {
+            // Some readers will not seek to before their zero.
+            result = seek(self.format.as_mut(), 0, self.track_id);
+        }
+        match result {
+            Ok(_) => {}
+            Err(SymError::SeekError(SeekErrorKind::OutOfRange)) => {
+                // Past the end of a track whose length was not known.
+                self.block.clear();
+                self.held = false;
+                self.landing = false;
+                self.ended = true;
+                return Ok(());
+            }
+            Err(e) => return Err(DecodeError::Unsupported(format!("seek: {e}"))),
+        }
+        match &mut self.codec {
+            Codec::Symphonia(d) => d.reset(),
+            #[cfg(feature = "opus")]
+            Codec::Opus(d) => d.reset(),
+        }
+        self.pos = frame;
+        self.block.clear();
+        self.held = false;
+        self.landing = !from_start;
+        self.skip = if from_start { self.lead + frame } else { 0 };
+        self.ended = false;
+        Ok(())
+    }
+
+    /// Frames to the container's clock.
+    fn ticks(&self, frames: u64) -> i64 {
+        let (per_second, seconds) = self.ticks_per_second;
+        (u128::from(frames) * u128::from(per_second) / (u128::from(seconds) * u128::from(self.info.rate))) as i64
+    }
+
+    /// The container's clock to frames, to the nearest.
+    fn frames_of(&self, ticks: i64) -> i64 {
+        let (per_second, seconds) = self.ticks_per_second;
+        let scale = i128::from(seconds) * i128::from(self.info.rate);
+        ((i128::from(ticks) * scale * 2 + i128::from(per_second)).div_euclid(2 * i128::from(per_second))) as i64
+    }
+
+    /// Decodes packets until one gives audio. Returns false at the end.
+    fn fill(&mut self) -> bool {
+        loop {
+            let packet = match self.format.next_packet() {
+                Ok(Some(p)) => p,
+                Ok(None) | Err(_) => return false,
+            };
+            if packet.track_id != self.track_id {
+                continue;
+            }
+            self.decode(&packet);
+            let frames = self.block.len() / CHANNELS;
+            // Where the first frame that survived trimming sits.
+            let start_ticks = packet.pts.get().saturating_add(packet.trim_start.get() as i64);
+            let first = *self.first.get_or_insert(start_ticks);
+            if self.skip > 0 {
+                let early = (self.skip as usize).min(frames);
+                self.block.drain(..early * CHANNELS);
+                self.skip -= early as u64;
+            } else if self.landing {
+                let origin = first.saturating_add(self.ticks(self.lead));
+                let start = self.frames_of(start_ticks - origin);
+                let early = (self.pos as i64 - start).clamp(0, frames as i64) as usize;
+                self.block.drain(..early * CHANNELS);
+                if early == frames && start + (frames as i64) <= self.pos as i64 {
+                    // Wholly before the target: part of the run-up.
+                    continue;
+                }
+                self.landing = false;
+                self.pos = self.pos.max(start.max(0) as u64);
+            }
+            if self.block.is_empty() {
+                continue;
+            }
+            self.pos += (self.block.len() / CHANNELS) as u64;
+            return true;
+        }
+    }
+
+    /// Decodes `packet` into `block`. A packet that cannot be decoded gives
+    /// silence of its length, so positions stay true.
+    fn decode(&mut self, packet: &Packet) {
+        self.block.clear();
+        let decoded = match &mut self.codec {
+            Codec::Symphonia(decoder) => match decoder.decode(packet) {
+                Ok(audio) => {
+                    let channels = audio.spec().channels().count();
+                    if channels == CHANNELS {
+                        audio.copy_to_vec_interleaved(&mut self.block);
+                    } else if channels > 0 {
+                        self.scratch.clear();
+                        audio.copy_to_vec_interleaved(&mut self.scratch);
+                        // Mono is doubled; anything wider keeps its front pair.
+                        self.block.extend(self.scratch.chunks_exact(channels).flat_map(|f| {
+                            if channels == 1 {
+                                [f[0], f[0]]
+                            } else {
+                                [f[0], f[1]]
+                            }
+                        }));
+                    }
+                    channels > 0
+                }
+                Err(_) => false,
+            },
+            #[cfg(feature = "opus")]
+            Codec::Opus(decoder) => match decoder.decode(&packet.data, &mut self.block) {
+                Some(frames) => {
+                    // The container says how much of the packet is not audio.
+                    let end = (packet.trim_end.get() as usize).min(frames);
+                    self.block.truncate((frames - end) * CHANNELS);
+                    let start = (packet.trim_start.get() as usize).min(frames - end);
+                    self.block.drain(..start * CHANNELS);
+                    true
+                }
+                None => false,
+            },
+        };
+        if !decoded {
+            let frames = self.frames_of(packet.dur.get() as i64).max(0) as usize;
+            self.block.clear();
+            self.block.resize(frames * CHANNELS, 0.0);
+        }
+    }
+}

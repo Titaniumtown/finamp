@@ -1,0 +1,110 @@
+//! Decodes a file to raw interleaved stereo (32-bit float, little-endian)
+//! and reports what it found, for checking the decoder against others.
+//!
+//!   fe-decode FILE [--out RAW] [--rate HZ] [--seek FRAME] [--frames N]
+//!
+//! Without `--rate` the track is decoded at its own rate. `--seek` starts
+//! at that frame; `--frames` stops after that many.
+
+use std::io::Write;
+use std::path::Path;
+use std::time::Instant;
+
+use rustyamp::decode::{opus_library, FileSource, TrackDecoder};
+use rustyamp::source::PcmSource;
+use rustyamp::CHANNELS;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut file = None;
+    let (mut out, mut rate, mut seek, mut limit) = (None, None, None, u64::MAX);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut value = || it.next().ok_or(format!("{a} needs a value"));
+        match a.as_str() {
+            "--out" => out = Some(value()?.clone()),
+            "--rate" => rate = Some(value()?.parse::<u32>()?),
+            "--seek" => seek = Some(value()?.parse::<u64>()?),
+            "--frames" => limit = value()?.parse::<u64>()?,
+            _ => file = Some(a.clone()),
+        }
+    }
+    let file = file.ok_or("usage: fe-decode FILE [--out RAW] [--rate HZ] [--seek FRAME] [--frames N]")?;
+    let mut sink: Option<std::io::BufWriter<std::fs::File>> = match &out {
+        Some(p) => Some(std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(p)?)),
+        None => None,
+    };
+    let started = Instant::now();
+    let mut track = TrackDecoder::open_file(Path::new(&file))?;
+    let info = track.info().clone();
+    let mut frames = 0u64;
+    let mut write = |block: &[f32], frames: &mut u64| -> std::io::Result<()> {
+        let take = (block.len() / CHANNELS).min((limit - *frames) as usize);
+        if let Some(w) = sink.as_mut() {
+            // Safety: f32 has no padding and any byte pattern is valid to write.
+            let bytes = unsafe { std::slice::from_raw_parts(block.as_ptr() as *const u8, take * CHANNELS * 4) };
+            w.write_all(bytes)?;
+        }
+        *frames += take as u64;
+        Ok(())
+    };
+    let (out_rate, declared) = match rate {
+        None => {
+            if let Some(frame) = seek {
+                track.seek(frame)?;
+            }
+            while frames < limit {
+                let Some(block) = track.next_block() else { break };
+                write(block, &mut frames)?;
+            }
+            (info.rate, info.frames)
+        }
+        Some(rate) => {
+            let mut source = FileSource::new(track, rate)?;
+            let declared = source.frames();
+            if let Some(frame) = seek {
+                if !source.seek(frame) {
+                    return Err("cannot seek".into());
+                }
+            }
+            let mut buf = vec![0.0f32; 16384 * CHANNELS];
+            while frames < limit {
+                let got = source.read(&mut buf);
+                write(&buf[..got * CHANNELS], &mut frames)?;
+                if got < buf.len() / CHANNELS {
+                    break;
+                }
+            }
+            (rate, declared)
+        }
+    };
+    let seconds = started.elapsed().as_secs_f64();
+    let text = |v: &Option<String>| serde_json::json!(v);
+    println!(
+        "{}",
+        serde_json::json!({
+            "codec": info.codec,
+            "source_rate": info.rate,
+            "rate": out_rate,
+            "channels": info.channels,
+            "declared_frames": declared,
+            "frames": frames,
+            "seconds": seconds,
+            "header_gain_db": info.header_gain_db,
+            "opus_library": opus_library(),
+            "tags": {
+                "title": text(&info.tags.title),
+                "artist": text(&info.tags.artist),
+                "album": text(&info.tags.album),
+                "album_artist": text(&info.tags.album_artist),
+                "track": info.tags.track,
+                "disc": info.tags.disc,
+                "track_gain_db": info.tags.track_gain_db,
+                "album_gain_db": info.tags.album_gain_db,
+                "track_peak": info.tags.track_peak,
+                "album_peak": info.tags.album_peak,
+            },
+        })
+    );
+    Ok(())
+}

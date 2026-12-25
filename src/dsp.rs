@@ -1,0 +1,354 @@
+//! Signal processing applied after the mixer: gain, equalizer, limiter.
+
+use crate::CHANNELS;
+
+pub fn db_to_lin(db: f32) -> f32 {
+    10f32.powf(db / 20.0)
+}
+
+pub fn lin_to_db(lin: f32) -> f32 {
+    if lin > 0.0 { 20.0 * lin.log10() } else { -120.0 }
+}
+
+/// A gain that glides to its target to avoid clicks.
+pub struct SmoothGain {
+    cur: f32,
+    target: f32,
+    step: f32,
+}
+
+impl SmoothGain {
+    pub fn new(initial: f32) -> Self {
+        Self { cur: initial, target: initial, step: 0.0 }
+    }
+
+    /// Moves to `target` over `ramp_frames` frames.
+    pub fn set(&mut self, target: f32, ramp_frames: u32) {
+        self.target = target;
+        self.step = if ramp_frames == 0 {
+            self.cur = target;
+            0.0
+        } else {
+            (target - self.cur) / ramp_frames as f32
+        };
+    }
+
+    pub fn target(&self) -> f32 {
+        self.target
+    }
+
+    pub fn process(&mut self, buf: &mut [f32]) {
+        if self.cur == self.target {
+            if self.cur != 1.0 {
+                for s in buf.iter_mut() {
+                    *s *= self.cur;
+                }
+            }
+            return;
+        }
+        for frame in buf.chunks_exact_mut(CHANNELS) {
+            if self.cur != self.target {
+                self.cur += self.step;
+                if (self.step > 0.0 && self.cur > self.target)
+                    || (self.step < 0.0 && self.cur < self.target)
+                {
+                    self.cur = self.target;
+                }
+            }
+            for s in frame {
+                *s *= self.cur;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BandKind {
+    Peak,
+    LowShelf,
+    HighShelf,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Band {
+    pub kind: BandKind,
+    pub freq: f32,
+    pub gain_db: f32,
+    pub q: f32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Coeffs {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+}
+
+impl Coeffs {
+    /// Audio EQ Cookbook (RBJ) filters.
+    fn new(band: Band, rate: u32) -> Self {
+        let a = 10f32.powf(band.gain_db / 40.0);
+        let w0 = 2.0 * std::f32::consts::PI * (band.freq / rate as f32).min(0.49);
+        let (sin, cos) = w0.sin_cos();
+        let alpha = sin / (2.0 * band.q.max(0.05));
+        let (b0, b1, b2, a0, a1, a2);
+        match band.kind {
+            BandKind::Peak => {
+                b0 = 1.0 + alpha * a;
+                b1 = -2.0 * cos;
+                b2 = 1.0 - alpha * a;
+                a0 = 1.0 + alpha / a;
+                a1 = -2.0 * cos;
+                a2 = 1.0 - alpha / a;
+            }
+            BandKind::LowShelf => {
+                let s = 2.0 * a.sqrt() * alpha;
+                b0 = a * ((a + 1.0) - (a - 1.0) * cos + s);
+                b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cos);
+                b2 = a * ((a + 1.0) - (a - 1.0) * cos - s);
+                a0 = (a + 1.0) + (a - 1.0) * cos + s;
+                a1 = -2.0 * ((a - 1.0) + (a + 1.0) * cos);
+                a2 = (a + 1.0) + (a - 1.0) * cos - s;
+            }
+            BandKind::HighShelf => {
+                let s = 2.0 * a.sqrt() * alpha;
+                b0 = a * ((a + 1.0) + (a - 1.0) * cos + s);
+                b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cos);
+                b2 = a * ((a + 1.0) + (a - 1.0) * cos - s);
+                a0 = (a + 1.0) - (a - 1.0) * cos + s;
+                a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cos);
+                a2 = (a + 1.0) - (a - 1.0) * cos - s;
+            }
+        }
+        Self { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0 }
+    }
+}
+
+/// One biquad section for stereo audio (transposed direct form II).
+#[derive(Clone, Copy, Default)]
+struct Biquad {
+    c: Coeffs,
+    z1: [f32; CHANNELS],
+    z2: [f32; CHANNELS],
+}
+
+impl Biquad {
+    #[inline]
+    fn tick(&mut self, ch: usize, x: f32) -> f32 {
+        let y = self.c.b0 * x + self.z1[ch];
+        self.z1[ch] = self.c.b1 * x - self.c.a1 * y + self.z2[ch];
+        self.z2[ch] = self.c.b2 * x - self.c.a2 * y;
+        y
+    }
+}
+
+/// The ten ISO octave centres used by the graphic equalizer.
+pub const GRAPHIC_FREQS: [f32; 10] =
+    [31.25, 62.5, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0];
+
+/// Parametric equalizer: any number of bands plus a preamp.
+pub struct Equalizer {
+    rate: u32,
+    bands: Vec<Band>,
+    filters: Vec<Biquad>,
+    preamp: f32,
+    pub enabled: bool,
+}
+
+impl Equalizer {
+    pub fn new(rate: u32) -> Self {
+        Self { rate, bands: Vec::new(), filters: Vec::new(), preamp: 1.0, enabled: false }
+    }
+
+    /// Replaces all bands. Filter state is kept where the band count allows,
+    /// so adjusting gains while playing does not click.
+    pub fn set_bands(&mut self, bands: &[Band]) {
+        self.filters.resize(bands.len(), Biquad::default());
+        for (f, b) in self.filters.iter_mut().zip(bands) {
+            f.c = Coeffs::new(*b, self.rate);
+        }
+        self.bands = bands.to_vec();
+    }
+
+    /// Ten-band graphic equalizer gains in dB, one per [`GRAPHIC_FREQS`] entry.
+    pub fn set_graphic(&mut self, gains_db: &[f32; 10]) {
+        let bands: Vec<Band> = GRAPHIC_FREQS
+            .iter()
+            .zip(gains_db)
+            .map(|(f, g)| Band { kind: BandKind::Peak, freq: *f, gain_db: *g, q: 1.41 })
+            .collect();
+        self.set_bands(&bands);
+    }
+
+    pub fn set_preamp_db(&mut self, db: f32) {
+        self.preamp = db_to_lin(db);
+    }
+
+    pub fn bands(&self) -> &[Band] {
+        &self.bands
+    }
+
+    pub fn process(&mut self, buf: &mut [f32]) {
+        if !self.enabled {
+            return;
+        }
+        for frame in buf.chunks_exact_mut(CHANNELS) {
+            for (ch, s) in frame.iter_mut().enumerate() {
+                let mut x = *s * self.preamp;
+                for f in self.filters.iter_mut() {
+                    x = f.tick(ch, x);
+                }
+                *s = x;
+            }
+        }
+    }
+}
+
+/// Look-ahead peak limiter. Keeps the output at or below the ceiling by
+/// turning the gain down just before a peak arrives.
+pub struct Limiter {
+    pub enabled: bool,
+    ceiling: f32,
+    delay: Vec<f32>,
+    widx: usize,
+    lookahead: usize,
+    gain: f32,
+    attack: f32,
+    release: f32,
+    /// Lowest gain applied since the last call to [`Limiter::take_reduction_db`].
+    min_gain: f32,
+}
+
+impl Limiter {
+    pub fn new(rate: u32) -> Self {
+        let lookahead = (rate as f32 * 0.005) as usize; // 5 ms
+        Self {
+            enabled: true,
+            ceiling: db_to_lin(-0.3),
+            delay: vec![0.0; lookahead.max(1) * CHANNELS],
+            widx: 0,
+            lookahead: lookahead.max(1),
+            gain: 1.0,
+            // Reach the needed gain within the look-ahead window.
+            attack: 1.0 - (-1.0 / (lookahead.max(1) as f32 / 4.0)).exp(),
+            release: 1.0 - (-1.0 / (rate as f32 * 0.15)).exp(),
+            min_gain: 1.0,
+        }
+    }
+
+    pub fn set_ceiling_db(&mut self, db: f32) {
+        self.ceiling = db_to_lin(db.min(0.0));
+    }
+
+    /// Latency added by the limiter, in frames.
+    pub fn latency(&self) -> usize {
+        if self.enabled { self.lookahead } else { 0 }
+    }
+
+    /// Largest gain reduction since the last call, in dB (0 or negative).
+    pub fn take_reduction_db(&mut self) -> f32 {
+        let db = lin_to_db(self.min_gain);
+        self.min_gain = 1.0;
+        db
+    }
+
+    pub fn process(&mut self, buf: &mut [f32]) {
+        if !self.enabled {
+            return;
+        }
+        for frame in buf.chunks_exact_mut(CHANNELS) {
+            let peak = frame.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+            let want = if peak > self.ceiling { self.ceiling / peak } else { 1.0 };
+            let coeff = if want < self.gain { self.attack } else { self.release };
+            self.gain += (want - self.gain) * coeff;
+            self.min_gain = self.min_gain.min(self.gain);
+            for (ch, s) in frame.iter_mut().enumerate() {
+                let i = self.widx * CHANNELS + ch;
+                let delayed = self.delay[i];
+                self.delay[i] = *s;
+                // The gain follower lags by design; the hard clamp catches
+                // whatever it lets through.
+                *s = (delayed * self.gain).clamp(-self.ceiling, self.ceiling);
+            }
+            self.widx = (self.widx + 1) % self.lookahead;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sine(freq: f32, rate: u32, secs: f32, amp: f32) -> Vec<f32> {
+        let n = (rate as f32 * secs) as usize;
+        let mut v = Vec::with_capacity(n * CHANNELS);
+        for i in 0..n {
+            let s = amp * (2.0 * std::f32::consts::PI * freq * i as f32 / rate as f32).sin();
+            v.push(s);
+            v.push(s);
+        }
+        v
+    }
+
+    fn rms(buf: &[f32]) -> f32 {
+        (buf.iter().map(|s| s * s).sum::<f32>() / buf.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn peak_band_boosts_its_frequency_only() {
+        let rate = 48000;
+        let mut eq = Equalizer::new(rate);
+        eq.enabled = true;
+        eq.set_bands(&[Band { kind: BandKind::Peak, freq: 1000.0, gain_db: 6.0, q: 1.41 }]);
+        let mut at = sine(1000.0, rate, 1.0, 0.1);
+        let before = rms(&at);
+        eq.process(&mut at);
+        let gain = lin_to_db(rms(&at[rate as usize..]) / before);
+        assert!((gain - 6.0).abs() < 0.3, "{gain}");
+
+        let mut eq = Equalizer::new(rate);
+        eq.enabled = true;
+        eq.set_bands(&[Band { kind: BandKind::Peak, freq: 1000.0, gain_db: 6.0, q: 1.41 }]);
+        let mut far = sine(60.0, rate, 1.0, 0.1);
+        let before = rms(&far);
+        eq.process(&mut far);
+        let gain = lin_to_db(rms(&far[rate as usize..]) / before);
+        assert!(gain.abs() < 0.3, "{gain}");
+    }
+
+    #[test]
+    fn limiter_holds_the_ceiling() {
+        let rate = 48000;
+        let mut lim = Limiter::new(rate);
+        let mut buf = sine(440.0, rate, 0.5, 2.0);
+        lim.process(&mut buf);
+        let peak = buf.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(peak <= db_to_lin(-0.3) + 1e-6, "{peak}");
+        assert!(lim.take_reduction_db() < -5.0);
+    }
+
+    #[test]
+    fn limiter_leaves_quiet_audio_alone() {
+        let rate = 48000;
+        let mut lim = Limiter::new(rate);
+        let src = sine(440.0, rate, 0.2, 0.5);
+        let mut buf = src.clone();
+        lim.process(&mut buf);
+        let d = lim.latency() * CHANNELS;
+        for i in d..buf.len() {
+            assert!((buf[i] - src[i - d]).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn smooth_gain_reaches_target() {
+        let mut g = SmoothGain::new(1.0);
+        g.set(0.5, 100);
+        let mut buf = vec![1.0f32; 400];
+        g.process(&mut buf);
+        assert!((buf[399] - 0.5).abs() < 1e-6);
+        assert!(buf[0] > 0.99);
+    }
+}
