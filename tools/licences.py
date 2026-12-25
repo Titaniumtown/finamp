@@ -18,6 +18,13 @@ KNOWN = {
 }
 
 
+# Crates kept in vendor/ whose licence is not a standard one: what to
+# call it here. Its conditions are set out at the top of the list.
+OWN_TERMS = {
+    "rustyamp-fdk-aac": "Fraunhofer FDK AAC licence (`vendor/fdk-aac-decoder/fdk/NOTICE`)",
+}
+
+
 def shipped(platform):
     cmd = ["cargo", "metadata", "--format-version", "1"]
     if platform:
@@ -50,7 +57,24 @@ def main():
         "",
         "What RustyAmp is built from, besides itself (MPL-2.0). Written by `tools/licences.py`; do not edit.",
         "",
-        "Every licence here is either permissive (keep the notice) or the MPL-2.0, which RustyAmp is under too.",
+        "With one exception, every licence here is either permissive (keep the notice) or the MPL-2.0, which",
+        "RustyAmp is under too.",
+        "",
+        "The exception is the decoder for HE-AAC and for AAC in 6.1 and 7.1: Fraunhofer's FDK AAC library, built",
+        "from the unchanged source in `vendor/fdk-aac-decoder/fdk` when the `fdk-aac` feature is on, which it is",
+        "by default. Its licence (`vendor/fdk-aac-decoder/fdk/NOTICE`) allows use and redistribution, in source",
+        "or built, without fees, on these conditions:",
+        "",
+        "* the full licence text goes with the source, and with anything built from it, in its documentation;",
+        "* whoever is given something built from it can have the library's source, free of charge;",
+        "* a changed copy says that it is changed, when, and calls itself a third-party modified version;",
+        "* Fraunhofer's name is not used to promote what is built with it.",
+        "",
+        "It grants **no patent licence**: it says the software may only be used where the patents on AAC are",
+        "licensed, which is for whoever ships it to see to. For that reason some distributors (Debian, Fedora)",
+        "do not class it as free software. To build without it, leave `fdk-aac` out of the features: HE-AAC then",
+        "plays without the upper half of its spectrum, and AAC in 6.1 or 7.1 does not play.",
+        "",
         "The Opus decoder is the reference C library (BSD-3-Clause), built from the source that `opusic-sys` carries.",
         "On Linux the audio device is reached through the system's ALSA library (LGPL-2.1), linked at run time, not built in.",
         "",
@@ -61,6 +85,9 @@ def main():
     ):
         by = collections.defaultdict(list)
         for (name, version), p in sorted(crates.items()):
+            if name in OWN_TERMS:
+                by[OWN_TERMS[name]].append(f"{name} {version}")
+                continue
             licence = p.get("license") or "see the crate"
             by[licence].append(f"{name} {version}")
             if not p.get("license") or any(t not in KNOWN for t in terms(licence)):

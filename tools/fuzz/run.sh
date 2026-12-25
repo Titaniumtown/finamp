@@ -32,6 +32,22 @@ make a.aiff -c:a pcm_s16be
 make a.caf -c:a pcm_s16le
 make mono.opus -ac 1 -c:a libopus -b:a 48k
 make wide.opus -af "pan=5.1|FL=c0|FR=c1|FC=c0|LFE=c1|BL=c0|BR=c1" -c:a libopus -b:a 128k
+# AAC of the kinds that go through the FDK library: 7.1, and HE-AAC, which
+# ffmpeg does not encode: made with the decode check's small tool, where
+# there is a libfdk-aac to build it with.
+make wide71.m4a -af "pan=7.1|FL=c0|FR=c1|FC=c0|LFE=c1|BL=c0|BR=c1|SL=c0|SR=c1" -c:a aac -b:a 256k
+if [ -x "$tmp/fdkenc" ] || gcc -O2 -o "$tmp/fdkenc" "$here/../decode-check/fdkenc.c" -lfdk-aac 2>/dev/null; then
+  for kind in 5:48000 29:32000; do
+    name="he${kind%%:*}"
+    if [ ! -s "$tmp/seeds/$name.m4a" ]; then
+      ffmpeg -v error -ss 40 -t 2 -i "$src" -f s16le -ac 2 -ar 44100 - \
+        | "$tmp/fdkenc" "${kind%%:*}" "${kind##*:}" 44100 2 2 0 > "$tmp/seeds/$name.aac"
+      ffmpeg -v error -y -i "$tmp/seeds/$name.aac" -c copy "$tmp/seeds/$name.m4a"
+    fi
+  done
+else
+  echo "no libfdk-aac to make HE-AAC files with: those are left out"
+fi
 status=0
 # A limit on memory, so that a file that makes the decoder ask for
 # gigabytes fails at once instead of filling the machine.

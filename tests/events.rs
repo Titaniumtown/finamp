@@ -189,7 +189,15 @@ fn a_skip_reports_at_once_what_ends_and_what_to_show_and_the_start_when_it_is_he
         reported(&player, &mut seen, 4)[2..],
         [PlayerEvent::Ended { id: 1, index: 0 }, PlayerEvent::NowPlaying { id: 2, index: 1 }]
     );
-    // The end of the first track fades out, then the second is heard.
-    pull(&out, 960);
-    assert_eq!(reported(&player, &mut seen, 5)[4..], [PlayerEvent::Started { id: 2, index: 1 }]);
+    // The end of the first track fades out, then the second is heard. How
+    // soon depends on the engine: what it had rendered ahead fills the
+    // buffer, and the new track can only follow once that is dropped.
+    let mut pulled = 0;
+    while seen.len() < 5 && pulled < 4_800 {
+        pull(&out, 480);
+        pulled += 480;
+        sleep(Duration::from_millis(20));
+        seen.extend(events(&player));
+    }
+    assert_eq!(seen[4..], [PlayerEvent::Started { id: 2, index: 1 }], "after {pulled} frames");
 }

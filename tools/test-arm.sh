@@ -1,7 +1,7 @@
 #!/bin/bash
 # Builds everything for 64-bit ARM and runs every test under emulation:
 # the unit tests (NEON kernels, the stretcher in both precisions, the
-# decoders with libopus cross-built), the player tests, and a comparison
+# decoders with libopus and FDK AAC cross-built), the player tests, and a comparison
 # of what the ARM build decodes with what this machine's build decodes.
 #
 #   tools/test-arm.sh [quick]
@@ -13,9 +13,13 @@
 cd "$(dirname "$0")/.." || exit 1
 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
 export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
+export CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++
 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="qemu-aarch64 -L /usr/aarch64-linux-gnu"
 export CARGO_TARGET_DIR=target-arm
 TARGET=aarch64-unknown-linux-gnu
+# Everything but the device output: every format, and both C decoders
+# (libopus and FDK AAC) cross-built.
+ALL=opus,mp3,aac,fdk-aac,alac,vorbis,matroska,more-formats
 failed=0
 run() {
   # $1: what it is; the rest: cargo arguments.
@@ -34,15 +38,15 @@ run() {
   fi
 }
 
-run "everything builds (library, tools, tests)" build --release --target $TARGET --no-default-features --features opus --all-targets
-run "unit tests" test --release --target $TARGET --no-default-features --features opus --lib
+run "everything builds (library, tools, tests)" build --release --target $TARGET --no-default-features --features $ALL --all-targets
+run "unit tests" test --release --target $TARGET --no-default-features --features $ALL --lib
 run "stretcher in single precision" test --release --target $TARGET --no-default-features --features fast-stretch --lib -- render
 if [ "$1" != quick ]; then
   # One at a time: under emulation the machine is several times slower,
   # and these play against the clock.
-  run "player tests" test --release --target $TARGET --no-default-features --features opus --tests -- --test-threads 1
+  run "player tests" test --release --target $TARGET --no-default-features --features $ALL --tests -- --test-threads 1
 fi
-cargo test --release --target $TARGET --lib --no-default-features --features opus -- --ignored stretcher_speed --nocapture 2>&1 | grep -E '^stretcher kernels' | sed 's/^/      /'
+cargo test --release --target $TARGET --lib --no-default-features --features $ALL -- --ignored stretcher_speed --nocapture 2>&1 | grep -E '^stretcher kernels' | sed 's/^/      /'
 
 # The same file through both builds.
 W=../music-work
@@ -50,7 +54,7 @@ NATIVE=${NATIVE_DECODE:-target-dev/release/rustyamp-decode}
 ARM="qemu-aarch64 -L /usr/aarch64-linux-gnu target-arm/$TARGET/release/rustyamp-decode"
 S=$(mktemp -d)
 if [ -x "$NATIVE" ] && [ -d $W/decode-tmp ]; then
-  for f in $W/tracks/0000.flac $W/decode-tmp/0000.128.opus $W/decode-tmp/0000.join.a.mp3 $W/decode-tmp/0000.join.a.ogg $W/decode-tmp/0000.join.a.m4a; do
+  for f in $W/tracks/0000.flac $W/decode-tmp/0000.128.opus $W/decode-tmp/0000.join.a.mp3 $W/decode-tmp/0000.join.a.ogg $W/decode-tmp/0000.join.a.m4a $W/decode-tmp/0000.he5.m4a $W/decode-tmp/0000.he29.m4a $W/decode-tmp/0000.wide.7.1.m4a; do
     [ -f "$f" ] || continue
     $NATIVE "$f" --out $S/native.raw --frames 2000000 >/dev/null 2>&1
     $ARM "$f" --out $S/arm.raw --frames 2000000 >/dev/null 2>&1
@@ -73,7 +77,12 @@ PY
 )
       case "$worst" in
         length*) echo "FAIL  $(basename "$f"): $worst frames"; failed=1 ;;
-        *) if [ "$(echo "$worst < -90" | bc)" = 1 ]; then
+        *) # The FDK library works in fixed point, and on ARM it chooses
+           # shorter multiplications: its output there is its own, a
+           # little further from this machine's than rounding alone.
+           limit=-90
+           case "$f" in *.he5.*|*.he29.*|*.wide.7.1.m4a) limit=-50 ;; esac
+           if [ "$(echo "$worst < $limit" | bc)" = 1 ]; then
              echo "PASS  $(basename "$f") decodes alike on both (largest difference $worst dB)"
            else
              echo "FAIL  $(basename "$f"): largest difference $worst dB"; failed=1

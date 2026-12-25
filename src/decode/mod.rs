@@ -4,7 +4,11 @@
 //! positions; [`FileSource`] puts it at the engine's output rate as a
 //! [`PcmSource`]. Bytes come through a [`ByteSource`].
 
+#[cfg(feature = "aac")]
+mod aac;
 mod downmix;
+#[cfg(feature = "fdk-aac")]
+mod fdk;
 mod input;
 mod mkv;
 mod mp3;
@@ -12,6 +16,7 @@ mod mp4;
 mod ogg;
 #[cfg(feature = "opus")]
 mod opus;
+mod registry;
 mod resample;
 mod tags;
 mod track;

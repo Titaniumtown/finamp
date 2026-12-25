@@ -33,6 +33,14 @@ LIMITS = {
     "opus_db": -90.0,       # against ffmpeg running the same Opus library
     "opus_seek_db": -90.0,  # a seek against decoding straight through
     "lossy_db": -90.0,      # MP3, AAC and Vorbis against ffmpeg's own decoders
+    # AAC through the FDK library, which gives 16 bits: seven or eight
+    # channels of that folded down, against ffmpeg's floating point.
+    "fdk_db": -65.0,
+    # HE-AAC against ffmpeg's decoder. The coded band has to match; the
+    # rebuilt upper band is partly noise that each decoder makes its own
+    # way, so there only the level is compared.
+    "he_low_db": -50.0,
+    "he_top_db": 3.0,
     # Gapless joins. The error in the 50 ms around the join, against the
     # error over the whole stretch (which is the codec's own): how much
     # worse the join may be than the codec is anyway.
@@ -207,8 +215,10 @@ WIDE_FORMATS = (
 )
 # What an AAC stream can be without describing its own layout, which is
 # all the decoder takes.
-AAC_LAYOUTS = ("3.0", "5.1", "mono")
-wide = dict(n=0, lossless=-200.0, lossy=-200.0, failed=[])
+AAC_LAYOUTS = ("3.0", "5.1", "mono", "6.1", "7.1")
+# These two go through the FDK library.
+AAC_FDK_LAYOUTS = ("6.1", "7.1")
+wide = dict(n=0, lossless=-200.0, lossy=-200.0, fdk=-200.0, failed=[])
 
 
 def downmix_check(src, stem):
@@ -234,12 +244,83 @@ def downmix_check(src, stem):
                 ref, got = load(path + ".ref"), load(path + ".f32")
                 level = db(got, ref) if len(got) == len(ref) and len(ref) else 0.0
                 key = "lossy" if lossy else "lossless"
+                if ext == "m4a" and layout in AAC_FDK_LAYOUTS:
+                    key = "fdk"
                 wide[key] = max(wide[key], level)
                 wide["n"] += 1
                 os.remove(path + ".f32")
                 os.remove(path + ".ref")
             except subprocess.CalledProcessError as e:
                 wide["failed"].append(f"{layout} {ext}: " + e.stderr.decode(errors="replace").strip()[-120:])
+
+
+he = dict(n=0, skipped=None, bad=[], low=-200.0, top=0.0)
+
+
+def band_db(x, lo, hi, rate):
+    """The level of one channel of `x` (interleaved stereo) between two frequencies, in dB."""
+    spectrum = np.fft.rfft(x[0::2].astype(np.float64))
+    i, j = int(lo * len(x[0::2]) / rate), int(hi * len(x[0::2]) / rate)
+    return 10 * np.log10(max(np.sum(np.abs(spectrum[i:j]) ** 2), 1e-30))
+
+
+def he_check(src, stem):
+    """HE-AAC, both versions, in MP4 and in its own framing: the full
+    rate and length, the coded band as ffmpeg decodes it, and an upper
+    band at the level of ffmpeg's."""
+    tool = os.path.join(TMP, "fdkenc")
+    here = os.path.dirname(os.path.abspath(__file__))
+    if not os.path.exists(tool):
+        made = subprocess.run(["gcc", "-O2", "-o", tool, os.path.join(here, "fdkenc.c"), "-lfdk-aac"], capture_output=True)
+        if made.returncode != 0:
+            he["skipped"] = "no libfdk-aac here to make the files with"
+            return
+    rate = 44100
+    for name, kind, bits in (("HE-AAC", 5, 64000), ("HE-AAC v2", 29, 32000)):
+        adts = f"{stem}.he{kind}.aac"
+        mp4 = f"{stem}.he{kind}.m4a"
+        try:
+            pcm = run(["ffmpeg", "-v", "error", "-ss", "20", "-t", "30", "-i", src, "-f", "s16le", "-ac", "2",
+                       "-ar", str(rate), "-"]).stdout
+            coded = subprocess.run([tool, str(kind), str(bits), str(rate), "2", "2", "0"], input=pcm,
+                                   capture_output=True, check=True).stdout
+            open(adts, "wb").write(coded)
+            run(["ffmpeg", "-v", "error", "-y", "-i", adts, "-c", "copy", mp4])
+            for path in (mp4, adts):
+                what = f"{name} in {'MP4' if path == mp4 else 'ADTS'}"
+                run(["ffmpeg", "-v", "error", "-y", "-i", path, "-ac", "2", "-f", "f32le", path + ".ref"])
+                info = ours(path, path + ".f32")
+                ref, got = load(path + ".ref"), load(path + ".f32")
+                he["n"] += 1
+                problems = []
+                if info["rate"] != rate:
+                    problems.append(f"plays at {info['rate']} Hz")
+                if len(got) != len(ref):
+                    problems.append(f"length off by {len(got) // 2 - len(ref) // 2} frames")
+                else:
+                    n = min(len(got) // 2, 1 << 19) * 2
+                    a, b = got[rate * 2:rate * 2 + n], ref[rate * 2:rate * 2 + n]
+                    low = band_db(a - b, 20, 8000, rate) - band_db(b, 20, 8000, rate)
+                    top = abs(band_db(a, 12000, 20000, rate) - band_db(b, 12000, 20000, rate))
+                    he["low"], he["top"] = max(he["low"], low), max(he["top"], top)
+                    if low > LIMITS["he_low_db"]:
+                        problems.append(f"coded band {low:.1f} dB from ffmpeg")
+                    if top > LIMITS["he_top_db"]:
+                        problems.append(f"upper band {top:.1f} dB off ffmpeg's level")
+                    # A seek here cannot give the samples of playing
+                    # through (the noise differs), so only its length
+                    # counts, and it is kept out of the least-exact note.
+                    noted = check_seeks.worst_case
+                    _, bad = check_seeks(path, got, len(got) // 2, exact=False)
+                    check_seeks.worst_case = noted
+                    if bad:
+                        problems.append(f"{bad} seeks of the wrong length")
+                if problems:
+                    he["bad"].append(f"{what}: " + "; ".join(problems))
+                os.remove(path + ".f32")
+                os.remove(path + ".ref")
+        except subprocess.CalledProcessError as e:
+            he["bad"].append(f"{name}: " + (e.stderr or b"").decode(errors="replace").strip()[-160:])
 
 
 def loudness_check(src):
@@ -442,6 +523,7 @@ for i, name in enumerate(picked):
     if i == 0:
         downmix_check(src, stem)
         odd_files_check(src, stem)
+        he_check(src, stem)
     loudness_check(src)
 
     # The other lossy formats, on a few tracks.
@@ -510,9 +592,11 @@ for label, row in joins.items():
                f"gapless join, {label}: {row['length_bad']} of {row['n']} with a wrong length, error at the join "
                f"{row['join']:.1f} dB against {row['body']:.1f} dB overall ({over:+.1f} dB)")
 
-report(not wide["failed"] and wide["lossless"] <= -120.0 and wide["lossy"] <= LIMITS["lossy_db"],
+report(not wide["failed"] and wide["lossless"] <= -120.0 and wide["lossy"] <= LIMITS["lossy_db"]
+       and wide["fdk"] <= LIMITS["fdk_db"],
        f"fold-down to stereo (3.0, quad, 5.1, 6.1, 7.1, mono; FLAC, Opus, Vorbis, AAC): worst {wide['lossless']:.1f} dB "
-       f"lossless and {wide['lossy']:.1f} dB lossy from ffmpeg's, over {wide['n']} files, {len(wide['failed'])} failed")
+       f"lossless, {wide['lossy']:.1f} dB lossy and {wide['fdk']:.1f} dB for AAC in 6.1 and 7.1 (16-bit decoder) "
+       f"from ffmpeg's, over {wide['n']} files, {len(wide['failed'])} failed")
 for row in wide["failed"][:5]:
     print("      ", row)
 report(odd["n"] > 0 and not odd["bad"],
@@ -521,7 +605,14 @@ for row in odd["bad"][:6]:
     print("      ", row)
 report(loud["lufs"] <= 0.1 and loud["peak"] <= 0.1,
        f"loudness: within {loud['lufs']:.2f} LU of ffmpeg's meter, peak within {loud['peak']:.2f} dB, over {loud['n']} tracks")
-print("\nNot supported (known gaps): AAC in 6.1 or 7.1, and the high band of HE-AAC.")
+if he["skipped"]:
+    print(f"SKIP  HE-AAC: {he['skipped']}")
+else:
+    report(he["n"] > 0 and not he["bad"],
+           f"HE-AAC (v1 and v2, in MP4 and ADTS): full rate and length, coded band {he['low']:.1f} dB from ffmpeg, "
+           f"upper band within {he['top']:.1f} dB of ffmpeg's level, over {he['n']} files, {len(he['bad'])} failed")
+    for row in he["bad"][:6]:
+        print("      ", row)
 
 print("\nSpeed (times real time on one core, processor time):")
 for label, rows in speed.items():

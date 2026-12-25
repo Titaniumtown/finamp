@@ -98,6 +98,12 @@ fn play_out(player: &Player, out: &ManualPull, limit_secs: f32, mut during: impl
         }
         assert!(played.audio.len() < limit, "still playing after {limit_secs} s: {:?}", played.events);
         during((played.audio.len() / CHANNELS) as u64);
+        // A command given there is taken when the engine's thread wakes,
+        // and this loop takes audio as fast as memory can be copied, where
+        // a device takes it at the pace it plays. Without a pause the two
+        // race, and how much plays before the command depends on how
+        // deeply the processor was asleep.
+        std::thread::sleep(Duration::from_millis(2));
     }
 }
 

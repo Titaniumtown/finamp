@@ -9,6 +9,9 @@ description = "Audio playback engine with planned, beat-aware transitions"
 cpal = { version = "0.18.2", optional = true }
 ebur128 = "0.1.11"
 opusic-sys = { version = "0.7.9", optional = true }
+# Changed or cut-down copies kept in vendor/: see vendor/README.md.
+symphonia-codec-aac = { path = "vendor/symphonia-codec-aac", optional = true }
+rustyamp-fdk-aac = { path = "vendor/fdk-aac-decoder", optional = true }
 realfft = "3.5.1"
 rtrb = "0.4.1"
 rubato = "5.1.1"
@@ -24,12 +27,17 @@ symphonia = { version = "0.6.1", default-features = false, features = [
 libc = "0.2"
 
 [features]
-default = ["device", "opus", "mp3", "aac", "alac", "vorbis", "matroska", "more-formats"]
+default = ["device", "opus", "mp3", "aac", "fdk-aac", "alac", "vorbis", "matroska", "more-formats"]
 # Formats beyond FLAC, Opus and WAV, which are always there. Leaving them
 # all out takes about 1 MB off a build (5.1 MB to 4.1 MB, stripped).
 mp3 = ["symphonia/mp3"]
 # AAC in MP4 files (.m4a). HE-AAC plays at half its sample rate.
-aac = ["symphonia/aac", "symphonia/isomp4"]
+aac = ["dep:symphonia-codec-aac", "symphonia/isomp4"]
+# HE-AAC (v1 and v2) and AAC in 6.1 or 7.1, through Fraunhofer's FDK
+# library, built from source (needs a C++ compiler). Plain AAC stays with
+# the Rust decoder, which is faster. The library has a licence of its own,
+# which grants no patent rights: see THIRD-PARTY.md before shipping it.
+fdk-aac = ["aac", "dep:rustyamp-fdk-aac"]
 # Apple Lossless in MP4 files.
 alac = ["symphonia/alac", "symphonia/isomp4"]
 vorbis = ["symphonia/vorbis"]
@@ -56,10 +64,6 @@ dev-reference-vocal = []
 # timed on a real device; it has only been run under emulation so far.
 fast-stretch = []
 
-
-# Changed copies of dependencies: see vendor/README.md.
-[patch.crates-io]
-symphonia-codec-aac = { path = "vendor/symphonia-codec-aac" }
 
 # For what is handed to people: smaller and a little faster, at the price
 # of a build several times as long. Symbols stay in, so that a crash

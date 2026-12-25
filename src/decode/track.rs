@@ -2,6 +2,8 @@
 
 use std::path::Path;
 
+#[cfg(feature = "aac")]
+use symphonia::core::codecs::audio::well_known::CODEC_ID_AAC;
 use symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::{Error as SymError, SeekErrorKind};
@@ -13,6 +15,8 @@ use symphonia::core::packet::Packet;
 use symphonia::core::units::Timestamp;
 
 use super::downmix::Downmix;
+#[cfg(feature = "fdk-aac")]
+use super::fdk;
 use super::input::{ByteSource, Cursor, FileBytes, SharedBytes, Skim};
 use std::sync::Arc;
 #[cfg(feature = "opus")]
@@ -41,6 +45,9 @@ enum Codec {
     Symphonia(Box<dyn AudioDecoder>),
     #[cfg(feature = "opus")]
     Opus(opus::Decoder),
+    /// AAC of the kinds the Rust decoder does not do.
+    #[cfg(feature = "fdk-aac")]
+    Fdk(fdk::Decoder),
 }
 
 /// A track being decoded to interleaved stereo at its own rate.
@@ -69,7 +76,8 @@ pub struct TrackDecoder {
     /// cannot seek in it, and positions are found by counting frames from
     /// the start with a fresh reader.
     loose: bool,
-    /// The stated length is the reader's estimate (see `mp3.rs`): it is
+    /// The stated length is the reader's estimate (an MP3 file without a
+    /// header that says, see `mp3.rs`, or AAC in its own framing): it is
     /// not used to cut anything off or to refuse a seek.
     length_guessed: bool,
     /// Prints every packet to the error output: for finding out what is
@@ -150,7 +158,7 @@ impl TrackDecoder {
             if let Some(ext) = extension {
                 hint.with_extension(ext);
             }
-            let mut format = symphonia::default::get_probe()
+            let mut format = super::registry::probe()
                 .probe(&hint, stream, FormatOptions::default(), MetadataOptions::default())
                 .map_err(|e| match e {
                     SymError::IoError(e) if e.kind() != std::io::ErrorKind::UnexpectedEof => DecodeError::Io(e),
@@ -205,7 +213,7 @@ impl TrackDecoder {
             if let Some(ext) = extension {
                 hint.with_extension(ext);
             }
-            symphonia::default::get_probe()
+            super::registry::probe()
                 .probe(&hint, stream, FormatOptions::default(), MetadataOptions::default())
                 .map_err(|e| match e {
                     // Bytes that could not be fetched say nothing about the format.
@@ -241,9 +249,12 @@ impl TrackDecoder {
             .codec_params
             .as_ref()
             .and_then(|p| p.audio())
-            .ok_or_else(|| unsupported("no audio parameters"))?;
+            .ok_or_else(|| unsupported("no audio parameters"))?
+            .clone();
+        let params = &params;
         // Opus always decodes at its own rate, whatever the container says.
-        let rate = if params.codec == CODEC_ID_OPUS {
+        #[allow(unused_mut)]
+        let mut rate = if params.codec == CODEC_ID_OPUS {
             OPUS_RATE
         } else {
             params.sample_rate.ok_or_else(|| unsupported("unknown sample rate"))?
@@ -259,7 +270,8 @@ impl TrackDecoder {
         let mut frames = track.num_frames.filter(|n| *n > 0);
         #[cfg(feature = "opus")]
         let delay = track.delay.map(u64::from);
-        let channels = params.channels.as_ref().map_or(0, |c| c.count());
+        #[allow(unused_mut)]
+        let mut channels = params.channels.as_ref().map_or(0, |c| c.count());
         let ticks_per_second = match track.time_base {
             Some(tb) if tb.numer.get() > 0 => (u64::from(tb.denom.get()), u64::from(tb.numer.get())),
             _ => (u64::from(rate), 1),
@@ -269,6 +281,9 @@ impl TrackDecoder {
         // Frames at the start that the container leaves for us to drop.
         #[allow(unused_mut)]
         let mut lead = 0;
+        // A packet read to find out what the stream is, to be decoded first.
+        #[allow(unused_mut)]
+        let mut stashed = None;
         let (codec, name) = if params.codec == CODEC_ID_OPUS {
             #[cfg(feature = "opus")]
             {
@@ -297,18 +312,68 @@ impl TrackDecoder {
             #[cfg(not(feature = "opus"))]
             return Err(unsupported("built without Opus"));
         } else {
-            let decoder = symphonia::default::get_codecs()
-                .make_audio_decoder(params, &AudioDecoderOptions::default())
-                .map_err(|e| DecodeError::Unsupported(e.to_string()))?;
-            let name = decoder.codec_info().short_name.to_string();
-            (Codec::Symphonia(decoder), name)
+            let made = super::registry::codecs().make_audio_decoder(params, &AudioDecoderOptions::default());
+            #[cfg(feature = "fdk-aac")]
+            let wider = if params.codec == CODEC_ID_AAC {
+                let (found, packet) = Self::wider_aac(params, made.is_ok(), format.as_mut(), track_id);
+                stashed = packet;
+                found
+            } else {
+                None
+            };
+            #[cfg(not(feature = "fdk-aac"))]
+            let wider: Option<(Codec, u32, usize)> = None;
+            match (wider, made) {
+                (Some((codec, its_rate, its_channels)), _) => {
+                    if !(MIN_RATE..=MAX_RATE).contains(&its_rate) {
+                        return Err(unsupported("sample rate out of range"));
+                    }
+                    // The container counts in its own clock, which for
+                    // these is often that of the coded band: half this.
+                    let (per_second, per_tick) = ticks_per_second;
+                    let scale = |n: u64| {
+                        (u128::from(n) * u128::from(its_rate) * u128::from(per_tick) / u128::from(per_second.max(1)))
+                            as u64
+                    };
+                    frames = frames.map(scale);
+                    rate = its_rate;
+                    channels = its_channels;
+                    (codec, "aac".to_string())
+                }
+                (None, Ok(decoder)) => {
+                    let name = decoder.codec_info().short_name.to_string();
+                    // HE-AAC without the decoder for it: only the coded
+                    // band is decoded, at its own rate, which is half
+                    // the one such a file usually states.
+                    #[cfg(feature = "aac")]
+                    if let Some(coded) = params
+                        .extra_data
+                        .as_deref()
+                        .filter(|_| params.codec == CODEC_ID_AAC)
+                        .and_then(super::aac::Config::parse)
+                        .map(|config| config.rate)
+                        .filter(|coded| *coded != rate && (MIN_RATE..=MAX_RATE).contains(coded))
+                    {
+                        let (per_second, per_tick) = ticks_per_second;
+                        frames = frames.map(|n| {
+                            (u128::from(n) * u128::from(coded) * u128::from(per_tick) / u128::from(per_second.max(1)))
+                                as u64
+                        });
+                        rate = coded;
+                    }
+                    (Codec::Symphonia(decoder), name)
+                }
+                (None, Err(e)) => return Err(DecodeError::Unsupported(e.to_string())),
+            }
         };
         // A second costs a few milliseconds to decode and leaves nothing of
         // the restart: for Opus the output is then the same to the last bit,
         // where the 80 ms its specification asks for leaves it 25 dB off.
         // An MP4 file's own account of where the track starts and ends.
         let mut cut_end = false;
-        if let (Some(g), true) = (mp4, matches!(codec, Codec::Symphonia(_))) {
+        #[cfg(feature = "opus")]
+        let mp4 = mp4.filter(|_| !matches!(codec, Codec::Opus(_)));
+        if let Some(g) = mp4 {
             // The file's clock can be half the output rate (HE-AAC).
             let scale = |n: u64| (u128::from(n) * u128::from(rate) / u128::from(g.timescale)) as u64;
             lead = scale(g.lead);
@@ -321,6 +386,9 @@ impl TrackDecoder {
         }
         let is_mp3 = name == "mp3";
         let marks_end_apart = name == "opus" && format.format_info().short_name == "matroska";
+        // AAC in its own framing has no index and states no length: the
+        // reader works one out from the size of a few hundred packets.
+        let adts_guess = format.format_info().short_name == "aac";
         let lossless = name.starts_with("pcm") || matches!(name.as_str(), "flac" | "alac" | "wavpack");
         let run_up = if lossless { 0 } else { u64::from(rate) };
         let tags = Tags::read(format.as_mut(), track_id);
@@ -337,7 +405,7 @@ impl TrackDecoder {
             skip: lead,
             exact_clock: ticks_per_second == (u64::from(rate), 1),
             loose,
-            length_guessed: mp3_guess && is_mp3,
+            length_guessed: (mp3_guess && is_mp3) || adts_guess,
             trace: std::env::var_os("RUSTYAMP_DECODE_TRACE").is_some(),
             bytes,
             extension: extension.map(str::to_string),
@@ -352,7 +420,7 @@ impl TrackDecoder {
             broken: false,
             unscanned,
             doubted: Vec::new(),
-            stashed: None,
+            stashed,
             since_look: 0,
             marks_end_apart,
             gaps: 0,
@@ -527,6 +595,8 @@ impl TrackDecoder {
                 Codec::Symphonia(d) => d.reset(),
                 #[cfg(feature = "opus")]
                 Codec::Opus(d) => d.reset(),
+                #[cfg(feature = "fdk-aac")]
+                Codec::Fdk(d) => d.reset(),
             }
             self.pos = frame;
             self.block.clear();
@@ -563,6 +633,8 @@ impl TrackDecoder {
             Codec::Symphonia(d) => d.reset(),
             #[cfg(feature = "opus")]
             Codec::Opus(d) => d.reset(),
+            #[cfg(feature = "fdk-aac")]
+            Codec::Fdk(d) => d.reset(),
         }
         self.pos = frame;
         self.block.clear();
@@ -613,6 +685,53 @@ impl TrackDecoder {
             packet.trim_end = 0u64.into();
             // Its timing is not to be relied on for seeking either.
             self.loose = true;
+        }
+    }
+
+    /// A decoder for an AAC stream that has more in it than the Rust
+    /// decoder gives (or that it refuses), with the rate and channel count
+    /// the stream turns out to have. Finding out takes decoding a packet,
+    /// which is handed back to be decoded again as the first.
+    #[cfg(feature = "fdk-aac")]
+    fn wider_aac(
+        params: &symphonia::core::codecs::audio::AudioCodecParameters,
+        rust_can: bool,
+        format: &mut dyn FormatReader,
+        track_id: u32,
+    ) -> (Option<(Codec, u32, usize)>, Option<Packet>) {
+        let channels = params.channels.as_ref().map_or(0, |c| c.count());
+        // AAC in its own framing comes without a configuration.
+        let config = match (&params.extra_data, params.sample_rate) {
+            (Some(config), _) => config.to_vec(),
+            (None, Some(rate)) => match fdk::Decoder::plain_config(rate, channels) {
+                Some(config) => config,
+                None => return (None, None),
+            },
+            (None, None) => return (None, None),
+        };
+        let wanted = match super::aac::Config::parse(&config) {
+            Some(config) => !rust_can || config.may_be_more_than_plain(),
+            None => !rust_can,
+        };
+        if !wanted {
+            return (None, None);
+        }
+        let Ok(mut decoder) = fdk::Decoder::new(&config) else { return (None, None) };
+        let packet = loop {
+            match format.next_packet() {
+                Ok(Some(packet)) if packet.track_id == track_id => break packet,
+                Ok(Some(_)) => continue,
+                _ => return (None, None),
+            }
+        };
+        let mut block = Vec::new();
+        let stream = decoder.decode(&packet.data, &mut block).and_then(|_| decoder.stream());
+        decoder.reset();
+        match stream {
+            // Plain after all, and the Rust decoder is four times as fast.
+            Some(stream) if stream.plain && rust_can => (None, Some(packet)),
+            Some(stream) => (Some((Codec::Fdk(decoder), stream.rate, stream.channels)), Some(packet)),
+            None => (None, Some(packet)),
         }
     }
 
@@ -771,6 +890,8 @@ impl TrackDecoder {
     fn decode(&mut self, packet: &Packet) {
         self.block.clear();
         let decoded = match &mut self.codec {
+            #[cfg(feature = "fdk-aac")]
+            Codec::Fdk(decoder) => decoder.decode(&packet.data, &mut self.block).is_some(),
             Codec::Symphonia(decoder) => match decoder.decode(packet) {
                 Ok(audio) => {
                     let layout = audio.spec().channels();

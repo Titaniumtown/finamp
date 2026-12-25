@@ -17,7 +17,7 @@ bytes            file, memory, cache entry, or a download still arriving
   │                (decode/input.rs: ByteSource; growing.rs)
   ▼
 TrackDecoder     one track at its own rate, exact positions, stereo
-  │                (decode/track.rs; symphonia, libopus for Opus)
+  │                (decode/track.rs; symphonia, libopus, FDK for HE-AAC)
   ▼
 FileSource       the same at the output's rate (decode/resample.rs)
   │
@@ -132,8 +132,9 @@ looks 5 ms ahead and is otherwise out of the path.
 
 ## Decoding
 
-`decode/track.rs` wraps symphonia for containers and most codecs, and the
-reference C library for Opus. What it adds is exactness:
+`decode/track.rs` wraps symphonia for containers and most codecs, the
+reference C library for Opus, and Fraunhofer's FDK library for the kinds
+of AAC the Rust decoder does not do. What it adds is exactness:
 
 * positions are frames of the track, and a seek lands on the exact frame,
   with the same samples that playing through would have given;
@@ -151,6 +152,29 @@ reference C library for Opus. What it adds is exactness:
 FLAC and Opus are the formats cared about most. FLAC decodes at about 890
 times real time and Opus at about 400 on one Steam Deck core; both are
 faster than ffmpeg's decoders on the same machine.
+
+Which library decodes what was settled by timing them on that core, on
+the same audio. A C library is used where it is at least as fast as the
+Rust one and does something needed that the Rust one does not:
+
+| Codec | Decoder | Why |
+| --- | --- | --- |
+| Opus | libopus (C) | Faster than the Rust decoders, and the reference |
+| AAC, plain | symphonia (Rust) | 4.4 times as fast as FDK, and gives floating point where FDK gives 16 bits |
+| HE-AAC v1 and v2, AAC in 6.1 and 7.1 | FDK AAC (C) | The Rust decoder does not do them. About 190 times real time |
+| FLAC | symphonia (Rust) | As fast as libFLAC (within 4% over twelve tracks), which has nothing more that is needed |
+| MP3 | symphonia (Rust) | As fast as mpg123, which has nothing more that is needed |
+| Vorbis | symphonia (Rust) | 2.5 times as fast as libvorbis |
+
+An AAC track goes to FDK when its header says it is HE-AAC, when the Rust
+decoder refuses it, or when its rate is 24 kHz or less, where HE-AAC is
+usually not announced: FDK then decodes the first packet, and if nothing
+is rebuilt (it is plain AAC at a low rate) the track goes to the Rust
+decoder after all. FDK's own limiter is off, which keeps its output in
+step with other decoders'; the price is that a peak over full scale is
+clipped at 16 bits, not limited. Its output after a seek is not the same
+to the sample as playing through, because the rebuilt band is partly
+noise; it is on the exact frame, and the coded band matches.
 
 The rate converter (`decode/resample.rs`, on `rubato`) is flat to 21 kHz
 at every change of rate with stop-band rejection around -138 dB.
@@ -261,27 +285,38 @@ they have not been timed on a real device.
 | `device` | on | Output to the system's audio device (cpal). Off for a build that only renders or is given its own output |
 | `opus` | on | Opus, with the reference C library built from source (needs a C compiler and cmake) |
 | `mp3`, `aac`, `alac`, `vorbis`, `matroska`, `more-formats` | on | Those formats. FLAC, Ogg and WAV are always there |
+| `fdk-aac` | on | HE-AAC (v1 and v2) and AAC in 6.1 and 7.1, with Fraunhofer's FDK library built from the source in `vendor/` (needs a C++ compiler). Its licence is its own and grants no patent rights: read the top of `THIRD-PARTY.md` before shipping a build with it |
 | `fast-stretch` | off | The time stretcher in single precision: faster, a less close match to Plexamp's |
 | `dev-reference-vocal` | off | Development only: the vocal network with parameters read from a file that is not part of the project |
 
 `cargo build --release` is for everyday work. `cargo build --profile ship`
 optimises across the whole program: the same output to the last bit, the
-same speed, and about a fifth smaller (the player tool is 5.1 MB
-stripped; 4.1 MB with only FLAC, Opus and WAV). Two fifths of that is the
-FFT library.
+same speed, and about a fifth smaller (the player tool is 6.3 MB
+stripped; 5.1 MB without FDK, 4.1 MB with only FLAC, Opus and WAV). A
+third of that is the FFT library.
 
 It is developed and tested on x86-64 Linux, tested for 64-bit ARM under
 emulation, and builds for Windows, for Android 8.0 and later on three
 processors, and (the engine's own code) for macOS and iOS; on those it
 has not been run. The licences of everything it is built from are in
-`THIRD-PARTY.md`. One dependency, the AAC decoder, is built from a changed
-copy kept in `vendor/` (see `vendor/README.md`).
+`THIRD-PARTY.md`. Two things are built from copies kept in `vendor/` (see
+`vendor/README.md`): the Rust AAC decoder, with one change, and the
+decoder half of FDK, unchanged. They are ordinary path dependencies, so
+a project that builds the engine as its own dependency gets them too.
 
 ## Known gaps
 
-* HE-AAC plays without its upper half: the decoder has no SBR, so such a
-  file sounds dull (nothing above about 11 kHz).
-* AAC in 6.1 or 7.1 does not play; up to 5.1 does, folded down to stereo.
+* In a build without `fdk-aac`: HE-AAC plays without its upper half
+  (nothing above about 11 kHz) when the file does not announce it, and is
+  refused when it does; AAC in 6.1 or 7.1 is refused.
+* HE-AAC files from Apple's encoder state a lead-in that leaves out the
+  decoder's own delay; those start 22 ms late and lose their last 22 ms.
+  No such file has been tried: the test files come from FDK's encoder,
+  whose figures match what is decoded.
+* xHE-AAC (USAC) is passed to FDK, which says it decodes it; no file of
+  that kind has been tried.
+* AAC in its own framing (`.aac`) has no index: its length is an estimate
+  until it has played through, and a seek reads from the start.
 * Opus in WebM or Matroska has no known length up front (the file does
   not say it exactly); it plays and seeks exactly all the same.
 * A fragmented MP4 file that does not state its length has none while it

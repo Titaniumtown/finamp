@@ -70,6 +70,14 @@ Tests that play in real time can fail on a machine that is busy with
 something else. Run them again by themselves before believing them:
 `cargo test --test streaming`.
 
+The player tests take audio by hand, far faster than a device would, and
+a command is carried out when the engine's thread next wakes. A test that
+gives a command and goes straight on taking audio is racing that thread,
+and which wins changes with how deeply the processor was asleep: such a
+test can pass a hundred times on a busy machine and fail on an idle one.
+After a command, pause (`play_out` in `tests/edges.rs` does) or take
+audio until what is expected has been reported, with a bound.
+
 ### 2. Parity with Plexamp
 
 ```
@@ -127,7 +135,8 @@ of lossless tracks and compares `rustyamp-decode` with ffmpeg.
 | Tags | Same as ffprobe |
 | MP3, AAC, Vorbis | Length exact, audio and seeks within -90 dB |
 | Gapless joins, each format | A stretch of music cut in two at an odd sample, each half encoded by itself, decoded and put end to end: for FLAC identical to the uncut original; for lossy formats the error at the join no more than 12 dB above the codec's own error |
-| Fold-down to stereo | 3.0, quad, 5.1, 6.1, 7.1 and mono match ffmpeg's fold-down, in FLAC, Opus, Vorbis and (3.0, 5.1, mono) AAC |
+| Fold-down to stereo | 3.0, quad, 5.1, 6.1, 7.1 and mono match ffmpeg's fold-down, in FLAC, Opus, Vorbis and (3.0, 5.1, 6.1, 7.1, mono) AAC. AAC in 6.1 and 7.1 goes through the FDK library, whose 16 bits allow -65 dB |
+| HE-AAC | v1 and v2, in MP4 and in its own framing: the full rate and length, the coded band within -50 dB of ffmpeg's decoder, the rebuilt upper band within 3 dB of its level (that band is partly noise, so its samples are not compared), seeks of the right length. The files are made with `tools/decode-check/fdkenc.c`, built against the system's libfdk-aac; without that library the check is skipped and says so |
 | Odd files | Files with known quirks decode as ffmpeg decodes them |
 | Loudness | Within 0.1 LU and 0.1 dB of ffmpeg's meter |
 
@@ -156,8 +165,8 @@ for finding out what is odd about a file.
 tools/fuzz/run.sh [RUNS_PER_ROUND] [ROUNDS]
 ```
 
-Makes a short file in every format, then decodes many randomly damaged
-copies. Passes when none makes the decoder panic, hang or use memory
+Makes a short file in every format (the kinds of AAC that go to the FDK
+library among them), then decodes many randomly damaged copies. Passes when none makes the decoder panic, hang or use memory
 without bound. A failing input is saved, and `rustyamp-fuzz --replay`
 runs it again.
 
@@ -209,10 +218,10 @@ several seconds, and a single timing taken then is wrong.
 tools/test-arm.sh [quick]
 ```
 
-Cross-builds everything for 64-bit ARM and runs the tests under
-emulation, the NEON kernels and the stretcher in both precisions among
-them, then decodes the same files with the ARM build and the native one
-and compares. It proves the ARM build is correct. It says nothing about
+Cross-builds everything but the device output for 64-bit ARM, both C
+decoders included, and runs the tests under emulation, the NEON kernels
+and the stretcher in both precisions among them, then decodes the same
+files with the ARM build and the native one and compares. It proves the ARM build is correct. It says nothing about
 its speed: emulated timings mean nothing.
 
 ### 9. Playing through a slow download
