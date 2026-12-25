@@ -19,18 +19,28 @@ use rustyamp::CHANNELS;
 /// A file that says none of it is there yet, as one still being
 /// downloaded would: the decoder then opens it the way it opens those,
 /// without waiting for its far end.
-struct Arriving(rustyamp::decode::FileBytes);
+struct Arriving {
+    file: rustyamp::decode::FileBytes,
+    /// After this many reads everything counts as arrived, as when the
+    /// download finishes while the track plays.
+    whole_after: u64,
+    reads: u64,
+}
 
 impl rustyamp::decode::ByteSource for Arriving {
     fn len(&self) -> Option<u64> {
-        self.0.len()
+        self.file.len()
     }
 
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.0.read_at(offset, buf)
+        self.reads += 1;
+        self.file.read_at(offset, buf)
     }
 
-    fn ready(&self, _offset: u64) -> u64 {
+    fn ready(&self, offset: u64) -> u64 {
+        if self.reads >= self.whole_after {
+            return self.file.len().map_or(0, |len| len.saturating_sub(offset));
+        }
         0
     }
 }
@@ -41,6 +51,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (mut out, mut rate, mut seek, mut limit) = (None, None, None, u64::MAX);
     let mut measure = false;
     let mut arriving = false;
+    let mut whole_after = u64::MAX;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut value = || it.next().ok_or(format!("{a} needs a value"));
@@ -51,6 +62,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--frames" => limit = value()?.parse::<u64>()?,
             "--loudness" => measure = true,
             "--as-arriving" => arriving = true,
+            "--whole-after" => whole_after = value()?.parse()?,
             _ => file = Some(a.clone()),
         }
     }
@@ -62,7 +74,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let started = Instant::now();
     let mut track = if arriving {
         let bytes = rustyamp::decode::FileBytes::open(Path::new(&file))?;
-        TrackDecoder::open(Box::new(Arriving(bytes)), Path::new(&file).extension().and_then(|e| e.to_str()))?
+        let source = Arriving { file: bytes, whole_after, reads: 0 };
+        TrackDecoder::open(Box::new(source), Path::new(&file).extension().and_then(|e| e.to_str()))?
     } else {
         TrackDecoder::open_file(Path::new(&file))?
     };
@@ -97,6 +110,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             if let Some(why) = trouble.cut_short {
                 eprintln!("trouble: {why} ({:?})", why.kind);
+            }
+            if arriving && info.frames.is_none() {
+                eprintln!("length learned while playing: {:?}", track.info().frames);
             }
             (info.rate, info.frames)
         }

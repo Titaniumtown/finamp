@@ -106,6 +106,8 @@ pub struct TrackDecoder {
     doubted: Vec<f32>,
     /// A packet read to find that out, for the next turn.
     stashed: Option<Packet>,
+    /// Packets since the last look for the end of an `unscanned` file.
+    since_look: u32,
     /// Packets that would not decode and were played as silence.
     gaps: u64,
     /// Why the track ended before its end, if it did.
@@ -128,6 +130,50 @@ impl TrackDecoder {
     pub fn open(source: Box<dyn ByteSource>, extension: Option<&str>) -> Result<Self, DecodeError> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Self::open_inner(source, extension)))
             .unwrap_or_else(|_| Err(DecodeError::Unsupported("the file could not be read".into())))
+    }
+
+    /// The file's tags, those at its very end (ID3v1, APE) included.
+    ///
+    /// Opening a file that is still arriving leaves the end alone, so
+    /// as to start playing sooner, and [`TrackInfo::tags`] is then
+    /// without what is kept there: ReplayGain written by some tools into
+    /// MP3 files, most of all. This reads them whatever it takes: for a
+    /// file still arriving that is a request for its last few kilobytes.
+    pub fn tags_of(source: Box<dyn ByteSource>, extension: Option<&str>) -> Result<Tags, DecodeError> {
+        let read = move || {
+            let stream = MediaSourceStream::new(Box::new(Cursor::plain(source)), Default::default());
+            let mut hint = Hint::new();
+            if let Some(ext) = extension {
+                hint.with_extension(ext);
+            }
+            let mut format = symphonia::default::get_probe()
+                .probe(&hint, stream, FormatOptions::default(), MetadataOptions::default())
+                .map_err(|e| match e {
+                    SymError::IoError(e) if e.kind() != std::io::ErrorKind::UnexpectedEof => DecodeError::Io(e),
+                    e => DecodeError::Unsupported(e.to_string()),
+                })?;
+            let track = format
+                .default_track(TrackType::Audio)
+                .map(|t| t.id)
+                .ok_or_else(|| DecodeError::Unsupported("no audio track".into()))?;
+            Ok(Tags::read(format.as_mut(), track))
+        };
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(read))
+            .unwrap_or_else(|_| Err(DecodeError::Unsupported("the file could not be read".into())))
+    }
+
+    /// For an Ogg file that was started on before its end had arrived:
+    /// once the end is there, learns how long the track is. The reader
+    /// in use is left as it is.
+    fn learn_length(&mut self) {
+        if super::ogg::end_not_there(&mut self.bytes.clone()) {
+            return;
+        }
+        let Ok(format) = Self::reader(&self.bytes, self.extension.as_deref(), true) else { return };
+        let track = format.default_track(TrackType::Audio).filter(|t| t.id == self.track_id);
+        // The Ogg reader counts an Opus encoder's lead-in as audio.
+        self.info.frames =
+            track.and_then(|t| t.num_frames).filter(|n| *n > 0).map(|n| n.saturating_sub(self.lead));
     }
 
     /// A container reader at the start of the file. `to_the_end`: whether
@@ -302,6 +348,7 @@ impl TrackDecoder {
             unscanned,
             doubted: Vec::new(),
             stashed: None,
+            since_look: 0,
             gaps: 0,
             failure: None,
         };
@@ -342,6 +389,15 @@ impl TrackDecoder {
     /// reader (which a damaged file can provoke) taken as the end of the
     /// track instead of taking the program down.
     fn fill_guarded(&mut self) -> bool {
+        if self.unscanned && self.info.frames.is_none() {
+            // Looked at now and then: the end arrives when the download
+            // is done, or sooner if something asks for it.
+            self.since_look += 1;
+            if self.since_look >= 25 {
+                self.since_look = 0;
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.learn_length()));
+            }
+        }
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.fill())) {
             Ok(more) => more,
             Err(_) => {

@@ -179,9 +179,15 @@ Opening a file that is still arriving is done differently from opening
 one that is whole, so that the first note comes after as few bytes and
 requests as possible: tags at the end of the file are not looked for, and
 an Ogg file is started on without the look at its end that tells its
-length (a reader that has seen the end takes over at the first seek).
-With that, FLAC, MP3, Ogg Vorbis and Opus all start from a single request.
-MP4 files whose index is at the end need a few.
+length (the length is learned when the end arrives, and a reader that has
+seen the end takes over at the first seek). With that, FLAC, MP3, Ogg
+Vorbis, Opus and MP4 with its index first all start from a single request.
+An MP4 file with its index at the end takes three: the start, the index,
+and back to the audio.
+
+Tags at the very end of a file (ID3v1, APE) are among what is left alone;
+`TrackDecoder::tags_of` reads them when a program wants them enough to
+spend a request on it.
 
 Not done yet: the fetcher itself (HTTP, retries, bandwidth), and streams
 whose format changes on the way (adaptive bit rate).
@@ -280,8 +286,5 @@ has not been run. The licences of everything it is built from are in
   output has been exercised on one machine only.
 * The time stretcher in single precision (`fast-stretch`) has not been
   timed on real ARM hardware.
-* A file that is still arriving is not searched for tags at its end
-  (ID3v1, APE), so ReplayGain kept there is not seen for such a file; the
-  program that fetches it is expected to know the track's loudness.
 * Thread priorities are set on Linux, macOS and Windows; the code for the
   last two compiles and has never run.

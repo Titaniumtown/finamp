@@ -210,3 +210,57 @@ fn reading_that_fails_is_told_apart_from_damage() {
     assert_eq!(track.trouble().cut_short, None);
     assert_eq!(track.next_block().expect("audio")[0], 1_000.0 / 32768.0);
 }
+
+/// A file of which only the start has arrived. What is asked of the
+/// rest is given all the same, and reads at its very end are counted.
+struct StartOnly {
+    bytes: Arc<[u8]>,
+    arrived: u64,
+    end_reads: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl ByteSource for StartOnly {
+    fn len(&self) -> Option<u64> {
+        Some(self.bytes.len() as u64)
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        let from = (offset as usize).min(self.bytes.len());
+        let n = buf.len().min(self.bytes.len() - from);
+        buf[..n].copy_from_slice(&self.bytes[from..from + n]);
+        if n > 0 && offset + n as u64 > self.bytes.len() as u64 - 1024 {
+            self.end_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(n)
+    }
+
+    fn ready(&self, offset: u64) -> u64 {
+        self.arrived.saturating_sub(offset)
+    }
+}
+
+#[test]
+fn tags_at_the_end_of_an_arriving_file_are_left_alone_until_asked_for() {
+    // A tag of the oldest kind: the last 128 bytes of the file.
+    let mut bytes = counting_wav(48_000, 48_000).to_vec();
+    let mut tag = vec![0u8; 128];
+    tag[..3].copy_from_slice(b"TAG");
+    tag[63..63 + 9].copy_from_slice(b"The Album");
+    tag[126] = 7;
+    bytes.extend_from_slice(&tag);
+    let bytes: Arc<[u8]> = bytes.into();
+    let beyond = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let source = || Box::new(StartOnly { bytes: bytes.clone(), arrived: 20_000, end_reads: beyond.clone() });
+
+    let track = TrackDecoder::open(source(), Some("wav")).expect("opens");
+    assert_eq!(track.info().tags.album, None);
+    assert_eq!(beyond.load(std::sync::atomic::Ordering::Relaxed), 0, "opening did not go to the end");
+
+    let tags = TrackDecoder::tags_of(source(), Some("wav")).expect("reads");
+    assert_eq!(tags.album.as_deref(), Some("The Album"));
+    assert_eq!(tags.track, Some(7));
+
+    // A file that is all there has them from the start.
+    let whole = TrackDecoder::open(Box::new(MemoryBytes(bytes.clone())), Some("wav")).expect("opens");
+    assert_eq!(whole.info().tags.album.as_deref(), Some("The Album"));
+}

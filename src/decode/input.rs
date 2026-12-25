@@ -177,6 +177,12 @@ impl Cursor {
         Self { source, at: 0, shy: std::sync::atomic::AtomicBool::new(end_missing), hidden: false, skim: None }
     }
 
+    /// A cursor that keeps nothing back: the probe will go to the end
+    /// of the file for tags, whether or not that has arrived.
+    pub fn plain(source: Box<dyn ByteSource>) -> Self {
+        Self { source, at: 0, shy: std::sync::atomic::AtomicBool::new(false), hidden: false, skim: None }
+    }
+
     pub fn skimming(mut self, skim: Skim) -> Self {
         self.skim = Some(skim);
         self
