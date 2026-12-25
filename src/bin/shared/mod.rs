@@ -100,6 +100,14 @@ pub fn options(own: &[&str]) -> Result<Options, Error> {
     Ok(o)
 }
 
+/// What a file's analysis is stored under. It changes when the file does.
+pub fn cache_key(path: &std::path::Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    let stamp = meta.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok());
+    let full = std::fs::canonicalize(path).ok()?;
+    Some(format!("file:{}:{}:{}", full.display(), meta.len(), stamp.map_or(0, |d| d.as_nanos())))
+}
+
 /// Analyses every track, through the cache when there is one.
 pub fn analyse(o: &Options, rate: u32) -> Result<Vec<TrackAnalysis>, Error> {
     let cache = o.cache_dir.clone().map(|d| analysis_namespace(&Store::new(d), None));
@@ -109,11 +117,7 @@ pub fn analyse(o: &Options, rate: u32) -> Result<Vec<TrackAnalysis>, Error> {
         let started = std::time::Instant::now();
         let a = match &cache {
             Some(ns) => {
-                // The key changes when the file does.
-                let meta = std::fs::metadata(t)?;
-                let stamp = meta.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok());
-                let full = std::fs::canonicalize(t)?;
-                let key = format!("file:{}:{}:{}", full.display(), meta.len(), stamp.map_or(0, |d| d.as_nanos()));
+                let key = cache_key(t).ok_or_else(|| format!("{}: cannot be read", t.display()))?;
                 analyze_cached(ns, &key, t, rate)?
             }
             None => {

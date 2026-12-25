@@ -215,6 +215,21 @@ impl QueueMixer {
         true
     }
 
+    /// States how long the current track is, when that was not known as
+    /// it started. Call it before lining up the track after it. Does
+    /// nothing once the next track is audible.
+    pub fn set_current_total(&mut self, total_frames: u64) {
+        if self.next.as_ref().is_some_and(|n| n.pos > 0) {
+            return;
+        }
+        if let Some(c) = self.current.as_mut() {
+            // Keep what a stretched way in added to or took off its length.
+            let shift = c.total as i64 - c.base_total as i64;
+            c.base_total = total_frames;
+            c.total = (total_frames as i64).saturating_add(shift).max(0) as u64;
+        }
+    }
+
     /// Ends `deck` now, with a short fade.
     fn retire(&mut self, deck: Deck) {
         self.events.push(QueueEvent::Ended { id: deck.id });

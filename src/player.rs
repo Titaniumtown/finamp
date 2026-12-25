@@ -176,6 +176,7 @@ enum Command {
     Stop,
     SetFades(FadeSettings),
     SetLeveling(Leveling),
+    SetAnalysis(u64, Arc<TrackAnalysis>),
     Shutdown,
 }
 
@@ -311,6 +312,15 @@ impl Player {
 
     pub fn set_fades(&self, fades: FadeSettings) {
         self.send(Command::SetFades(fades));
+    }
+
+    /// Gives the analysis of every queued track with this `id`, when it
+    /// was not known at the time the track was queued: the results of an
+    /// [`Analyzer`](crate::analyzer::Analyzer), typically. The coming join
+    /// is planned again with it unless that join is already audible; a
+    /// track that is playing keeps the volume it was started with.
+    pub fn set_analysis(&self, id: u64, analysis: Arc<TrackAnalysis>) {
+        self.send(Command::SetAnalysis(id, analysis));
     }
 
     /// Changes volume leveling. It applies from the next track that is
@@ -711,6 +721,26 @@ impl Engine {
                 // Plan the coming join again, unless it is already audible.
                 if self.next.is_some() && self.mixer.clear_next() {
                     self.next = None;
+                    self.line_up();
+                }
+            }
+            Command::SetAnalysis(id, analysis) => {
+                let mut touched = Vec::new();
+                for (index, item) in self.queue.iter_mut().enumerate() {
+                    if item.id == id {
+                        item.analysis = Some(analysis.clone());
+                        touched.push(index);
+                    }
+                }
+                // Does the coming join have one of them on either side?
+                let current = self.current.as_ref().map(|c| c.index);
+                let joins = current.is_some_and(|c| touched.contains(&c) || touched.contains(&(c + 1)));
+                if joins && (self.next.is_none() || self.mixer.clear_next()) {
+                    self.next = None;
+                    if let Some(c) = current.filter(|c| touched.contains(c)) {
+                        // Where the playing track ends is known now.
+                        self.mixer.set_current_total(self.frames_of(&self.queue[c]));
+                    }
                     self.line_up();
                 }
             }

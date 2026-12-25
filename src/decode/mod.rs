@@ -166,8 +166,21 @@ pub fn analyze_full(
     path: &Path,
     out_rate: u32,
 ) -> Result<(TrackProfile, crate::sweeter::TrackEdges), DecodeError> {
-    use crate::sweeter::analyze::{Downsampler, EdgeCollector};
     let mut src = FileSource::open(path, out_rate)?;
+    analyze_source(&mut src, out_rate, &mut || true).ok_or_else(|| DecodeError::Unsupported("stopped".into()))
+}
+
+/// Analyses everything `src` gives, which is audio at `out_rate`.
+///
+/// `keep_going` is asked before each block of a fifth of a second or so.
+/// It may wait, to pause the work, or answer false to abandon it; the
+/// result is then `None`.
+pub fn analyze_source(
+    src: &mut dyn PcmSource,
+    out_rate: u32,
+    keep_going: &mut dyn FnMut() -> bool,
+) -> Option<(TrackProfile, crate::sweeter::TrackEdges)> {
+    use crate::sweeter::analyze::{Downsampler, EdgeCollector};
     let mut meter = RampMeter::new();
     let mut loudness = crate::leveling::LoudnessMeter::new(out_rate);
     let mut down = Downsampler::new(out_rate);
@@ -176,6 +189,9 @@ pub fn analyze_full(
     let mut buf = vec![0.0f32; 8192 * CHANNELS];
     let mut frames_total = 0u64;
     loop {
+        if !keep_going() {
+            return None;
+        }
         let got = src.read(&mut buf);
         frames_total += got as u64;
         loudness.push(&buf[..got * CHANNELS]);
@@ -195,5 +211,5 @@ pub fn analyze_full(
     let (loudness_lufs, peak) = loudness.finish();
     let profile =
         TrackProfile { rate: out_rate, frames_total, start_ramp, end_ramp, gain_db: 0.0, loudness_lufs, peak };
-    Ok((profile, collector.finish()))
+    Some((profile, collector.finish()))
 }

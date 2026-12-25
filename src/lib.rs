@@ -3,6 +3,7 @@
 
 pub mod ahead;
 pub mod analysis;
+pub mod analyzer;
 pub mod cache;
 pub mod decode;
 #[cfg(feature = "device")]
@@ -16,6 +17,7 @@ pub mod player;
 pub mod store;
 pub mod source;
 pub mod sweeter;
+pub mod threads;
 
 /// The engine mixes in interleaved stereo throughout.
 pub const CHANNELS: usize = 2;

@@ -4,12 +4,18 @@
 //!                [--crossfade SECS] [--cache DIR | --no-cache] [--tail SECS] [--start SECS]
 //!                [--output device|null] [--no-analysis] [--for SECS] [--report SECS]
 //!                [--leveling off|track|album] [--target LUFS]
+//!                [--analysis first|background]
 //!                TRACK [TRACK...]
 //!
 //! `--max` is the longest Sweet or Sweeter fade. `--tail` skips each track
 //! to that many seconds before its transition, and stops that many seconds
 //! into the last track, to audition transitions. Analyses are kept in the
 //! cache directory (default: the user cache directory).
+//!
+//! `--analysis background` starts playing at once and analyses the tracks
+//! meanwhile on a background thread, the first two ahead of the rest;
+//! each join is planned as soon as both its tracks are known. The default,
+//! `first`, analyses everything before playing. `--tail` needs `first`.
 //!
 //! `--leveling` turns volume leveling on: by the files' ReplayGain or R128
 //! tags where they have them, by the engine's own measurement otherwise.
@@ -26,6 +32,10 @@
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use rustyamp::analyzer::{AnalysisJob, Analyzer, AnalyzerEvent, Urgency};
+use rustyamp::cache::analysis_namespace;
+use rustyamp::store::Store;
 
 use rustyamp::output::{NullOutput, Output};
 use rustyamp::player::{Player, PlayerEvent, PlayerOptions, QueueItem};
@@ -63,7 +73,7 @@ fn report(label: &str, usage: &meter::Usage, player: &Player, since: &mut rustya
 }
 
 fn main() -> Result<(), shared::Error> {
-    let options = shared::options(&["--output", "--for", "--report"])?;
+    let options = shared::options(&["--output", "--for", "--report", "--analysis"])?;
     let extra = |name: &str| options.extra.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str());
     let run_for: Option<f64> = extra("--for").map(str::parse).transpose()?;
     let report_every: Option<f64> = extra("--report").map(str::parse).transpose()?;
@@ -90,11 +100,26 @@ fn main() -> Result<(), shared::Error> {
 
     let mut items: Vec<QueueItem> =
         options.tracks.iter().enumerate().map(|(i, path)| QueueItem::file(i as u64, path.clone())).collect();
-    if !options.no_analysis {
+    let background = match extra("--analysis").unwrap_or("first") {
+        "first" => false,
+        "background" if options.tail.is_none() => true,
+        "background" => return Err("--tail needs --analysis first".into()),
+        other => return Err(format!("unknown analysis order {other}").into()),
+    };
+    if !options.no_analysis && !background {
         for (item, analysis) in items.iter_mut().zip(shared::analyse(&options, rate)?) {
             item.analysis = Some(Arc::new(analysis));
         }
     }
+    let analyzer = (background && !options.no_analysis).then(|| {
+        let cache = options.cache_dir.clone().map(|d| Arc::new(analysis_namespace(&Store::new(d), None)));
+        let analyzer = Analyzer::new(rate, cache);
+        for (i, (item, path)) in items.iter().zip(&options.tracks).enumerate() {
+            let job = AnalysisJob { id: item.id, open: item.open.clone(), key: shared::cache_key(path) };
+            analyzer.submit(job, if i < 2 { Urgency::Soon } else { Urgency::Background });
+        }
+        analyzer
+    });
     // Tags give album, disc and track for the album rule, and gains for
     // leveling.
     for (item, path) in items.iter_mut().zip(&options.tracks) {
@@ -125,7 +150,23 @@ fn main() -> Result<(), shared::Error> {
     }
 
     loop {
-        match player.events().recv_timeout(Duration::from_secs(1)) {
+        // Results of the background analysis go to the player as they come.
+        let mut waiting = 0;
+        if let Some(analyzer) = analyzer.as_ref() {
+            for event in analyzer.events().try_iter() {
+                match event {
+                    AnalyzerEvent::Done { id, analysis, from_cache } => {
+                        eprintln!("analysed {}{}", name(id as usize), if from_cache { " (from the cache)" } else { "" });
+                        player.set_analysis(id, analysis);
+                    }
+                    AnalyzerEvent::Failed { id, message } => eprintln!("{}: {message}", name(id as usize)),
+                }
+            }
+            waiting = analyzer.stats().waiting;
+        }
+        // Look again soon while results are still to come.
+        let patience = Duration::from_millis(if waiting > 0 { 50 } else { 1000 });
+        match player.events().recv_timeout(patience) {
             Ok(PlayerEvent::NowPlaying { index, .. }) => {
                 eprintln!("now playing {}", name(index));
                 if let (Some(tail), true) = (options.tail, index == last && last > 0) {

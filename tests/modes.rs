@@ -229,3 +229,39 @@ fn changing_the_mode_before_a_join_plans_it_again() {
     let middle = audio[2 * 96_000 - 24_000];
     assert!((middle - as_float(6_000) * std::f32::consts::SQRT_2).abs() < 1e-4, "half way through the fade: {middle}");
 }
+
+#[test]
+fn an_analysis_that_arrives_after_queueing_is_used_for_the_coming_join() {
+    let frames = 240_000u32;
+    let queue = || {
+        let (mut a, mut b) = (steady(1, frames, 9_000), steady(2, frames, 5_000));
+        let known = (a.analysis.take().unwrap(), b.analysis.take().unwrap());
+        (vec![a, b], known)
+    };
+    // Without it the tracks join end to end.
+    {
+        let (player, out) = player(FadeMode::Crossfade, 2.0);
+        let (items, _) = queue();
+        player.set_queue(items, 0, 0);
+        let (audio, overlaps) = play_out(&player, &out);
+        assert_eq!(overlaps, vec![0.0]);
+        assert_eq!(sounding(&audio), 2 * frames as usize);
+    }
+
+    // Given once the first is playing, the join is planned again.
+    let (player, out) = player(FadeMode::Crossfade, 2.0);
+    let (items, (a, b)) = queue();
+    player.set_queue(items, 0, 0);
+    let mut block = vec![0.0f32; 4_800 * CHANNELS];
+    out.pull(&mut block, Duration::from_secs(5));
+    player.set_analysis(1, a);
+    player.set_analysis(2, b);
+    player.set_analysis(77, Arc::new(TrackAnalysis { profile: Default::default(), edges: Default::default() }));
+    let (audio, overlaps) = play_out_from(&player, &out, 0);
+    assert_eq!(overlaps.last(), Some(&2.0), "planned: {overlaps:?}");
+    // What was pulled before: the limiter's delay, then this much music.
+    let before = 4_800 - DELAY;
+    assert_eq!(sounding(&audio), 2 * frames as usize - 96_000 - before, "the fade takes its length off the total");
+    assert_eq!(audio[frames as usize - 96_000 - before - 1], as_float(9_000));
+    assert_eq!(audio[frames as usize - before], as_float(5_000));
+}

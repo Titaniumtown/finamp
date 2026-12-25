@@ -243,6 +243,21 @@ fn at_rate(mut a: TrackAnalysis, out_rate: u32) -> TrackAnalysis {
     a
 }
 
+/// The stored analysis for `key`, if there is one, at `out_rate`.
+pub fn stored(store: &Namespace, key: &str, out_rate: u32) -> Option<TrackAnalysis> {
+    let vocal_id = crate::sweeter::analyze::default_vocal_estimator_id();
+    store.get(key).and_then(|d| decode(&d, vocal_id)).map(|found| at_rate(found, out_rate))
+}
+
+/// Stores an analysis under `key` and hands back what a later
+/// [`stored`] would give.
+pub fn keep(store: &Namespace, key: &str, fresh: TrackAnalysis) -> TrackAnalysis {
+    let vocal_id = crate::sweeter::analyze::default_vocal_estimator_id();
+    let packed = encode(&fresh, vocal_id);
+    store.put(key, &packed);
+    decode(&packed, vocal_id).unwrap_or(fresh)
+}
+
 /// Returns the stored analysis for `key`, analysing `path` and storing the
 /// result first if there is none.
 pub fn analyze_cached(
@@ -251,16 +266,11 @@ pub fn analyze_cached(
     path: &Path,
     out_rate: u32,
 ) -> Result<TrackAnalysis, DecodeError> {
-    let vocal_id = crate::sweeter::analyze::default_vocal_estimator_id();
-    if let Some(found) = store.get(key).and_then(|d| decode(&d, vocal_id)) {
-        return Ok(at_rate(found, out_rate));
+    if let Some(found) = stored(store, key, out_rate) {
+        return Ok(found);
     }
     let (profile, edges) = analyze_full(path, out_rate)?;
-    let fresh = TrackAnalysis { profile, edges };
-    let packed = encode(&fresh, vocal_id);
-    store.put(key, &packed);
-    // Hand back what a later cache hit would give.
-    Ok(decode(&packed, vocal_id).unwrap_or(fresh))
+    Ok(keep(store, key, TrackAnalysis { profile, edges }))
 }
 
 #[cfg(test)]
