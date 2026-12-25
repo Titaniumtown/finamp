@@ -55,6 +55,8 @@ pub struct TrackDecoder {
     first: Option<i64>,
     /// Frames between the first one decoded and frame 0.
     lead: u64,
+    /// Whether audio past the stated length is padding to drop.
+    cut_end: bool,
     /// Frames still to drop, counted from the first one decoded.
     skip: u64,
     /// Whether the container's clock counts frames. If it is coarser, a
@@ -83,7 +85,8 @@ impl TrackDecoder {
     }
 
     /// Opens a track. `extension` is a hint for telling the format.
-    pub fn open(source: Box<dyn ByteSource>, extension: Option<&str>) -> Result<Self, DecodeError> {
+    pub fn open(mut source: Box<dyn ByteSource>, extension: Option<&str>) -> Result<Self, DecodeError> {
+        let mp4 = super::mp4::gapless(source.as_mut());
         let stream = MediaSourceStream::new(Box::new(Cursor::new(source)), Default::default());
         let mut hint = Hint::new();
         if let Some(ext) = extension {
@@ -152,6 +155,19 @@ impl TrackDecoder {
         // A second costs a few milliseconds to decode and leaves nothing of
         // the restart: for Opus the output is then the same to the last bit,
         // where the 80 ms its specification asks for leaves it 25 dB off.
+        // An MP4 file's own account of where the track starts and ends.
+        let mut cut_end = false;
+        if let (Some(g), true) = (mp4, matches!(codec, Codec::Symphonia(_))) {
+            // The file's clock can be half the output rate (HE-AAC).
+            let scale = |n: u64| (u128::from(n) * u128::from(rate) / u128::from(g.timescale)) as u64;
+            lead = scale(g.lead);
+            let decoded = frames.map(|n| n.saturating_sub(lead));
+            frames = match (g.frames.map(scale), decoded) {
+                (Some(stated), Some(decoded)) => Some(stated.min(decoded)),
+                (stated, decoded) => stated.or(decoded),
+            };
+            cut_end = g.frames.is_some();
+        }
         let lossless = name.starts_with("pcm") || matches!(name.as_str(), "flac" | "alac" | "wavpack");
         let run_up = if lossless { 0 } else { u64::from(rate) };
         let tags = Tags::read(format.as_mut(), track_id);
@@ -164,6 +180,7 @@ impl TrackDecoder {
             ticks_per_second,
             first: None,
             lead,
+            cut_end,
             skip: lead,
             exact_clock: ticks_per_second == (u64::from(rate), 1),
             run_up,
@@ -307,6 +324,15 @@ impl TrackDecoder {
                 }
                 self.landing = false;
                 self.pos = self.pos.max(start.max(0) as u64);
+            }
+            if let (true, Some(total)) = (self.cut_end, self.info.frames) {
+                // What lies past the stated end is the encoder's padding.
+                let room = total.saturating_sub(self.pos) as usize;
+                if room == 0 {
+                    self.block.clear();
+                    return false;
+                }
+                self.block.truncate(room.min(self.block.len() / CHANNELS) * CHANNELS);
             }
             if self.block.is_empty() {
                 continue;

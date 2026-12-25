@@ -5,6 +5,7 @@
 //! [`PcmSource`]. Bytes come through a [`ByteSource`].
 
 mod input;
+mod mp4;
 #[cfg(feature = "opus")]
 mod opus;
 mod resample;

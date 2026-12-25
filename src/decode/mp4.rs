@@ -1,0 +1,331 @@
+//! What an MP4 file says about where its audio really starts and ends.
+//!
+//! AAC and its relatives come with extra frames at the start (the encoder's
+//! lead-in) and padding at the end. An MP4 file records how much to drop in
+//! its edit list, and files from iTunes also in an `iTunSMPB` tag, which
+//! counts in samples and so is exact whatever clock the file uses. The
+//! container reader does not pass either on, so they are read here.
+
+use super::input::ByteSource;
+
+/// The stretch of the decoded audio that is the actual track.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gapless {
+    /// Frames to drop at the start.
+    pub lead: u64,
+    /// Frames of real audio after that, when the file says.
+    pub frames: Option<u64>,
+    /// The clock `lead` and `frames` count in, in ticks per second.
+    pub timescale: u32,
+}
+
+/// Boxes nested deeper than this are not followed.
+const MAX_DEPTH: usize = 8;
+/// The most boxes looked at, so a damaged file cannot keep us busy.
+const MAX_BOXES: usize = 4096;
+/// The largest box payload read into memory.
+const MAX_PAYLOAD: u64 = 64 * 1024;
+
+struct Walk<'a> {
+    source: &'a mut dyn ByteSource,
+    boxes_left: usize,
+    movie_timescale: u32,
+    /// Per track: (is audio, media timescale, edits as (duration, media time)).
+    tracks: Vec<Track>,
+    smpb: Option<String>,
+}
+
+#[derive(Default)]
+struct Track {
+    audio: bool,
+    timescale: u32,
+    edits: Vec<(u64, i64)>,
+}
+
+fn be32(b: &[u8]) -> u32 {
+    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+}
+
+fn be64(b: &[u8]) -> u64 {
+    u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+
+impl Walk<'_> {
+    fn read(&mut self, mut offset: u64, buf: &mut [u8]) -> bool {
+        let mut done = 0;
+        while done < buf.len() {
+            match self.source.read_at(offset, &mut buf[done..]) {
+                Ok(0) | Err(_) => return false,
+                Ok(n) => {
+                    done += n;
+                    offset += n as u64;
+                }
+            }
+        }
+        true
+    }
+
+    fn payload(&mut self, from: u64, to: u64) -> Option<Vec<u8>> {
+        let len = to.checked_sub(from).filter(|len| *len <= MAX_PAYLOAD)?;
+        let mut body = vec![0u8; len as usize];
+        self.read(from, &mut body).then_some(body)
+    }
+
+    /// Goes through the boxes in `from..to`, whose parents are `path`.
+    fn boxes(&mut self, mut from: u64, to: u64, path: &mut Vec<[u8; 4]>) {
+        while from + 8 <= to && self.boxes_left > 0 {
+            self.boxes_left -= 1;
+            let mut header = [0u8; 16];
+            if !self.read(from, &mut header[..8]) {
+                return;
+            }
+            let kind = [header[4], header[5], header[6], header[7]];
+            let (body, end) = match be32(&header) {
+                // The box runs to the end of its parent.
+                0 => (from + 8, to),
+                1 => {
+                    if !self.read(from + 8, &mut header[8..]) {
+                        return;
+                    }
+                    (from + 16, from.saturating_add(be64(&header[8..])))
+                }
+                size => (from + 8, from + u64::from(size)),
+            };
+            if end < body || end > to {
+                return;
+            }
+            self.one(&kind, body, end, path);
+            from = end;
+        }
+    }
+
+    fn one(&mut self, kind: &[u8; 4], body: u64, end: u64, path: &mut Vec<[u8; 4]>) {
+        let inside = |path: &[[u8; 4]], parents: &[&[u8; 4]]| {
+            path.len() == parents.len() && path.iter().zip(parents).all(|(a, b)| a == *b)
+        };
+        let container = match kind {
+            b"moov" => path.is_empty(),
+            b"trak" | b"udta" => inside(path, &[b"moov"]),
+            b"edts" | b"mdia" => inside(path, &[b"moov", b"trak"]),
+            b"meta" => inside(path, &[b"moov", b"udta"]),
+            b"ilst" => inside(path, &[b"moov", b"udta", b"meta"]),
+            b"----" => inside(path, &[b"moov", b"udta", b"meta", b"ilst"]),
+            _ => false,
+        };
+        if container && path.len() < MAX_DEPTH {
+            if kind == b"trak" {
+                self.tracks.push(Track::default());
+            }
+            // `meta` has four bytes of version and flags before its boxes.
+            let body = if kind == b"meta" { body + 4 } else { body };
+            path.push(*kind);
+            if kind == b"----" {
+                self.custom_tag(body, end);
+            } else {
+                self.boxes(body, end, path);
+            }
+            path.pop();
+            return;
+        }
+        match kind {
+            b"mvhd" if inside(path, &[b"moov"]) => {
+                if let Some(ts) = self.payload(body, end).and_then(|b| timescale(&b)) {
+                    self.movie_timescale = ts;
+                }
+            }
+            b"mdhd" if inside(path, &[b"moov", b"trak", b"mdia"]) => {
+                let ts = self.payload(body, end).and_then(|b| timescale(&b));
+                if let (Some(ts), Some(track)) = (ts, self.tracks.last_mut()) {
+                    track.timescale = ts;
+                }
+            }
+            b"hdlr" if inside(path, &[b"moov", b"trak", b"mdia"]) => {
+                let audio = self.payload(body, end.min(body + 12)).is_some_and(|b| b.len() >= 12 && &b[8..12] == b"soun");
+                if let Some(track) = self.tracks.last_mut() {
+                    track.audio = audio;
+                }
+            }
+            b"elst" if inside(path, &[b"moov", b"trak", b"edts"]) => {
+                let edits = self.payload(body, end).map(|b| edit_list(&b)).unwrap_or_default();
+                if let Some(track) = self.tracks.last_mut() {
+                    track.edits = edits;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A free-form tag: `mean`, `name` and `data` boxes. Keeps the value
+    /// when the name is `iTunSMPB`.
+    fn custom_tag(&mut self, mut from: u64, to: u64) {
+        let mut named = false;
+        while from + 8 <= to && self.boxes_left > 0 {
+            self.boxes_left -= 1;
+            let mut header = [0u8; 8];
+            if !self.read(from, &mut header) {
+                return;
+            }
+            let size = u64::from(be32(&header));
+            let end = from + size;
+            if size < 8 || end > to {
+                return;
+            }
+            match &header[4..8] {
+                // Four bytes of version and flags, then the text.
+                b"name" => named = self.payload(from + 12, end).is_some_and(|b| b == b"iTunSMPB"),
+                // Type and locale, four bytes each, then the value.
+                b"data" if named => {
+                    self.smpb = self.payload(from + 16, end).map(|b| String::from_utf8_lossy(&b).into_owned());
+                }
+                _ => {}
+            }
+            from = end;
+        }
+    }
+}
+
+/// The timescale from a movie or media header.
+fn timescale(body: &[u8]) -> Option<u32> {
+    // Version 1 has 64-bit times before it, version 0 32-bit ones.
+    let at = if *body.first()? == 1 { 20 } else { 12 };
+    body.get(at..at + 4).map(be32).filter(|ts| *ts > 0)
+}
+
+fn edit_list(body: &[u8]) -> Vec<(u64, i64)> {
+    let mut edits = Vec::new();
+    if body.len() < 8 {
+        return edits;
+    }
+    let (wide, count) = (body[0] == 1, be32(&body[4..8]) as usize);
+    let step = if wide { 20 } else { 12 };
+    for entry in body[8..].chunks_exact(step).take(count.min(64)) {
+        edits.push(if wide {
+            (be64(entry), be64(&entry[8..]) as i64)
+        } else {
+            (u64::from(be32(entry)), i64::from(be32(&entry[4..]) as i32))
+        });
+    }
+    edits
+}
+
+/// Reads an `iTunSMPB` value: hexadecimal fields, of which the second is
+/// the lead-in, the third the padding and the fourth the number of real
+/// samples.
+fn parse_smpb(text: &str) -> Option<(u64, u64)> {
+    let mut fields = text.split_whitespace().map(|f| u64::from_str_radix(f, 16).ok());
+    let _zero = fields.next()??;
+    let lead = fields.next()??;
+    let _padding = fields.next()??;
+    let frames = fields.next()??;
+    (frames > 0).then_some((lead, frames))
+}
+
+/// Looks for gapless information in an MP4 file. Returns `None` for other
+/// files and for MP4 files that say nothing.
+pub fn gapless(source: &mut dyn ByteSource) -> Option<Gapless> {
+    let len = source.len()?;
+    let mut start = [0u8; 8];
+    let mut walk = Walk { source, boxes_left: MAX_BOXES, movie_timescale: 0, tracks: Vec::new(), smpb: None };
+    if !walk.read(0, &mut start) || &start[4..8] != b"ftyp" {
+        return None;
+    }
+    walk.boxes(0, len, &mut Vec::new());
+    let track = walk.tracks.iter().find(|t| t.audio)?;
+    if track.timescale == 0 {
+        return None;
+    }
+    if let Some((lead, frames)) = walk.smpb.as_deref().and_then(parse_smpb) {
+        return Some(Gapless { lead, frames: Some(frames), timescale: track.timescale });
+    }
+    // An edit with media time -1 is a pause before the audio, not audio.
+    let mut real = track.edits.iter().filter(|(_, media_time)| *media_time >= 0);
+    let (duration, media_time) = *real.next()?;
+    if real.next().is_some() {
+        // Several pieces: not something a music file does.
+        return None;
+    }
+    // The length is on the movie's clock, the start on the track's.
+    let frames = (duration > 0 && walk.movie_timescale > 0)
+        .then(|| (u128::from(duration) * u128::from(track.timescale) / u128::from(walk.movie_timescale)) as u64);
+    Some(Gapless { lead: media_time as u64, frames, timescale: track.timescale })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::input::MemoryBytes;
+    use super::*;
+
+    fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut v = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+        v.extend_from_slice(kind);
+        v.extend_from_slice(body);
+        v
+    }
+
+    fn header(timescale: u32) -> Vec<u8> {
+        let mut body = vec![0u8; 12];
+        body.extend_from_slice(&timescale.to_be_bytes());
+        body.extend_from_slice(&[0u8; 8]);
+        body
+    }
+
+    fn file(movie_ts: u32, media_ts: u32, edits: &[(u32, i32)], smpb: Option<&str>) -> MemoryBytes {
+        let mut elst = vec![0u8; 4];
+        elst.extend_from_slice(&(edits.len() as u32).to_be_bytes());
+        for (duration, media_time) in edits {
+            elst.extend_from_slice(&duration.to_be_bytes());
+            elst.extend_from_slice(&media_time.to_be_bytes());
+            elst.extend_from_slice(&[0, 1, 0, 0]);
+        }
+        let mut hdlr = vec![0u8; 8];
+        hdlr.extend_from_slice(b"soun");
+        hdlr.extend_from_slice(&[0u8; 12]);
+        let mdia = [boxed(b"mdhd", &header(media_ts)), boxed(b"hdlr", &hdlr)].concat();
+        let mut trak = boxed(b"mdia", &mdia);
+        if !edits.is_empty() {
+            trak = [boxed(b"edts", &boxed(b"elst", &elst)), trak].concat();
+        }
+        let mut moov = [boxed(b"mvhd", &header(movie_ts)), boxed(b"trak", &trak)].concat();
+        if let Some(value) = smpb {
+            let name = [&[0u8; 4][..], b"iTunSMPB"].concat();
+            let data = [&[0, 0, 0, 1, 0, 0, 0, 0][..], value.as_bytes()].concat();
+            let mean = [&[0u8; 4][..], b"com.apple.iTunes"].concat();
+            let tag = [boxed(b"mean", &mean), boxed(b"name", &name), boxed(b"data", &data)].concat();
+            let meta = [&[0u8; 4][..], &boxed(b"ilst", &boxed(b"----", &tag))].concat();
+            moov.extend(boxed(b"udta", &boxed(b"meta", &meta)));
+        }
+        let bytes = [boxed(b"ftyp", b"M4A \0\0\0\0"), boxed(b"mdat", &[7u8; 100]), boxed(b"moov", &moov)].concat();
+        MemoryBytes(bytes.into())
+    }
+
+    #[test]
+    fn the_edit_list_gives_start_and_length() {
+        let mut f = file(44_100, 44_100, &[(5_207_697, 1024)], None);
+        assert_eq!(gapless(&mut f), Some(Gapless { lead: 1024, frames: Some(5_207_697), timescale: 44_100 }));
+        // A movie clock in milliseconds: the length is as fine as it gets.
+        let mut f = file(1000, 48_000, &[(2000, 2112)], None);
+        assert_eq!(gapless(&mut f), Some(Gapless { lead: 2112, frames: Some(96_000), timescale: 48_000 }));
+        // A pause before the audio is skipped over.
+        let mut f = file(1000, 48_000, &[(500, -1), (2000, 2112)], None);
+        assert_eq!(gapless(&mut f).map(|g| g.lead), Some(2112));
+    }
+
+    #[test]
+    fn the_itunes_tag_wins_because_it_counts_samples() {
+        let tag = " 00000000 00000840 000001CA 00000000003F9A76 00000000 00000000";
+        let mut f = file(1000, 44_100, &[(94_520, 2112)], Some(tag));
+        assert_eq!(gapless(&mut f), Some(Gapless { lead: 0x840, frames: Some(0x3F9A76), timescale: 44_100 }));
+    }
+
+    #[test]
+    fn files_that_say_nothing_or_are_not_mp4_give_nothing() {
+        assert_eq!(gapless(&mut file(1000, 44_100, &[], None)), None);
+        assert_eq!(gapless(&mut file(1000, 44_100, &[(10, 0), (10, 500)], None)), None);
+        assert_eq!(gapless(&mut MemoryBytes(b"fLaC\0\0\0\x22 not an mp4 file".to_vec().into())), None);
+        // Cut short anywhere, it must still come back.
+        let whole = file(1000, 44_100, &[(94_520, 2112)], Some(" 0 840 1CA 3F9A76"));
+        for cut in 0..whole.0.len() {
+            let _ = gapless(&mut MemoryBytes(whole.0[..cut].to_vec().into()));
+        }
+    }
+}

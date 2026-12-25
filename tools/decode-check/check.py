@@ -1,9 +1,13 @@
 """Checks the engine's decoding against ffmpeg.
 
-Takes lossless tracks, makes Opus (and, for information, MP3, AAC and
-Vorbis) copies of them, and compares what `rustyamp-decode` gives with what
-ffmpeg gives: the audio itself, its exact length, where a seek lands, the
-tags, and the processor time used.
+Takes lossless tracks, makes Opus, MP3, AAC and Vorbis copies of them, and
+compares what `rustyamp-decode` gives with what ffmpeg gives: the audio
+itself, its exact length, where a seek lands, the tags, and the processor
+time used.
+
+It also checks gapless joins: a stretch of music is cut in two at an odd
+sample, each half is encoded on its own in every format, and the two
+decoded halves put end to end are compared with the uncut original.
 
   check.py [quick|full]
 
@@ -22,12 +26,17 @@ ENGINE = os.environ.get("DECODE_ENGINE", os.path.join(ROOT, "target", "release",
 MODE = sys.argv[1] if len(sys.argv) > 1 else "quick"
 COUNT = {"quick": 8, "full": 60}[MODE]
 SEEKS = {"quick": 6, "full": 10}[MODE]
+JOINS = {"quick": 3, "full": 10}[MODE]
 
 # What counts as a pass.
 LIMITS = {
     "opus_db": -90.0,       # against ffmpeg running the same Opus library
     "opus_seek_db": -90.0,  # a seek against decoding straight through
-    "lossy_db": -90.0,      # MP3 and Vorbis against ffmpeg's own decoders
+    "lossy_db": -90.0,      # MP3, AAC and Vorbis against ffmpeg's own decoders
+    # Gapless joins. The error in the 50 ms around the join, against the
+    # error over the whole stretch (which is the codec's own): how much
+    # worse the join may be than the codec is anyway.
+    "join_over_body_db": 12.0,
 }
 
 os.makedirs(TMP, exist_ok=True)
@@ -127,6 +136,57 @@ check_seeks.worst_case = None
 
 
 results = []
+
+
+JOIN_FORMATS = (
+    ("FLAC", "flac", ["-c:a", "flac"]),
+    ("Opus", "opus", ["-c:a", "libopus", "-b:a", "128k"]),
+    ("MP3", "mp3", ["-c:a", "libmp3lame", "-b:a", "192k"]),
+    ("AAC", "m4a", ["-c:a", "aac", "-b:a", "192k"]),
+    ("Vorbis", "ogg", ["-c:a", "libvorbis", "-q:a", "5"]),
+)
+joins = {}
+
+
+def join_check(src, stem):
+    """Cuts 20 s of `src` in two at an odd sample, encodes the halves
+    separately, and compares their decodes put end to end with the uncut
+    stretch."""
+    whole = stem + ".join.wav"
+    if not os.path.exists(whole):
+        run(["ffmpeg", "-v", "error", "-y", "-ss", "30", "-t", "20", "-i", src,
+             "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", whole])
+    info = ours(whole, whole + ".f32")
+    original = np.array(load(whole + ".f32")).reshape(-1, 2)
+    total = info["frames"]
+    if total < 48000 * 5:
+        return
+    cut = total // 2 + 1771  # no codec's frame boundary
+    parts = []
+    for name, trim in (("a", f"atrim=end_sample={cut}"), ("b", f"atrim=start_sample={cut},asetpts=N/SR/TB")):
+        part = f"{stem}.join.{name}.wav"
+        if not os.path.exists(part):
+            run(["ffmpeg", "-v", "error", "-y", "-i", whole, "-af", trim, "-c:a", "pcm_s16le", part])
+        parts.append(part)
+    signal = float((original.astype(np.float64) ** 2).mean()) + 1e-30
+    for label, ext, args in JOIN_FORMATS:
+        row = joins.setdefault(label, dict(n=0, length_bad=0, body=-200.0, join=-200.0))
+        row["n"] += 1
+        decoded = []
+        for part in parts:
+            enc = part[:-4] + "." + ext
+            encode(part, enc, args)
+            ours(enc, enc + ".f32")
+            decoded.append(np.array(load(enc + ".f32")).reshape(-1, 2))
+            os.remove(enc + ".f32")
+        if len(decoded[0]) != cut or len(decoded[1]) != total - cut:
+            row["length_bad"] += 1
+            continue
+        err = (np.concatenate(decoded).astype(np.float64) - original) ** 2
+        near = err[cut - 2400:cut + 2400]
+        row["body"] = max(row["body"], 10 * np.log10(err.mean() / signal + 1e-20))
+        row["join"] = max(row["join"], 10 * np.log10(near.mean() / signal + 1e-20))
+    os.remove(whole + ".f32")
 
 
 def report(ok, text):
@@ -230,7 +290,10 @@ for i, name in enumerate(picked):
             None,
         ))
 
-    # Other formats, for information only.
+    if i < JOINS:
+        join_check(src, stem)
+
+    # The other lossy formats, on a few tracks.
     if i < 4:
         for label, ext, args in (
             ("MP3", "mp3", ["-c:a", "libmp3lame", "-b:a", "192k"]),
@@ -273,7 +336,7 @@ if check_seeks.worst_case and check_seeks.worst_case[0] > -200:
 for row in tags["bad"][:5]:
     print("      ", row)
 
-for label in ("MP3", "Vorbis"):
+for label in ("MP3", "AAC", "Vorbis"):
     row = others.get(label)
     if not row:
         continue
@@ -283,12 +346,18 @@ for label in ("MP3", "Vorbis"):
            f"length off by {sorted(set(row['length']))} frames, worst {row['worst']:.1f} dB from ffmpeg, "
            f"seeks worst {row['seek_worst']:.1f} dB, {row['seek_bad']} of the wrong length, over {row['n']} files"))
 
-print("\nNot checked (known gap):")
-row = others.get("AAC")
-if row:
-    print("  AAC: " + (row.get("error") or
-          f"length off by {sorted(set(row['length']))} frames, worst {row['worst']:.1f} dB from ffmpeg, "
-          f"seeks worst {row['seek_worst']:.1f} dB, {row['seek_bad']} of the wrong length, over {row['n']} files"))
+print()
+for label, row in joins.items():
+    lengths_ok = row["length_bad"] == 0
+    if label == "FLAC":
+        ok = lengths_ok and row["body"] <= -200.0 and row["join"] <= -200.0
+        report(ok, f"gapless join, FLAC: {row['length_bad']} of {row['n']} with a wrong length, "
+                   f"{'identical to the uncut original' if ok else 'differs from the uncut original'}")
+    else:
+        over = row["join"] - row["body"]
+        report(lengths_ok and over <= LIMITS["join_over_body_db"],
+               f"gapless join, {label}: {row['length_bad']} of {row['n']} with a wrong length, error at the join "
+               f"{row['join']:.1f} dB against {row['body']:.1f} dB overall ({over:+.1f} dB)")
 
 print("\nSpeed (times real time on one core, processor time):")
 for label, rows in speed.items():
