@@ -289,10 +289,18 @@ HTTP/3 (the `http3` feature, on by default) is used with a server that
 offers it (`Alt-Svc`) once one request off to the side has been answered
 over it; until then, and with every other server, HTTP/2 or 1.1. A
 request over it that goes unanswered for 4 s is made again the other
-way, and the server is left alone for five minutes. All of it is found
-out afresh when the network changes: some let no UDP through. A
-connection is not carried from one network to the next; it is made
-anew.
+way, and the server is left alone for five minutes.
+
+A connection over HTTP/3 goes on when the network changes: it belongs
+to no address of the device's, so what was being fetched carries on
+from the new one with no new handshake and no new request. On
+`Net::set_network` each such server is asked at once, which shows it
+the new address without waiting for the next fetch; one that does not
+answer in 3 s is dropped to HTTP/2 (some networks let no UDP through).
+The server has to allow it, as most do. The socket is the HTTP
+library's and is bound to no interface; that the system then sends from
+the new interface has been checked with a relay that changes the
+address the server sees, and not with a real change of network.
 
 Not done: qualities made on request are not kept in the cache.
 

@@ -272,8 +272,9 @@ python3 tools/http3-check/check.py LIBRUSTYAMP.SO FILE1 FILE2 FILE3    # in the 
 
 Needs caddy. Serves the files over HTTPS on this machine and checks, by
 the server's own log, that fetches move to HTTP/3; that a server which
-offers it and has not got it costs nothing; and that fetches go back
-when it stops getting through.
+offers it and has not got it costs nothing; that a fetch under way goes
+on, on the connection it had, when the address the server sees it at
+changes; and that fetches go back when it stops getting through.
 
 ### 10. Other systems
 

@@ -158,6 +158,9 @@ struct Inner {
     /// By server ("host:port"): see [`Quic`].
     #[cfg(feature = "http3")]
     quic: Mutex<std::collections::HashMap<String, Quic>>,
+    /// By server: a request it answered over HTTP/3, to ask again.
+    #[cfg(feature = "http3")]
+    pub(crate) quic_asked: Mutex<std::collections::HashMap<String, Request>>,
     offline: AtomicBool,
     metered: AtomicBool,
     /// Bytes fetched over the network in use that are not yet in `networks`.
@@ -212,6 +215,8 @@ impl Net {
             networks: Mutex::new(remembered),
             #[cfg(feature = "http3")]
             quic: Mutex::new(std::collections::HashMap::new()),
+            #[cfg(feature = "http3")]
+            quic_asked: Mutex::new(std::collections::HashMap::new()),
             offline: AtomicBool::new(false),
             metered: AtomicBool::new(false),
             uncounted: AtomicU64::new(0),
@@ -309,16 +314,15 @@ impl Net {
                 let remembered = network.id.as_ref().and_then(|id| networks.known.get(id)).and_then(|known| known.1);
                 self.0.meter.reset(network.told_bits_per_second.or(remembered));
             }
-            if !same {
-                // Whether HTTP/3 gets through is a matter of the network.
-                #[cfg(feature = "http3")]
-                self.0.quic.lock().unwrap_or_else(|p| p.into_inner()).clear();
-            }
             networks.now = network.clone();
             (self.0.offline.swap(!network.online, Ordering::AcqRel), same)
         };
         self.0.metered.store(network.metered, Ordering::Release);
         if network.online && (was_offline || !same) {
+            // Connections over HTTP/3 are carried over to the new
+            // network, and looked at to see that they came through.
+            #[cfg(feature = "http3")]
+            fetch::quic::moved(self);
             self.0.online_again.notify_waiters();
             self.nudge();
             self.turns_changed();
@@ -329,6 +333,17 @@ impl Net {
     #[cfg(feature = "http3")]
     pub(crate) fn quic(&self, server: &str) -> Option<Quic> {
         self.0.quic.lock().unwrap_or_else(|p| p.into_inner()).get(server).copied()
+    }
+
+    /// Every server and what is known of it.
+    #[cfg(feature = "http3")]
+    pub(crate) fn quic_all(&self) -> Vec<(String, Quic)> {
+        self.0.quic.lock().unwrap_or_else(|p| p.into_inner()).iter().map(|(k, v)| (k.clone(), *v)).collect()
+    }
+
+    #[cfg(feature = "http3")]
+    pub(crate) fn forget_quic(&self, server: &str) {
+        self.0.quic.lock().unwrap_or_else(|p| p.into_inner()).remove(server);
     }
 
     #[cfg(feature = "http3")]

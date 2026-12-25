@@ -381,14 +381,50 @@ async fn begin(
 /// only when that is answered do fetches go that way. One that stops
 /// answering is left alone for a while, and everything is found out
 /// afresh on another network: some let no UDP through.
+///
+/// A connection over HTTP/3 belongs to no address of the device's: when
+/// the network changes it goes on from the new address, with no new
+/// handshake, and what was being fetched carries on. So a server that
+/// answered over it is still counted on after a change; it is asked at
+/// once, which also shows the server the new address without waiting
+/// for the next fetch, and if no answer comes it is dropped.
 #[cfg(feature = "http3")]
-mod quic {
+pub(crate) mod quic {
     use super::*;
     use crate::net::Quic;
 
     pub const AGAIN_AFTER: Duration = Duration::from_secs(300);
     pub const ANSWER_WITHIN: Duration = Duration::from_secs(4);
     const PROOF_WITHIN: Duration = Duration::from_secs(5);
+    const MOVED_WITHIN: Duration = Duration::from_secs(3);
+
+    async fn answers(net: &Net, request: &Request, within: Duration) -> bool {
+        let mut ask = net.client().head(&request.url).version(reqwest::Version::HTTP_3);
+        for (name, value) in &request.headers {
+            ask = ask.header(name.as_str(), value.as_str());
+        }
+        // Any answer at all shows that it gets through.
+        matches!(timeout(within, ask.send()).await, Ok(Ok(_)))
+    }
+
+    /// The network changed, or came back.
+    pub(crate) fn moved(net: &Net) {
+        for (server, state) in net.quic_all() {
+            if state != Quic::Works {
+                // What did not get through before may now.
+                net.forget_quic(&server);
+                continue;
+            }
+            let asked = net.0.quic_asked.lock().unwrap_or_else(|p| p.into_inner()).get(&server).cloned();
+            let Some(request) = asked else { continue };
+            let net = net.clone();
+            net.clone().handle().spawn(async move {
+                if !answers(&net, &request, MOVED_WITHIN).await && net.quic(&server) == Some(Quic::Works) {
+                    net.set_quic(&server, Quic::Failed(Instant::now() + AGAIN_AFTER));
+                }
+            });
+        }
+    }
 
     /// "host:port" of an https address.
     pub fn server_of(url: &str) -> Option<String> {
@@ -420,14 +456,11 @@ mod quic {
         net.set_quic(server, Quic::Trying);
         let (net, request, server) = (net.clone(), request.clone(), server.to_string());
         net.clone().handle().spawn(async move {
-            let mut ask = net.client().head(&request.url).version(reqwest::Version::HTTP_3);
-            for (name, value) in &request.headers {
-                ask = ask.header(name.as_str(), value.as_str());
-            }
-            // Any answer at all shows that it gets through.
-            let state = match timeout(PROOF_WITHIN, ask.send()).await {
-                Ok(Ok(_)) => Quic::Works,
-                _ => Quic::Failed(Instant::now() + AGAIN_AFTER),
+            let state = if answers(&net, &request, PROOF_WITHIN).await {
+                net.0.quic_asked.lock().unwrap_or_else(|p| p.into_inner()).insert(server.clone(), request);
+                Quic::Works
+            } else {
+                Quic::Failed(Instant::now() + AGAIN_AFTER)
             };
             net.set_quic(&server, state);
         });
