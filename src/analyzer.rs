@@ -12,6 +12,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
+use crate::error::{Error, ErrorKind};
 use crate::cache::{keep, stored, TrackAnalysis};
 use crate::decode::analyze_source;
 use crate::player::Opener;
@@ -48,9 +49,11 @@ pub enum AnalyzerEvent {
         /// The result was in the cache: nothing was decoded.
         from_cache: bool,
     },
+    /// Nothing was learnt about the track. With `error.kind` of
+    /// [`ErrorKind::Io`] it is worth asking again later.
     Failed {
         id: u64,
-        message: String,
+        error: Error,
     },
 }
 
@@ -258,9 +261,9 @@ fn work(shared: &Shared, rate: u32, cache: Option<&Namespace>, events: &Sender<A
                     s.stats.from_cache += u64::from(from_cache);
                     Some(AnalyzerEvent::Done { id: job.id, analysis: Arc::new(analysis), from_cache })
                 }
-                Outcome::Failed(message) => {
+                Outcome::Failed(error) => {
                     s.stats.failed += 1;
-                    Some(AnalyzerEvent::Failed { id: job.id, message })
+                    Some(AnalyzerEvent::Failed { id: job.id, error })
                 }
             }
         });
@@ -274,7 +277,7 @@ fn work(shared: &Shared, rate: u32, cache: Option<&Namespace>, events: &Sender<A
 
 enum Outcome {
     Done(TrackAnalysis, bool),
-    Failed(String),
+    Failed(Error),
     Stopped,
 }
 
@@ -285,7 +288,7 @@ fn analyse(shared: &Shared, rate: u32, cache: Option<&Namespace>, job: &Analysis
     }
     let mut source = match (job.open)(rate) {
         Ok(source) => source,
-        Err(message) => return Outcome::Failed(message),
+        Err(error) => return Outcome::Failed(error),
     };
     // Asked before every block: wait while held, stop when told to.
     let mut keep_going = || {
@@ -303,11 +306,16 @@ fn analyse(shared: &Shared, rate: u32, cache: Option<&Namespace>, job: &Analysis
         analyze_source(source.as_mut(), rate, &mut keep_going)
     }));
     match result {
+        // Data that stopped coming is not the track's end: what was
+        // measured is of part of it, and is neither used nor kept.
+        Ok(Some(_)) if source.trouble().cut_short.as_ref().is_some_and(|e| e.kind == ErrorKind::Io) => {
+            Outcome::Failed(source.trouble().cut_short.unwrap_or_else(|| "the data stopped coming".into()))
+        }
         Ok(Some((profile, edges))) => {
             let fresh = TrackAnalysis { profile, edges };
             Outcome::Done(place.map_or_else(|| fresh.clone(), |(cache, key)| keep(cache, key, fresh.clone())), false)
         }
         Ok(None) => Outcome::Stopped,
-        Err(_) => Outcome::Failed("the analysis failed".into()),
+        Err(_) => Outcome::Failed(Error::new(ErrorKind::Damaged, "the analysis failed on this file")),
     }
 }

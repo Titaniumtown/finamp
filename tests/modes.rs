@@ -15,8 +15,8 @@ use rustyamp::source::PcmSource;
 use rustyamp::CHANNELS;
 
 const RATE: u32 = 48_000;
-/// The limiter looks this far ahead, so everything comes out this late.
-const DELAY: usize = 240;
+/// The limiter looks ahead, but its leading silence is not passed on: nothing is late.
+const DELAY: usize = 0;
 
 /// What a track holds at `frame`: a count, so that any frame lost, repeated
 /// or out of place shows.
@@ -98,7 +98,7 @@ fn play_out_from(player: &Player, out: &ManualPull, delay: usize) -> (Vec<f32>, 
             match event {
                 PlayerEvent::JoinPlanned { plan, .. } => overlaps.push(plan.overlap),
                 PlayerEvent::QueueEnded => ended = true,
-                PlayerEvent::TrackError { message, .. } => panic!("{message}"),
+                PlayerEvent::TrackError { error, .. } => panic!("{error}"),
                 _ => {}
             }
         }

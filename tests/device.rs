@@ -16,8 +16,8 @@ use rustyamp::CHANNELS;
 
 const RATE: u32 = 48_000;
 const PATIENCE: Duration = Duration::from_secs(5);
-/// The limiter holds audio back by this much at 48 kHz.
-const DELAY: usize = 240;
+/// The limiter looks ahead, but its leading silence is not passed on: nothing is late.
+const DELAY: usize = 0;
 
 /// A 48 kHz WAV file whose left channel counts frames and whose right
 /// channel holds `mark`.

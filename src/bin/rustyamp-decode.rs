@@ -65,6 +65,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let Some(block) = track.next_block() else { break };
                 write(block, &mut frames)?;
             }
+            let trouble = track.trouble();
+            if trouble.gaps > 0 {
+                eprintln!("trouble: {} damaged stretches decoded as silence", trouble.gaps);
+            }
+            if let Some(why) = trouble.cut_short {
+                eprintln!("trouble: {why} ({:?})", why.kind);
+            }
             (info.rate, info.frames)
         }
         Some(rate) => {

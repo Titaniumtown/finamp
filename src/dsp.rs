@@ -225,6 +225,10 @@ pub struct Limiter {
     passing: bool,
     /// Room for one look-ahead of samples, for the quick path.
     spare: Vec<f32>,
+    /// The largest sample among those still on their way out, and for how
+    /// many more frames it is.
+    held: f32,
+    hold: usize,
 }
 
 impl Limiter {
@@ -243,6 +247,8 @@ impl Limiter {
             min_gain: 1.0,
             passing: false,
             spare: vec![0.0; lookahead.max(1) * CHANNELS],
+            held: 0.0,
+            hold: 0,
         }
     }
 
@@ -305,6 +311,9 @@ impl Limiter {
         self.widx = 0;
         buf.copy_within(..n - held, held);
         buf[..held].copy_from_slice(&self.spare);
+        // Nothing waiting needs holding down.
+        self.held = 0.0;
+        self.hold = 0;
     }
 
     /// The limiter proper, a frame at a time.
@@ -312,7 +321,20 @@ impl Limiter {
         for frame in buf.chunks_exact_mut(CHANNELS) {
             let peak = frame.iter().fold(0.0f32, |m, s| m.max(s.abs()));
             let ceiling = if self.passing { 1.0 } else { self.ceiling };
-            let want = if peak > ceiling { ceiling / peak } else { 1.0 };
+            // The gain goes by the largest sample that has come in and not
+            // yet gone out, not by the one coming in now: a peak must be
+            // held down until it has left, however brief it was.
+            if peak >= self.held {
+                self.held = peak;
+                self.hold = self.lookahead;
+            } else if self.hold == 0 {
+                // The largest has left. What is the largest still waiting?
+                self.held = peak.max(crate::kernels::peak(&self.delay));
+                self.hold = self.lookahead;
+            } else {
+                self.hold -= 1;
+            }
+            let want = if self.held > ceiling { ceiling / self.held } else { 1.0 };
             let want = f64::from(want);
             let coeff = if want < self.gain { self.attack } else { self.release };
             self.gain += (want - self.gain) * f64::from(coeff);
@@ -331,7 +353,7 @@ impl Limiter {
                 *s = if self.gain == 1.0 && self.passing {
                     delayed
                 } else {
-                    (delayed * gain).clamp(-self.ceiling, self.ceiling)
+                    (delayed * gain).clamp(-ceiling, ceiling)
                 };
             }
             self.widx = (self.widx + 1) % self.lookahead;
@@ -438,6 +460,59 @@ mod tests {
     }
 
     #[test]
+    fn a_brief_peak_is_held_down_until_it_has_left() {
+        // One sample a hair over full scale in otherwise loud music, the
+        // kind a change of sample rate makes. The gain must not let go
+        // while the peak is still inside the look-ahead; it used to, and
+        // the peak came out as it went in.
+        for (passing, limit) in [(true, 1.0f32), (false, db_to_lin(-0.3))] {
+            for over in [1.0001f32, 1.001, 1.05, 1.7] {
+                let mut limiter = Limiter::new(48_000);
+                limiter.set_passing(passing);
+                let mut audio = sine(997.0, 48_000, 1.0, 0.9);
+                for at in [9_001usize, 9_600, 30_000, 30_002, 30_700] {
+                    audio[at] = over;
+                    audio[at + 7] = -over;
+                }
+                for block in audio.chunks_mut(1024 * CHANNELS) {
+                    limiter.process(block);
+                }
+                let loudest = audio.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+                assert!(loudest <= limit, "a peak of {over} came out as {loudest} (passing {passing})");
+            }
+        }
+    }
+
+    #[test]
+    fn while_the_gain_recovers_loud_samples_are_turned_down_not_cut_off() {
+        // With nothing else playing, samples up to full scale are the
+        // track's own. After a peak they come out a little quieter while
+        // the gain recovers; they are not cut off flat at a lower ceiling.
+        let mut limiter = Limiter::new(48_000);
+        limiter.set_passing(true);
+        let mut audio = sine(997.0, 48_000, 0.5, 0.995);
+        audio[20_000] = 1.02;
+        let before = audio.clone();
+        for block in audio.chunks_mut(1024 * CHANNELS) {
+            limiter.process(block);
+        }
+        let delay = limiter.latency() * CHANNELS;
+        let mut worst = 0.0f32;
+        for (out, input) in audio[delay..].iter().zip(&before).filter(|(_, i)| i.abs() > 0.5) {
+            let gain = out / input;
+            assert!(gain <= 1.0 && gain > 0.97, "gain {gain} on a sample of {input}");
+            worst = worst.max(1.0 - gain);
+        }
+        assert!(worst > 0.01, "the peak was not turned down");
+        // A cut-off wave would show as neighbouring samples treated very
+        // differently; a gain moves slowly.
+        let gains: Vec<f32> =
+            audio[delay..].iter().zip(&before).step_by(2).filter(|(_, i)| i.abs() > 0.5).map(|(o, i)| o / i).collect();
+        let jump = gains.windows(2).fold(0.0f32, |m, w| m.max((w[1] - w[0]).abs()));
+        assert!(jump < 0.01, "the gain jumped by {jump} between samples");
+    }
+
+    #[test]
     fn the_quick_path_changes_nothing() {
         // Music with a loud stretch now and then, in blocks of all sizes,
         // through the limiter as it is and through one made to take every
@@ -483,7 +558,9 @@ mod tests {
                     slow.process_each(&mut b[range]);
                     at += n;
                 }
-                assert!(took_quick > k / 5, "the quick path was taken {took_quick} times in {k}");
+                // A peak now takes the gain all the way down, and it is a second or
+                // two before it is back; still, a fair share must be quick.
+                assert!(took_quick > k / 12, "the quick path was taken {took_quick} times in {k}");
                 assert!(
                     a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()),
                     "passing {passing}, {rate} Hz: first difference at sample {:?}",

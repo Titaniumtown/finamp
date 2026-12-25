@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use rtrb::{Consumer, Producer, RingBuffer};
 
+use crate::error::{Error, ErrorKind, Trouble};
 use crate::source::PcmSource;
 use crate::CHANNELS;
 
@@ -48,6 +49,9 @@ struct Shared {
     /// The source has given its last frame and all of it is in the buffer.
     ended: AtomicBool,
     failed: AtomicBool,
+    /// The source ended before its end; why is in `error`. Unlike
+    /// `failed`, what was decoded is still played and a seek may mend it.
+    cut_short: AtomicBool,
     /// Counts seek requests; `seek_to` is the latest target.
     seek_gen: AtomicU64,
     seek_to: AtomicU64,
@@ -61,10 +65,19 @@ struct Shared {
     bursts: AtomicU64,
     /// The worker is asleep.
     parked: AtomicBool,
-    error: Mutex<Option<String>>,
+    error: Mutex<Option<Error>>,
+    /// Stretches of damage the source has played as silence.
+    gaps: AtomicU64,
 }
 
 impl Shared {
+    fn said(&self) -> Option<Error> {
+        if !self.failed.load(Ordering::Acquire) && !self.cut_short.load(Ordering::Acquire) {
+            return None;
+        }
+        self.error.lock().ok().and_then(|e| e.clone())
+    }
+
     fn announce(&self) {
         let _held = self.gate.lock();
         self.more.notify_all();
@@ -102,7 +115,7 @@ impl DecodeAhead {
     /// `rate` is the rate the source plays at, to size the buffer.
     pub fn start<F>(rate: u32, options: AheadOptions, open: F) -> Self
     where
-        F: FnOnce() -> Result<Box<dyn PcmSource>, String> + Send + 'static,
+        F: FnOnce() -> Result<Box<dyn PcmSource>, Error> + Send + 'static,
     {
         let (capacity, refill_below) = sizes(rate, &options);
         let (tx, rx) = RingBuffer::<f32>::new(capacity);
@@ -110,6 +123,7 @@ impl DecodeAhead {
             stop: AtomicBool::new(false),
             ended: AtomicBool::new(false),
             failed: AtomicBool::new(false),
+            cut_short: AtomicBool::new(false),
             seek_gen: AtomicU64::new(0),
             seek_to: AtomicU64::new(0),
             ack_gen: AtomicU64::new(0),
@@ -119,6 +133,7 @@ impl DecodeAhead {
             bursts: AtomicU64::new(0),
             parked: AtomicBool::new(false),
             error: Mutex::new(None),
+            gaps: AtomicU64::new(0),
         });
         let for_worker = shared.clone();
         let handle = thread::Builder::new()
@@ -143,12 +158,14 @@ impl DecodeAhead {
         Self::start(rate, options, move || Ok(source))
     }
 
+    /// Stretches of damaged audio the source has played as silence.
+    pub fn gaps(&self) -> u64 {
+        self.shared.gaps.load(Ordering::Relaxed)
+    }
+
     /// Why the source could not be opened or continued, if that happened.
-    pub fn error(&self) -> Option<String> {
-        if !self.shared.failed.load(Ordering::Acquire) {
-            return None;
-        }
-        self.shared.error.lock().ok().and_then(|e| e.clone())
+    pub fn error(&self) -> Option<Error> {
+        self.shared.said()
     }
 
     /// A handle for asking about failures after the source has been
@@ -198,12 +215,14 @@ pub struct AheadProbe {
 }
 
 impl AheadProbe {
+    /// Stretches of damaged audio the source has played as silence.
+    pub fn gaps(&self) -> u64 {
+        self.shared.gaps.load(Ordering::Relaxed)
+    }
+
     /// Why the source could not be opened or continued, if that happened.
-    pub fn error(&self) -> Option<String> {
-        if !self.shared.failed.load(Ordering::Acquire) {
-            return None;
-        }
-        self.shared.error.lock().ok().and_then(|e| e.clone())
+    pub fn error(&self) -> Option<Error> {
+        self.shared.said()
     }
 
     /// How many times the worker has woken to refill the buffer.
@@ -248,6 +267,11 @@ impl PcmSource for DecodeAhead {
         let frames = done / CHANNELS;
         self.pos += frames as u64;
         frames
+    }
+
+    fn trouble(&self) -> Trouble {
+        let cut_short = if self.shared.cut_short.load(Ordering::Acquire) { self.shared.said() } else { None };
+        Trouble { gaps: self.shared.gaps.load(Ordering::Relaxed), cut_short }
     }
 
     fn seek(&mut self, frame: u64) -> bool {
@@ -309,11 +333,11 @@ impl Drop for DecodeAhead {
 
 fn work<F>(mut tx: Producer<f32>, shared: Arc<Shared>, open: F, start_when_free: usize)
 where
-    F: FnOnce() -> Result<Box<dyn PcmSource>, String>,
+    F: FnOnce() -> Result<Box<dyn PcmSource>, Error>,
 {
-    let fail = |message: String| {
+    let fail = |error: Error| {
         if let Ok(mut slot) = shared.error.lock() {
-            *slot = Some(message);
+            *slot = Some(error);
         }
         shared.failed.store(true, Ordering::Release);
         shared.ended.store(true, Ordering::Release);
@@ -346,6 +370,7 @@ where
         if gen != seen_gen {
             seen_gen = gen;
             let to = shared.seek_to.load(Ordering::Acquire);
+            shared.cut_short.store(false, Ordering::Release);
             at_end = !source.seek(to);
             shared.ended.store(false, Ordering::Release);
             shared.boundary.store(pushed, Ordering::Release);
@@ -353,7 +378,7 @@ where
             filling = true;
             shared.announce();
             if at_end {
-                fail("the source cannot seek".into());
+                fail(Error::new(ErrorKind::CannotSeek, "the track cannot be moved about in"));
             }
             continue;
         }
@@ -377,6 +402,15 @@ where
         pushed += (got * CHANNELS) as u64;
         if got < want {
             at_end = true;
+            // An end that came too soon is said, not passed over.
+            let trouble = source.trouble();
+            shared.gaps.store(trouble.gaps, Ordering::Relaxed);
+            if let Some(error) = trouble.cut_short {
+                if let Ok(mut slot) = shared.error.lock() {
+                    *slot = Some(error);
+                }
+                shared.cut_short.store(true, Ordering::Release);
+            }
             shared.ended.store(true, Ordering::Release);
         }
         shared.announce();
@@ -532,7 +566,7 @@ mod tests {
     fn a_source_that_fails_to_open_ends_at_once() {
         let mut source = DecodeAhead::start(48_000, AheadOptions::default(), || Err("no such file".into()));
         assert_eq!(source.read(&mut [0.0; 64]), 0);
-        assert_eq!(source.error().as_deref(), Some("no such file"));
+        assert_eq!(source.error().map(|e| e.message).as_deref(), Some("no such file"));
         assert!(!source.seek(10));
     }
 

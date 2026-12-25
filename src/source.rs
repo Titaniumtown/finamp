@@ -1,5 +1,6 @@
 //! The audio source interface every deck reads from.
 
+use crate::error::Trouble;
 use crate::CHANNELS;
 
 /// A stream of interleaved stereo audio at the engine's output rate.
@@ -18,6 +19,13 @@ pub trait PcmSource: Send {
     /// be decoded or fetched. `None` when reading never waits.
     fn buffered(&self) -> Option<u64> {
         None
+    }
+
+    /// What has gone wrong while reading, so far: damage played as
+    /// silence, and why the source ended early if it did. A source that
+    /// wraps another passes on what that one says.
+    fn trouble(&self) -> Trouble {
+        Trouble::default()
     }
 
     /// Discards `frames` frames. Sources that can seek should override this.
@@ -66,5 +74,9 @@ impl PcmSource for Scaled {
 
     fn buffered(&self) -> Option<u64> {
         self.inner.buffered()
+    }
+
+    fn trouble(&self) -> Trouble {
+        self.inner.trouble()
     }
 }

@@ -17,6 +17,7 @@ use crate::ahead::{AheadOptions, AheadProbe, DecodeAhead};
 use crate::cache::TrackAnalysis;
 use crate::decode::FileSource;
 use crate::dsp::Limiter;
+use crate::error::{Error, ErrorKind};
 use crate::fades::{plan_join, FadeSettings, JoinTrack};
 use crate::leveling::{LevelFacts, LevelMode, Leveling};
 use crate::output::{self, Feed, Output, OutputChange, OutputStats, SharedDrain};
@@ -40,7 +41,7 @@ const START_WITH_SECS: f32 = 0.25;
 const REPORT_HOLD_AFTER: Duration = Duration::from_millis(250);
 
 /// Opens a track as a source at the given sample rate.
-pub type Opener = Arc<dyn Fn(u32) -> Result<Box<dyn PcmSource>, String> + Send + Sync>;
+pub type Opener = Arc<dyn Fn(u32) -> Result<Box<dyn PcmSource>, Error> + Send + Sync>;
 
 /// One entry in the play queue.
 #[derive(Clone)]
@@ -63,7 +64,7 @@ impl QueueItem {
     pub fn file(id: u64, path: impl Into<PathBuf>) -> Self {
         let path: PathBuf = path.into();
         let open: Opener = Arc::new(move |rate| {
-            let source = FileSource::open(&path, rate).map_err(|e| format!("{}: {e}", path.display()))?;
+            let source = FileSource::open(&path, rate).map_err(|e| Error::from(e).about(path.display()))?;
             Ok(Box::new(source) as Box<dyn PcmSource>)
         });
         Self { id, open, analysis: None, tag: TrackTag::default(), level: LevelFacts::default() }
@@ -120,8 +121,13 @@ pub enum PlayerEvent {
     /// The track became the one to show as playing.
     NowPlaying { id: u64, index: usize },
     Ended { id: u64, index: usize },
-    /// The track could not be opened, or broke off part-way.
-    TrackError { id: u64, index: usize, message: String },
+    /// The track could not be opened, or broke off part-way. Playback
+    /// goes on with the next one. `error.kind` says which: a missing
+    /// file, a read that failed, a format that is not played, damage.
+    TrackError { id: u64, index: usize, error: Error },
+    /// The track played to its end, with this many stretches of damaged
+    /// audio played as silence.
+    TrackDamaged { id: u64, index: usize, gaps: u64 },
     /// Playback is waiting for a track's data, or has stopped waiting.
     Buffering { waiting: bool },
     /// Nothing is left to play.
@@ -217,7 +223,7 @@ pub struct Player {
 
 impl Player {
     /// Starts the engine on `output`.
-    pub fn new(output: Box<dyn Output>, options: PlayerOptions) -> Result<Self, String> {
+    pub fn new(output: Box<dyn Output>, options: PlayerOptions) -> Result<Self, Error> {
         let status = Arc::new(Status {
             commands: Mutex::new(VecDeque::new()),
             markers: Mutex::new(Vec::new()),
@@ -243,11 +249,11 @@ impl Player {
                     engine.run();
                 }
                 Err(e) => {
-                    let _ = ready_tx.send(Err(e));
+                    let _ = ready_tx.send(Err(Error::new(ErrorKind::Output, e)));
                 }
             })
-            .map_err(|e| e.to_string())?;
-        ready_rx.recv().map_err(|_| "the engine thread ended early".to_string())??;
+            .map_err(|e| Error::new(ErrorKind::Other, e.to_string()))?;
+        ready_rx.recv().map_err(|_| Error::new(ErrorKind::Other, "the engine thread ended early"))??;
         Ok(Self { status, engine: handle.thread().clone(), thread: Some(handle), events })
     }
 
@@ -444,6 +450,11 @@ struct Engine {
     cut_fed: u64,
     /// The output is gone and has been reported so.
     output_lost: bool,
+    /// Frames of silence a fresh limiter still has to give before audio.
+    lead: usize,
+    /// Frames the limiter still holds of the last track of the queue, to
+    /// be played out before the queue is said to have ended.
+    tail: usize,
     held_since: Option<Instant>,
     hold_reported: bool,
     idle: bool,
@@ -491,6 +502,8 @@ impl Engine {
             starting: true,
             cut_fed: 0,
             output_lost: false,
+            lead: 0,
+            tail: 0,
             held_since: None,
             hold_reported: false,
             idle: true,
@@ -556,7 +569,10 @@ impl Engine {
     fn cut(&mut self) {
         // The output fades out by itself before it drops what it holds.
         self.mixer.drop_cut_tail();
-        self.feed.flush();
+        // From the middle of a track the audio fades in; a track's own
+        // start is played as it is.
+        let part_way = self.mixer.shown_position().is_some_and(|(_, frame)| frame > 0);
+        self.feed.flush_into(part_way);
         self.cut_fed = self.feed.fed_frames();
         // Notes about audio that will not be heard now are of no use, and
         // where playback goes on from is known at once.
@@ -567,6 +583,8 @@ impl Engine {
         self.feed.set_pending(true);
         self.limiter = Limiter::new(self.rate);
         self.limiter.enabled = self.options.limiter;
+        self.lead = self.limiter.latency();
+        self.tail = 0;
         self.starting = true;
         self.release_hold();
         self.mark();
@@ -786,7 +804,7 @@ impl Engine {
     fn heard(&self) -> Option<(usize, u64, u64)> {
         let shared = self.feed.shared();
         let taken = shared.taken_frames().saturating_sub(shared.latency_frames()).max(self.cut_fed);
-        let fed = self.feed.fed_frames() + self.limiter.latency() as u64;
+        let fed = self.feed.fed_frames() + self.limiter_holds();
         let ahead = fed.saturating_sub(taken);
         let markers = self.status.markers.lock().ok()?;
         let mut live = markers.iter().filter(|m| m.fed >= self.cut_fed);
@@ -806,6 +824,12 @@ impl Engine {
         }
     }
 
+    /// How many frames the limiter is holding: what is fed to it comes
+    /// out this much later.
+    fn limiter_holds(&self) -> u64 {
+        (self.limiter.latency() - self.lead.min(self.limiter.latency())) as u64
+    }
+
     fn shown_index(&self) -> Option<usize> {
         self.mixer.shown_position().and_then(|(id, _)| self.index_of(id))
     }
@@ -815,7 +839,7 @@ impl Engine {
     fn mark(&mut self) {
         let Some((mixer_id, frame)) = self.mixer.shown_position() else { return };
         let Some(index) = self.index_of(mixer_id) else { return };
-        let fed = self.feed.fed_frames() + self.limiter.latency() as u64;
+        let fed = self.feed.fed_frames() + self.limiter_holds();
         let Ok(mut markers) = self.status.markers.lock() else { return };
         if let Some(last) = markers.last() {
             if last.moving
@@ -855,8 +879,11 @@ impl Engine {
                     self.retire_counts();
                     let (id, index) = (note.id, note.index);
                     let lined = self.current.iter().chain(self.next.iter()).find(|l| l.deck == deck);
-                    if let Some(message) = lined.and_then(|l| l.probe.error()) {
-                        self.emit(PlayerEvent::TrackError { id, index, message });
+                    let gaps = lined.map_or(0, |l| l.probe.gaps());
+                    if let Some(error) = lined.and_then(|l| l.probe.error()) {
+                        self.emit(PlayerEvent::TrackError { id, index, error });
+                    } else if gaps > 0 {
+                        self.emit(PlayerEvent::TrackDamaged { id, index, gaps });
                     }
                     self.emit(PlayerEvent::Ended { id, index });
                     if note.queue == self.generation {
@@ -888,17 +915,12 @@ impl Engine {
                         self.start(after, 0);
                         continue;
                     }
-                    self.idle = true;
-                    self.feed.set_finished(true);
-                    // The position stops where the last track ended.
-                    let fed = self.feed.fed_frames() + self.limiter.latency() as u64;
-                    if let Ok(mut markers) = self.status.markers.lock() {
-                        if let Some(last) = markers.last().copied().filter(|m| m.moving) {
-                            let frame = last.frame + fed.saturating_sub(last.fed);
-                            markers.push(Marker { fed, frame, moving: false, ..last });
-                        }
+                    // The limiter still holds the last few milliseconds
+                    // of the last track: those are played out first.
+                    self.tail = self.limiter_holds() as usize;
+                    if self.tail == 0 {
+                        self.finish_queue();
                     }
-                    self.emit(PlayerEvent::QueueEnded);
                 }
             }
         }
@@ -910,6 +932,21 @@ impl Engine {
         self.decks.retain(|d| Some(d.deck) == current || Some(d.deck) == next);
     }
 
+    /// Everything has been played out: says so and goes idle.
+    fn finish_queue(&mut self) {
+        self.idle = true;
+        self.feed.set_finished(true);
+        // The position stops where the last track ended.
+        let fed = self.feed.fed_frames();
+        if let Ok(mut markers) = self.status.markers.lock() {
+            if let Some(last) = markers.last().copied().filter(|m| m.moving) {
+                let frame = last.frame + fed.saturating_sub(last.fed);
+                markers.push(Marker { fed, frame, moving: false, ..last });
+            }
+        }
+        self.emit(PlayerEvent::QueueEnded);
+    }
+
     /// Renders until the output buffer is full, the queue runs out, or a
     /// track's data is not there yet. Returns how long to sleep.
     fn render(&mut self) -> Duration {
@@ -919,6 +956,23 @@ impl Engine {
             // keep this loop going for the whole queue: commands come first.
             if self.status.commands.lock().is_ok_and(|q| !q.is_empty()) {
                 return Duration::ZERO;
+            }
+            if self.tail > 0 {
+                if self.current.is_some() {
+                    // Something to play turned up meanwhile.
+                    self.tail = 0;
+                    continue;
+                }
+                let n = self.tail.min(BLOCK_FRAMES);
+                let silence = &mut self.block[..n * CHANNELS];
+                silence.fill(0.0);
+                self.limiter.process(silence);
+                self.feed.push(&self.block[..n * CHANNELS]);
+                self.tail -= n;
+                if self.tail == 0 {
+                    self.finish_queue();
+                }
+                continue;
             }
             // A track that is behind: wait for it instead of stalling the
             // whole engine inside a read.
@@ -967,7 +1021,12 @@ impl Engine {
                 self.mixer.render(&mut self.block[filled * CHANNELS..]);
             }
             self.limiter.process(&mut self.block);
-            self.feed.push(&self.block);
+            // A limiter just started gives silence for the length of its
+            // look-ahead before the audio. That is not passed on: it
+            // would put the start off, and take up the fade-in.
+            let skip = self.lead.min(BLOCK_FRAMES);
+            self.lead -= skip;
+            self.feed.push(&self.block[skip * CHANNELS..]);
             if self.starting {
                 self.starting = false;
                 self.feed.set_pending(false);

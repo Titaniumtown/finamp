@@ -8,6 +8,7 @@ pub mod cache;
 pub mod decode;
 #[cfg(feature = "device")]
 pub mod device;
+pub mod error;
 pub mod dsp;
 pub mod fades;
 pub mod kernels;

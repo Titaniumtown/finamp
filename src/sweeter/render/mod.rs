@@ -111,6 +111,10 @@ impl PcmSource for StretchedSource {
         self.inner.buffered()
     }
 
+    fn trouble(&self) -> crate::error::Trouble {
+        self.inner.trouble()
+    }
+
     fn read(&mut self, out: &mut [f32]) -> usize {
         let total = out.len() / CHANNELS;
         let mut done = 0usize;

@@ -13,8 +13,8 @@ use rustyamp::sweeter::policy::TrackTag;
 use rustyamp::CHANNELS;
 
 const RATE: u32 = 48_000;
-/// The limiter's look-ahead: the output is this many frames late.
-const DELAY: usize = 240;
+/// The limiter looks ahead, but its leading silence is not passed on: nothing is late.
+const DELAY: usize = 0;
 const PATIENCE: Duration = Duration::from_secs(5);
 
 /// A 16-bit stereo WAV file: the left channel counts frames from `base`
@@ -214,7 +214,7 @@ fn a_track_that_cannot_be_opened_is_reported_and_skipped() {
     assert!(gap <= 2048, "{gap} frames of silence");
     assert_eq!(audio[(DELAY + 20_000 + gap) * 2 + 1], 300.0 / 32768.0);
     let seen = events(&player);
-    assert!(seen.contains(&PlayerEvent::TrackError { id: 2, index: 1, message: "no such file".into() }));
+    assert!(seen.contains(&PlayerEvent::TrackError { id: 2, index: 1, error: "no such file".into() }));
     assert!(seen.contains(&PlayerEvent::QueueEnded));
 }
 

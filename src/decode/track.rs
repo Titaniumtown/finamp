@@ -18,6 +18,7 @@ use super::input::{ByteSource, Cursor, FileBytes, SharedBytes};
 use super::opus;
 use super::tags::Tags;
 use super::DecodeError;
+use crate::error::{Error, ErrorKind, Trouble};
 use crate::CHANNELS;
 
 /// What is known about a track once it is open.
@@ -94,6 +95,10 @@ pub struct TrackDecoder {
     /// A codec or container reader failed in a way it should not have;
     /// nothing more is asked of it.
     broken: bool,
+    /// Packets that would not decode and were played as silence.
+    gaps: u64,
+    /// Why the track ended before its end, if it did.
+    failure: Option<Error>,
 }
 
 /// Sample rates outside this range are taken for damage.
@@ -123,7 +128,11 @@ impl TrackDecoder {
         }
         symphonia::default::get_probe()
             .probe(&hint, stream, FormatOptions::default(), MetadataOptions::default())
-            .map_err(|e| DecodeError::Unsupported(e.to_string()))
+            .map_err(|e| match e {
+                // Bytes that could not be fetched say nothing about the format.
+                SymError::IoError(e) if e.kind() != std::io::ErrorKind::UnexpectedEof => DecodeError::Io(e),
+                e => DecodeError::Unsupported(e.to_string()),
+            })
     }
 
     fn open_inner(mut source: Box<dyn ByteSource>, extension: Option<&str>) -> Result<Self, DecodeError> {
@@ -246,6 +255,8 @@ impl TrackDecoder {
             landing: false,
             ended: false,
             broken: false,
+            gaps: 0,
+            failure: None,
         };
         // The first packet says where on the container's clock the audio
         // starts, which every later position is counted from.
@@ -289,9 +300,45 @@ impl TrackDecoder {
             Err(_) => {
                 self.block.clear();
                 self.broken = true;
+                self.failure = Some(Error::new(ErrorKind::Damaged, "the decoder failed on this file"));
                 false
             }
         }
+    }
+
+    /// What has gone wrong while decoding, so far.
+    pub fn trouble(&self) -> Trouble {
+        Trouble { gaps: self.gaps, cut_short: self.failure.clone() }
+    }
+
+    /// Notes that the track has stopped at `self.pos`, if that is short
+    /// of where the file said it would end. `why`: what the reader said.
+    fn note_early_end(&mut self, why: Option<&SymError>) {
+        let rate = u64::from(self.info.rate);
+        let short_by = match self.info.frames {
+            Some(total) if !self.length_guessed => total.saturating_sub(self.pos),
+            _ => 0,
+        };
+        let failed_read = match why {
+            Some(SymError::IoError(e)) => e.kind() != std::io::ErrorKind::UnexpectedEof,
+            _ => false,
+        };
+        // Lengths in files are often a little out; reading that fails is
+        // always worth saying.
+        if short_by <= rate && !failed_read {
+            return;
+        }
+        let at = self.pos as f64 / rate as f64;
+        let mut message = match self.info.frames {
+            Some(total) if short_by > 0 => {
+                format!("the track stops at {at:.1} s of {:.1} s", total as f64 / rate as f64)
+            }
+            _ => format!("the track stops at {at:.1} s"),
+        };
+        if let Some(e) = why {
+            message = format!("{message}: {e}");
+        }
+        self.failure = Some(Error::new(if failed_read { ErrorKind::Io } else { ErrorKind::Damaged }, message));
     }
 
     /// Continues from `frame`. The audio that follows is what decoding from
@@ -313,6 +360,8 @@ impl TrackDecoder {
     }
 
     fn seek_inner(&mut self, frame: u64) -> Result<(), DecodeError> {
+        // Reading that failed may work this time.
+        self.failure = None;
         let Some(first) = self.first else {
             return Ok(());
         };
@@ -434,11 +483,15 @@ impl TrackDecoder {
         loop {
             let packet = match self.format.next_packet() {
                 Ok(Some(p)) => p,
-                Ok(None) => return false,
+                Ok(None) => {
+                    self.note_early_end(None);
+                    return false;
+                }
                 Err(e) => {
                     if self.trace {
                         eprintln!("reader: {e}");
                     }
+                    self.note_early_end(Some(&e));
                     return false;
                 }
             };
@@ -535,6 +588,11 @@ impl TrackDecoder {
             },
         };
         if !decoded {
+            // Not counted in the run-up to a seek target, where a codec
+            // may rightly refuse its first packets.
+            if self.skip == 0 && !self.landing {
+                self.gaps += 1;
+            }
             // A damaged packet can claim any length; no real one is longer
             // than a couple of seconds.
             let longest = self.info.rate as usize * 2;

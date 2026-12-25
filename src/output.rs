@@ -26,6 +26,8 @@ pub(crate) struct Shared {
     /// many samples had been fed when the latest was made.
     flush_gen: AtomicU64,
     flush_boundary: AtomicU64,
+    /// Whether what follows the latest request to drop is to fade in.
+    fade_next_in: AtomicBool,
     /// Samples taken out so far, played or dropped.
     taken: AtomicU64,
     /// Frames of silence played because the buffer was empty.
@@ -62,6 +64,8 @@ pub struct Drain {
     dropping: bool,
     /// The buffer is running out and what is left is being faded away.
     drying: bool,
+    /// Whether what follows the drop in hand fades in.
+    fade_in_after_drop: bool,
     taken: u64,
 }
 
@@ -81,6 +85,7 @@ pub fn buffer(rate: u32, buffer_secs: f32, wake_below_secs: f32, engine: Thread)
         hold: AtomicBool::new(false),
         flush_gen: AtomicU64::new(0),
         flush_boundary: AtomicU64::new(0),
+        fade_next_in: AtomicBool::new(true),
         taken: AtomicU64::new(0),
         underrun_frames: AtomicU64::new(0),
         // Nothing to play yet: silence is no fault.
@@ -102,6 +107,7 @@ pub fn buffer(rate: u32, buffer_secs: f32, wake_below_secs: f32, engine: Thread)
         drop_until: 0,
         dropping: false,
         drying: false,
+        fade_in_after_drop: true,
         taken: 0,
     };
     (feed, drain)
@@ -149,6 +155,15 @@ impl Feed {
     /// Drops everything fed so far that has not been played yet. The output
     /// fades out over a few milliseconds first.
     pub fn flush(&mut self) {
+        self.flush_into(true);
+    }
+
+    /// Like [`Feed::flush`], saying how what is fed next should come in.
+    /// `fading`: faded in, as audio from the middle of a track must be.
+    /// Otherwise it is the start of a track, which is played as it is,
+    /// unless the output is paused or held at the time.
+    pub fn flush_into(&mut self, fading: bool) {
+        self.shared.fade_next_in.store(fading, Ordering::Release);
         self.shared.flush_boundary.store(self.fed, Ordering::Release);
         self.shared.flush_gen.fetch_add(1, Ordering::AcqRel);
     }
@@ -272,6 +287,12 @@ impl Drain {
             self.seen_flush = gen;
             self.drop_until = shared.flush_boundary.load(Ordering::Acquire);
             self.dropping = self.taken < self.drop_until;
+            self.fade_in_after_drop = shared.fade_next_in.load(Ordering::Acquire);
+            if !self.dropping && self.fade_in_after_drop {
+                // Nothing to fade out and drop first: what comes next
+                // starts from silence right away.
+                self.level = 0;
+            }
         }
         let silent = shared.paused.load(Ordering::Acquire) || shared.hold.load(Ordering::Acquire);
 
@@ -340,6 +361,10 @@ impl Drain {
             // What was fed before the request is always in the buffer, so
             // this is complete. There is room for the new audio now.
             self.dropping = false;
+            if !self.fade_in_after_drop && !silent {
+                // The start of a track: as it is.
+                self.level = self.steps;
+            }
             self.engine.unpark();
         }
         if silent || self.dropping {

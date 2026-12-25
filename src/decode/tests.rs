@@ -136,3 +136,77 @@ fn opus_decoder_survives_bad_packets() {
     assert_eq!(decoder.decode(&[0xFC, 0xFF, 0xFE], &mut out), Some(960));
     assert_eq!(out.len(), 960 * CHANNELS);
 }
+
+/// Bytes that stop being readable part-way, as a share that went away.
+/// The last few can still be read: opening a file looks there for tags,
+/// and a player may well have those from before.
+struct Failing {
+    bytes: Arc<[u8]>,
+    fails_from: u64,
+}
+
+impl ByteSource for Failing {
+    fn len(&self) -> Option<u64> {
+        Some(self.bytes.len() as u64)
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        let tail = self.bytes.len() as u64 - 4_096;
+        if offset >= self.fails_from && (offset < tail || self.fails_from == 0) {
+            return Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "the share went away"));
+        }
+        let stop = if offset >= tail { self.bytes.len() as u64 } else { self.fails_from };
+        let end = stop.min(offset + buf.len() as u64);
+        let n = (end - offset.min(end)) as usize;
+        buf[..n].copy_from_slice(&self.bytes[offset as usize..offset as usize + n]);
+        Ok(n)
+    }
+}
+
+#[test]
+fn a_whole_track_reports_no_trouble() {
+    let mut track = open(&counting_wav(48_000, 48_000));
+    assert_eq!(rest(&mut track).len(), 96_000);
+    assert_eq!(track.trouble(), crate::error::Trouble::default());
+}
+
+#[test]
+fn a_file_that_is_cut_short_says_so() {
+    // The header promises four seconds; a little over one is there.
+    let whole = counting_wav(4 * 48_000, 48_000);
+    let cut: Arc<[u8]> = whole[..44 + 50_000 * 4].into();
+    let mut track = open(&cut);
+    let got = rest(&mut track).len() / 2;
+    assert!((49_000..=50_000).contains(&got), "{got} frames");
+    let why = track.trouble().cut_short.expect("said");
+    assert_eq!(why.kind, crate::error::ErrorKind::Damaged);
+    assert!(why.message.starts_with("the track stops at 1.0 s of 4.0 s"), "{}", why.message);
+    // A file a little short of what it says is too common to complain of.
+    let nearly: Arc<[u8]> = whole[..44 + (4 * 48_000 - 20_000) * 4].into();
+    let mut track = open(&nearly);
+    rest(&mut track);
+    assert_eq!(track.trouble().cut_short, None);
+}
+
+#[test]
+fn reading_that_fails_is_told_apart_from_damage() {
+    let bytes = counting_wav(20 * 48_000, 48_000);
+    // Not even the start can be read: that is no verdict on the format.
+    let dead = Failing { bytes: bytes.clone(), fails_from: 0 };
+    match TrackDecoder::open(Box::new(dead), Some("wav")) {
+        Err(DecodeError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset),
+        Err(other) => panic!("{other:?}"),
+        Ok(_) => panic!("opened"),
+    }
+    let source = Failing { bytes, fails_from: 44 + 600_000 * 4 };
+    let mut track = TrackDecoder::open(Box::new(source), Some("wav")).expect("opens");
+    let got = rest(&mut track).len() / 2;
+    assert!(got > 500_000 && got <= 600_000, "{got} frames");
+    let why = track.trouble().cut_short.expect("said");
+    assert_eq!(why.kind, crate::error::ErrorKind::Io, "{}", why.message);
+    assert!(why.message.contains("the share went away"), "{}", why.message);
+    // Going back to where reading works clears it.
+    track.seek(1_000).expect("seeks");
+    assert_eq!(track.trouble().cut_short, None);
+    assert_eq!(track.next_block().expect("audio")[0], 1_000.0 / 32768.0);
+}

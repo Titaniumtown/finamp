@@ -81,7 +81,7 @@ fn next(analyzer: &Analyzer) -> AnalyzerEvent {
 fn done_id(event: &AnalyzerEvent) -> u64 {
     match event {
         AnalyzerEvent::Done { id, .. } => *id,
-        AnalyzerEvent::Failed { id, message } => panic!("track {id} failed: {message}"),
+        AnalyzerEvent::Failed { id, error } => panic!("track {id} failed: {error}"),
     }
 }
 
@@ -254,8 +254,8 @@ fn a_track_that_fails_is_reported_and_the_rest_go_on() {
     analyzer.submit(unopenable, Urgency::Background);
     analyzer.submit(breaking.job.clone(), Urgency::Background);
     analyzer.submit(fine.job.clone(), Urgency::Background);
-    let AnalyzerEvent::Failed { id: 1, message } = next(&analyzer) else { panic!("the first did not fail") };
-    assert_eq!(message, "no such track");
+    let AnalyzerEvent::Failed { id: 1, error } = next(&analyzer) else { panic!("the first did not fail") };
+    assert_eq!(error.message, "no such track");
     let AnalyzerEvent::Failed { id: 2, .. } = next(&analyzer) else { panic!("the second did not fail") };
     assert_eq!(done_id(&next(&analyzer)), 3);
     let stats = analyzer.stats();

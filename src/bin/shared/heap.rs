@@ -1,3 +1,4 @@
+#![allow(dead_code)] // not every tool uses all of it
 //! Counts what the program has on the heap.
 
 use std::alloc::{GlobalAlloc, Layout, System};

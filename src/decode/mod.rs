@@ -25,6 +25,7 @@ pub use tags::Tags;
 pub use track::{TrackDecoder, TrackInfo};
 
 use crate::analysis::{RampMeter, TrackProfile};
+use crate::error::Trouble;
 use crate::source::PcmSource;
 use crate::CHANNELS;
 use resample::RateConverter;
@@ -33,6 +34,8 @@ use resample::RateConverter;
 pub enum DecodeError {
     Io(std::io::Error),
     Unsupported(String),
+    /// The file is broken or cut short.
+    Damaged(String),
 }
 
 impl std::fmt::Display for DecodeError {
@@ -40,6 +43,7 @@ impl std::fmt::Display for DecodeError {
         match self {
             DecodeError::Io(e) => write!(f, "{e}"),
             DecodeError::Unsupported(m) => write!(f, "unsupported media: {m}"),
+            DecodeError::Damaged(m) => write!(f, "damaged: {m}"),
         }
     }
 }
@@ -123,6 +127,10 @@ impl PcmSource for FileSource {
             }
         }
         done / CHANNELS
+    }
+
+    fn trouble(&self) -> Trouble {
+        self.track.trouble()
     }
 
     fn seek(&mut self, frame: u64) -> bool {

@@ -178,7 +178,7 @@ fn main() -> Result<(), shared::Error> {
                         eprintln!("analysed {}{}", name(id as usize), if from_cache { " (from the cache)" } else { "" });
                         player.set_analysis(id, analysis);
                     }
-                    AnalyzerEvent::Failed { id, message } => eprintln!("{}: {message}", name(id as usize)),
+                    AnalyzerEvent::Failed { id, error } => eprintln!("{}: {error}", name(id as usize)),
                 }
             }
             waiting = analyzer.stats().waiting;
@@ -198,7 +198,10 @@ fn main() -> Result<(), shared::Error> {
                     player.audition(tail);
                 }
             }
-            Ok(PlayerEvent::TrackError { index, message, .. }) => eprintln!("{}: {message}", name(index)),
+            Ok(PlayerEvent::TrackError { index, error, .. }) => eprintln!("{}: {error} ({:?})", name(index), error.kind),
+            Ok(PlayerEvent::TrackDamaged { index, gaps, .. }) => {
+                eprintln!("{}: {gaps} damaged stretches were played as silence", name(index));
+            }
             Ok(PlayerEvent::Buffering { waiting }) => eprintln!("{}", if waiting { "waiting for data" } else { "playing again" }),
             Ok(PlayerEvent::RateChanged { rate }) => eprintln!("output now at {rate} Hz"),
             Ok(PlayerEvent::OutputLost { message }) => eprintln!("output lost: {message}"),
