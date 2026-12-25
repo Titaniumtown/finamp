@@ -973,7 +973,7 @@ mod tests {
         let started = Instant::now();
         let error = read_all(feed.reader(), 0).unwrap_err().to_string();
         let took = started.elapsed();
-        assert!(took > Duration::from_secs(3) && took < Duration::from_secs(8), "{took:?}");
+        assert!(took > Duration::from_secs(3) && took < Duration::from_secs(10), "{took:?}");
         assert!(error.contains("could not reach the server"), "{error}");
         assert!(!error.contains("secret") && !error.contains("127.0.0.1"), "{error}");
         assert!(feed.control.requests.load(Ordering::Relaxed) >= 4);

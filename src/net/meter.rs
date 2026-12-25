@@ -17,6 +17,9 @@ const FAST_HALF_LIFE: f64 = 2.0;
 /// [`Speed::now_bits_per_second`].
 const NOW: f64 = 1.0;
 const SLOW_HALF_LIFE: f64 = 8.0;
+const SPREAD_HALF_LIFE: f64 = 6.0;
+/// However unsteady the link, this much of its average is believed.
+const UNSTEADY_FLOOR: f64 = 0.6;
 
 #[derive(Clone, Copy, Default)]
 struct Average {
@@ -48,6 +51,9 @@ struct State {
     lately: std::collections::VecDeque<(f64, f64)>,
     fast: Average,
     slow: Average,
+    /// How far the samples fall short of the fast average, on average:
+    /// what an unsteady link takes off the figure that is counted on.
+    spread: Average,
     sampled: Option<Instant>,
     latency: Average,
     /// What the application says the link carried last time.
@@ -84,6 +90,7 @@ impl Meter {
                 lately: std::collections::VecDeque::new(),
                 fast: Average::default(),
                 slow: Average::default(),
+                spread: Average::default(),
                 sampled: None,
                 latency: Average::default(),
                 told: told_bits_per_second,
@@ -132,6 +139,11 @@ impl Meter {
             while state.lately.iter().map(|s| s.1).sum::<f64>() - state.lately.front().map_or(0.0, |s| s.1) >= NOW {
                 state.lately.pop_front();
             }
+            if let Some(fast) = state.fast.get() {
+                // Only falling short counts: a link that has just got
+                // better is not an unsteady one.
+                state.spread.add((fast - rate).max(0.0), secs, SPREAD_HALF_LIFE);
+            }
             state.fast.add(rate, secs, FAST_HALF_LIFE);
             state.slow.add(rate, secs, SLOW_HALF_LIFE);
             state.sampled = Some(now);
@@ -160,7 +172,11 @@ impl Meter {
         let state = self.state();
         match (state.fast.get(), state.slow.get(), state.sampled) {
             (Some(fast), Some(slow), Some(at)) => {
-                let bits_per_second = fast.min(slow);
+                // A link that comes and goes carries its average only on
+                // average: what it varies by is not counted on, up to a
+                // point.
+                let believed = fast.min(slow);
+                let bits_per_second = (believed - state.spread.get().unwrap_or(0.0)).max(believed * UNSTEADY_FLOOR);
                 Some(Speed {
                     bits_per_second,
                     now_bits_per_second: {
@@ -186,6 +202,7 @@ impl Meter {
         state.lately.clear();
         state.fast = Average::default();
         state.slow = Average::default();
+        state.spread = Average::default();
         state.sampled = None;
         state.window_bytes = 0;
         state.window_time = Duration::ZERO;
@@ -219,6 +236,23 @@ mod tests {
         let speed = meter.speed_at(now).unwrap();
         assert!((speed.bits_per_second - 2_000_000.0).abs() < 20_000.0, "{speed:?}");
         assert_eq!(speed.age, Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn an_unsteady_link_is_counted_on_for_less_than_its_average() {
+        let meter = Meter::new(None);
+        let mut now = Instant::now();
+        // Two megabits on average, as a second at three and a second at one.
+        for _ in 0..12 {
+            now = feed(&meter, now, 1.0, 3_000_000.0);
+            now = feed(&meter, now, 1.0, 1_000_000.0);
+        }
+        let unsteady = meter.speed_at(now).unwrap().bits_per_second;
+        assert!((900_000.0..1_700_000.0).contains(&unsteady), "{unsteady}");
+        // The same link gone steady is believed again before long.
+        now = feed(&meter, now, 30.0, 2_000_000.0);
+        let steady = meter.speed_at(now).unwrap().bits_per_second;
+        assert!(steady > 1_900_000.0, "{steady}");
     }
 
     #[test]
