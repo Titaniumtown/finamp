@@ -103,6 +103,10 @@ impl StretchedSource {
 }
 
 impl PcmSource for StretchedSource {
+    fn buffered(&self) -> Option<u64> {
+        self.inner.buffered()
+    }
+
     fn read(&mut self, out: &mut [f32]) -> usize {
         let total = out.len() / CHANNELS;
         let mut done = 0usize;

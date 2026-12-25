@@ -1,0 +1,306 @@
+//! The player as a whole: queue, commands, events and position, pulled
+//! through a manual output.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use rustyamp::decode::{FileSource, MemoryBytes, TrackDecoder};
+use rustyamp::output::{ManualOutput, ManualPull};
+use rustyamp::player::{Player, PlayerEvent, PlayerOptions, QueueItem};
+use rustyamp::source::PcmSource;
+use rustyamp::sweeter::policy::TrackTag;
+use rustyamp::CHANNELS;
+
+const RATE: u32 = 48_000;
+/// The limiter's look-ahead: the output is this many frames late.
+const DELAY: usize = 240;
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// A 16-bit stereo WAV file: the left channel counts frames from `base`
+/// (wrapping at 30000), the right channel holds `mark`.
+fn wav(frames: u32, base: u32, mark: i16) -> Arc<[u8]> {
+    let data_len = frames * 4;
+    let mut v = Vec::with_capacity(44 + data_len as usize);
+    v.extend_from_slice(b"RIFF");
+    v.extend_from_slice(&(36 + data_len).to_le_bytes());
+    v.extend_from_slice(b"WAVEfmt ");
+    v.extend_from_slice(&16u32.to_le_bytes());
+    v.extend_from_slice(&1u16.to_le_bytes());
+    v.extend_from_slice(&2u16.to_le_bytes());
+    v.extend_from_slice(&RATE.to_le_bytes());
+    v.extend_from_slice(&(RATE * 4).to_le_bytes());
+    v.extend_from_slice(&4u16.to_le_bytes());
+    v.extend_from_slice(&16u16.to_le_bytes());
+    v.extend_from_slice(b"data");
+    v.extend_from_slice(&data_len.to_le_bytes());
+    for i in 0..frames {
+        v.extend_from_slice(&(((base + i) % 30_000) as i16).to_le_bytes());
+        v.extend_from_slice(&mark.to_le_bytes());
+    }
+    v.into()
+}
+
+fn left(frame: u32) -> f32 {
+    (frame % 30_000) as f32 / 32768.0
+}
+
+fn item(id: u64, bytes: Arc<[u8]>) -> QueueItem {
+    QueueItem {
+        id,
+        open: Arc::new(move |rate| {
+            let track = TrackDecoder::open(Box::new(MemoryBytes(bytes.clone())), Some("wav")).map_err(|e| e.to_string())?;
+            Ok(Box::new(FileSource::new(track, rate).map_err(|e| e.to_string())?) as Box<dyn PcmSource>)
+        }),
+        analysis: None,
+        tag: TrackTag::default(),
+        gain_db: 0.0,
+    }
+}
+
+fn player() -> (Player, ManualPull) {
+    let (output, pull) = ManualOutput::new(RATE);
+    (Player::new(Box::new(output), PlayerOptions::default()).expect("starts"), pull)
+}
+
+/// Pulls `frames` of audio in device-sized pieces.
+fn pull(from: &ManualPull, frames: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; frames * CHANNELS];
+    for block in out.chunks_mut(480 * CHANNELS) {
+        from.pull(block, PATIENCE);
+    }
+    out
+}
+
+/// What the player has reported, leaving out the plans for joins.
+fn events(player: &Player) -> Vec<PlayerEvent> {
+    player.events().try_iter().filter(|e| !matches!(e, PlayerEvent::JoinPlanned { .. })).collect()
+}
+
+#[test]
+fn a_queue_plays_through_bit_for_bit() {
+    let (player, out) = player();
+    // Full-scale samples included: nothing may be turned down.
+    let loud = wav(20_000, 29_990, i16::MIN);
+    player.set_queue(vec![item(7, wav(50_000, 0, 1000)), item(8, loud), item(9, wav(10_000, 5, 3000))], 0, 0);
+    let audio = pull(&out, 85_000);
+    assert!(audio[..DELAY * CHANNELS].iter().all(|&s| s == 0.0));
+    let at = |frame: usize| (audio[(DELAY + frame) * 2], audio[(DELAY + frame) * 2 + 1]);
+    for i in 0..50_000 {
+        assert_eq!(at(i), (left(i as u32), 1000.0 / 32768.0), "first track, frame {i}");
+    }
+    for i in 0..20_000 {
+        assert_eq!(at(50_000 + i), (left(29_990 + i as u32), -1.0), "second track, frame {i}");
+    }
+    for i in 0..10_000 {
+        assert_eq!(at(70_000 + i), (left(5 + i as u32), 3000.0 / 32768.0), "third track, frame {i}");
+    }
+    assert!(audio[(DELAY + 80_000) * 2..].iter().all(|&s| s == 0.0));
+    let seen = events(&player);
+    let expected = [
+        PlayerEvent::Started { id: 7, index: 0 },
+        PlayerEvent::NowPlaying { id: 7, index: 0 },
+        PlayerEvent::Ended { id: 7, index: 0 },
+        PlayerEvent::Started { id: 8, index: 1 },
+        PlayerEvent::NowPlaying { id: 8, index: 1 },
+        PlayerEvent::Ended { id: 8, index: 1 },
+        PlayerEvent::Started { id: 9, index: 2 },
+        PlayerEvent::NowPlaying { id: 9, index: 2 },
+        PlayerEvent::Ended { id: 9, index: 2 },
+        PlayerEvent::QueueEnded,
+    ];
+    assert_eq!(seen, expected);
+    let stats = player.stats();
+    assert_eq!(stats.output.underrun_frames, 0);
+    assert_eq!(stats.blocks, stats.plain_blocks, "every block was a plain copy");
+}
+
+#[test]
+fn the_position_is_what_has_been_heard() {
+    let (player, out) = player();
+    player.set_queue(vec![item(1, wav(100_000, 0, 0)), item(2, wav(100_000, 0, 0))], 0, 0);
+    pull(&out, 30_000);
+    let p = player.position().expect("playing");
+    assert_eq!((p.id, p.index, p.frame), (1, 0, 30_000 - DELAY as u64));
+    pull(&out, 90_000);
+    let p = player.position().expect("playing");
+    assert_eq!((p.id, p.index, p.frame), (2, 1, 20_000 - DELAY as u64));
+    assert!((p.seconds() - (20_000 - DELAY) as f64 / 48_000.0).abs() < 1e-9);
+}
+
+#[test]
+fn pause_holds_the_position_and_resume_carries_on() {
+    let (player, out) = player();
+    player.set_queue(vec![item(1, wav(200_000, 0, 0))], 0, 0);
+    pull(&out, 20_000);
+    player.pause();
+    while !player.is_paused() {
+        std::thread::yield_now();
+    }
+    let faded = pull(&out, 4_800);
+    assert!(faded[2_000 * 2..].iter().all(|&s| s == 0.0), "silent once the fade is over");
+    let held = player.position().expect("paused").frame;
+    assert!(pull(&out, 9_600).iter().all(|&s| s == 0.0));
+    assert_eq!(player.position().expect("paused").frame, held);
+    player.resume();
+    while player.is_paused() {
+        std::thread::yield_now();
+    }
+    let audio = pull(&out, 4_800);
+    // After the fade-in the track carries on from where it stopped.
+    let first = held as usize + DELAY;
+    for i in 1_000..4_800 {
+        assert_eq!(audio[i * 2], left((first + i - DELAY) as u32), "frame {i} after resuming");
+    }
+}
+
+#[test]
+fn a_seek_is_heard_at_once() {
+    let (player, out) = player();
+    player.set_queue(vec![item(1, wav(900_000, 0, 0))], 0, 0);
+    pull(&out, 20_000);
+    player.seek(600_000);
+    // Give the command time to be taken.
+    std::thread::sleep(Duration::from_millis(100));
+    let audio = pull(&out, 9_600);
+    // Within 200 ms of asking, what plays is from the target on, though a
+    // second of the old position was buffered.
+    let tail = audio[9_000 * 2];
+    let frame = (tail * 32768.0).round() as u32;
+    assert!((0..30_000).contains(&frame));
+    let p = player.position().expect("playing");
+    assert!((600_000..620_000).contains(&p.frame), "position {} after the seek", p.frame);
+    assert_eq!(left(p.frame as u32 - 600), audio[9_000 * 2]);
+}
+
+#[test]
+fn next_and_jump_move_through_the_queue() {
+    let (player, out) = player();
+    let queue = vec![item(1, wav(300_000, 0, 100)), item(2, wav(300_000, 0, 200)), item(3, wav(300_000, 0, 300))];
+    player.set_queue(queue, 0, 0);
+    pull(&out, 10_000);
+    player.next();
+    std::thread::sleep(Duration::from_millis(100));
+    let audio = pull(&out, 9_600);
+    assert_eq!(audio[9_000 * 2 + 1], 200.0 / 32768.0);
+    assert_eq!(player.position().expect("playing").index, 1);
+    player.jump(0);
+    std::thread::sleep(Duration::from_millis(100));
+    let audio = pull(&out, 9_600);
+    assert_eq!(audio[9_000 * 2 + 1], 100.0 / 32768.0);
+    player.stop();
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(pull(&out, 9_600)[4_800 * 2..].iter().all(|&s| s == 0.0));
+    let seen = events(&player);
+    assert!(seen.contains(&PlayerEvent::NowPlaying { id: 2, index: 1 }));
+    assert!(seen.contains(&PlayerEvent::Ended { id: 1, index: 0 }));
+}
+
+#[test]
+fn a_track_that_cannot_be_opened_is_reported_and_skipped() {
+    let (player, out) = player();
+    let broken = QueueItem {
+        id: 2,
+        open: Arc::new(|_| Err("no such file".into())),
+        analysis: None,
+        tag: TrackTag::default(),
+        gain_db: 0.0,
+    };
+    player.set_queue(vec![item(1, wav(20_000, 0, 100)), broken, item(3, wav(20_000, 0, 300))], 0, 0);
+    let audio = pull(&out, 45_000);
+    assert_eq!(audio[(DELAY + 19_999) * 2 + 1], 100.0 / 32768.0);
+    // The broken track costs at most a couple of blocks of silence.
+    let gap = audio[(DELAY + 20_000) * 2..].chunks(2).position(|f| f[1] != 0.0).expect("the third track plays");
+    assert!(gap <= 2048, "{gap} frames of silence");
+    assert_eq!(audio[(DELAY + 20_000 + gap) * 2 + 1], 300.0 / 32768.0);
+    let seen = events(&player);
+    assert!(seen.contains(&PlayerEvent::TrackError { id: 2, index: 1, message: "no such file".into() }));
+    assert!(seen.contains(&PlayerEvent::QueueEnded));
+}
+
+/// A source that gives nothing until it is let go.
+struct Gated {
+    inner: Box<dyn PcmSource>,
+    open: Arc<AtomicBool>,
+}
+
+impl PcmSource for Gated {
+    fn read(&mut self, out: &mut [f32]) -> usize {
+        while !self.open.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        self.inner.read(out)
+    }
+}
+
+#[test]
+fn a_slow_track_makes_playback_wait_not_glitch() {
+    let (output, out) = ManualOutput::new(RATE);
+    let player = Player::new(Box::new(output.paced()), PlayerOptions::default()).expect("starts");
+    let gate = Arc::new(AtomicBool::new(true));
+    let (bytes, for_open) = (wav(1_500_000, 0, 100), gate.clone());
+    let slow = QueueItem {
+        id: 1,
+        open: Arc::new(move |rate| {
+            let track = TrackDecoder::open(Box::new(MemoryBytes(bytes.clone())), Some("wav")).map_err(|e| e.to_string())?;
+            let inner = Box::new(FileSource::new(track, rate).map_err(|e| e.to_string())?);
+            Ok(Box::new(Gated { inner, open: for_open.clone() }) as Box<dyn PcmSource>)
+        }),
+        analysis: None,
+        tag: TrackTag::default(),
+        gain_db: 0.0,
+    };
+    player.set_queue(vec![slow], 0, 0);
+    pull(&out, 10_000);
+    // The source stops delivering. Everything decoded ahead still plays.
+    std::thread::sleep(Duration::from_millis(500));
+    gate.store(false, Ordering::Release);
+    let mut seen = Vec::new();
+    let mut block = vec![0.0f32; 480 * CHANNELS];
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !seen.contains(&PlayerEvent::Buffering { waiting: true }) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "playback never reported waiting: {:?} {:?} {seen:?}",
+            player.position(),
+            player.stats()
+        );
+        out.pull(&mut block, Duration::from_millis(1));
+        seen.extend(events(&player));
+    }
+    let heard = player.position().expect("waiting").frame;
+    assert!(heard > 300_000, "about eight seconds were buffered, heard {heard}");
+    // While waiting, the output is silent and the position stays put.
+    assert!(pull(&out, 4_800)[2_000 * 2..].iter().all(|&s| s == 0.0));
+    let waiting_at = player.position().expect("waiting").frame;
+    // Let it go again: playback picks up where it stopped.
+    gate.store(true, Ordering::Release);
+    assert_eq!(waiting_at, player.position().expect("waiting").frame);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !events(&player).contains(&PlayerEvent::Buffering { waiting: false }) {
+        assert!(std::time::Instant::now() < deadline, "playback never started again");
+        out.pull(&mut block, Duration::from_millis(1));
+    }
+    let audio = pull(&out, 48_000);
+    let p = player.position().expect("playing");
+    assert!(p.frame > waiting_at);
+    let last = audio[47_999 * 2];
+    assert_eq!(last, left(p.frame as u32 - 1));
+    assert_eq!(player.stats().output.underrun_frames, 0);
+}
+
+#[test]
+fn appending_after_the_end_carries_on() {
+    let (player, out) = player();
+    player.set_queue(vec![item(1, wav(10_000, 0, 100))], 0, 0);
+    pull(&out, 15_000);
+    assert!(events(&player).contains(&PlayerEvent::QueueEnded));
+    let ended_at = player.position().expect("ended");
+    assert_eq!(ended_at.index, 0);
+    assert!((10_000..11_100).contains(&ended_at.frame), "stopped at {}", ended_at.frame);
+    player.append(vec![item(2, wav(10_000, 0, 200))]);
+    std::thread::sleep(Duration::from_millis(100));
+    let audio = pull(&out, 9_600);
+    assert_eq!(audio[5_000 * 2 + 1], 200.0 / 32768.0);
+    assert!(events(&player).contains(&PlayerEvent::NowPlaying { id: 2, index: 1 }));
+}

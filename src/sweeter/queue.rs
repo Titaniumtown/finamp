@@ -357,6 +357,48 @@ impl QueueMixer {
         self.current.as_ref().map(|c| (c.id, c.pos))
     }
 
+    /// The track to show as playing and how far into it playback is. During
+    /// a transition this moves to the incoming track at the handover.
+    pub fn shown_position(&self) -> Option<(u64, u64)> {
+        match self.next.as_ref() {
+            Some(next) if next.announced => Some((next.id, next.pos)),
+            _ => self.current_position(),
+        }
+    }
+
+    /// Whether a track being mixed has fewer than `frames` ready to read,
+    /// so that rendering now would have to wait for it.
+    pub fn starved(&self, frames: u64) -> bool {
+        let short = |deck: &Deck| !deck.done && deck.src.buffered().is_some_and(|b| b < frames);
+        // The next track counts once it is audible, or about to be.
+        let next_soon = match (self.current.as_ref(), self.exit.as_ref()) {
+            (Some(c), Some((tr, _))) => c.pos + frames >= tr.incoming_start_frame(),
+            _ => false,
+        };
+        self.current.as_ref().is_some_and(short)
+            || self.next.as_ref().is_some_and(|n| (n.pos > 0 || next_soon) && short(n))
+    }
+
+    /// Whether the output right now is tracks played as they are: nothing
+    /// fading, shaped or stretched, now or within the next second or so.
+    /// Tracks joined end to end without a fade count as plain.
+    pub fn is_plain(&self, frames: u64) -> bool {
+        let Some(current) = self.current.as_ref() else { return self.dying.is_none() };
+        // A join with no overlap and no shaping changes no sample.
+        let bare = |tr: &PlannedTransition| {
+            let plan = tr.plan();
+            plan.overlap <= 0.0 && !plan.ramps && plan.lifts.is_empty() && tr.lead_frames() == 0
+        };
+        let leaving = match self.exit.as_ref() {
+            Some((tr, _)) if !bare(tr) => {
+                current.pos + frames + tr.lead_frames() + u64::from(self.rate) >= tr.incoming_start_frame()
+            }
+            _ => false,
+        };
+        let arriving = current.entry.as_ref().is_some_and(|(tr, _)| !bare(tr));
+        self.dying.is_none() && !leaving && !arriving
+    }
+
     pub fn drain_events(&mut self) -> std::vec::Drain<'_, QueueEvent> {
         self.events.drain(..)
     }

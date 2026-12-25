@@ -1,6 +1,8 @@
 //! What the player and the renderer have in common: options, analysis and
 //! running a queue of tracks through the queue mixer.
 
+#![allow(dead_code)]
+
 use std::path::PathBuf;
 
 use rustyamp::ahead::{AheadOptions, DecodeAhead};
@@ -25,6 +27,9 @@ pub struct Options {
     /// Where in the first track to start, in seconds.
     pub start: f32,
     pub cache_dir: Option<PathBuf>,
+    /// Play without analysing: tracks join end to end.
+    pub no_analysis: bool,
+    pub paused: bool,
     pub tracks: Vec<PathBuf>,
     /// Options the tool handles itself, as `(name, value)`.
     pub extra: Vec<(String, String)>,
@@ -45,6 +50,8 @@ pub fn options(own: &[&str]) -> Result<Options, Error> {
         tail: None,
         start: 0.0,
         cache_dir: default_cache_dir(),
+        no_analysis: false,
+        paused: false,
         tracks: Vec::new(),
         extra: Vec::new(),
     };
@@ -67,6 +74,8 @@ pub fn options(own: &[&str]) -> Result<Options, Error> {
             "--start" => o.start = value("--start")?.parse()?,
             "--cache" => o.cache_dir = Some(value("--cache")?.into()),
             "--no-cache" => o.cache_dir = None,
+            "--no-analysis" => o.no_analysis = true,
+            "--paused" => o.paused = true,
             name if own.contains(&name) => {
                 let v = value(name)?;
                 o.extra.push((name.to_string(), v));

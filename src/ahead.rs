@@ -136,6 +136,12 @@ impl DecodeAhead {
         self.shared.error.lock().ok().and_then(|e| e.clone())
     }
 
+    /// A handle for asking about failures after the source has been
+    /// handed to the mixer.
+    pub fn probe(&self) -> AheadProbe {
+        AheadProbe { shared: self.shared.clone() }
+    }
+
     /// How many times the worker has woken to refill the buffer.
     pub fn bursts(&self) -> u64 {
         self.shared.bursts.load(Ordering::Relaxed)
@@ -170,6 +176,27 @@ impl DecodeAhead {
     }
 }
 
+/// Reports on a [`DecodeAhead`] from elsewhere.
+#[derive(Clone)]
+pub struct AheadProbe {
+    shared: Arc<Shared>,
+}
+
+impl AheadProbe {
+    /// Why the source could not be opened or continued, if that happened.
+    pub fn error(&self) -> Option<String> {
+        if !self.shared.failed.load(Ordering::Acquire) {
+            return None;
+        }
+        self.shared.error.lock().ok().and_then(|e| e.clone())
+    }
+
+    /// How many times the worker has woken to refill the buffer.
+    pub fn bursts(&self) -> u64 {
+        self.shared.bursts.load(Ordering::Relaxed)
+    }
+}
+
 impl PcmSource for DecodeAhead {
     fn read(&mut self, out: &mut [f32]) -> usize {
         let mut done = 0;
@@ -194,7 +221,12 @@ impl PcmSource for DecodeAhead {
                 self.wait();
             }
         }
-        if self.rx.slots() < self.refill_below {
+        // Ask for more when running low, unless there is no more, or the
+        // worker is already at it.
+        if self.rx.slots() < self.refill_below
+            && self.shared.parked.load(Ordering::Relaxed)
+            && !self.shared.ended.load(Ordering::Relaxed)
+        {
             self.worker.unpark();
         }
         // Whole frames only; the worker always adds whole frames.
@@ -223,13 +255,23 @@ impl PcmSource for DecodeAhead {
     }
 
     fn buffered(&self) -> Option<u64> {
-        if !self.settled || self.popped < self.stale_until {
+        // After a seek, what is in the buffer from before does not count.
+        let stale_until = if self.settled {
+            self.stale_until
+        } else if self.shared.ack_gen.load(Ordering::Acquire) == self.seek_gen {
+            self.shared.boundary.load(Ordering::Acquire)
+        } else if self.shared.failed.load(Ordering::Acquire) {
+            return None;
+        } else {
             return Some(0);
-        }
-        if self.shared.ended.load(Ordering::Acquire) {
+        };
+        let stale = stale_until.saturating_sub(self.popped) as usize;
+        let fresh = self.rx.slots().saturating_sub(stale);
+        if self.shared.ended.load(Ordering::Acquire) || self.shared.failed.load(Ordering::Acquire) {
+            // Everything there will ever be is ready.
             return None;
         }
-        Some((self.rx.slots() / CHANNELS) as u64)
+        Some((fresh / CHANNELS) as u64)
     }
 }
 

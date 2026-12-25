@@ -219,6 +219,7 @@ pub struct Limiter {
     release: f32,
     /// Lowest gain applied since the last call to [`Limiter::take_reduction_db`].
     min_gain: f32,
+    passing: bool,
 }
 
 impl Limiter {
@@ -235,11 +236,19 @@ impl Limiter {
             attack: 1.0 - (-1.0 / (lookahead.max(1) as f32 / 4.0)).exp(),
             release: 1.0 - (-1.0 / (rate as f32 * 0.15)).exp(),
             min_gain: 1.0,
+            passing: false,
         }
     }
 
     pub fn set_ceiling_db(&mut self, db: f32) {
         self.ceiling = db_to_lin(db.min(0.0));
+    }
+
+    /// With this on, the limiter only acts on samples beyond full scale and
+    /// otherwise passes audio through bit for bit (delayed by its
+    /// look-ahead). For when a single track plays with nothing added to it.
+    pub fn set_passing(&mut self, passing: bool) {
+        self.passing = passing;
     }
 
     /// Latency added by the limiter, in frames.
@@ -260,9 +269,14 @@ impl Limiter {
         }
         for frame in buf.chunks_exact_mut(CHANNELS) {
             let peak = frame.iter().fold(0.0f32, |m, s| m.max(s.abs()));
-            let want = if peak > self.ceiling { self.ceiling / peak } else { 1.0 };
+            let ceiling = if self.passing { 1.0 } else { self.ceiling };
+            let want = if peak > ceiling { ceiling / peak } else { 1.0 };
             let coeff = if want < self.gain { self.attack } else { self.release };
             self.gain += (want - self.gain) * coeff;
+            if want == 1.0 && self.gain > 0.999_99 {
+                // Fully released: from here on samples pass exactly as they are.
+                self.gain = 1.0;
+            }
             self.min_gain = self.min_gain.min(self.gain);
             for (ch, s) in frame.iter_mut().enumerate() {
                 let i = self.widx * CHANNELS + ch;
@@ -270,7 +284,11 @@ impl Limiter {
                 self.delay[i] = *s;
                 // The gain follower lags by design; the hard clamp catches
                 // whatever it lets through.
-                *s = (delayed * self.gain).clamp(-self.ceiling, self.ceiling);
+                *s = if self.gain == 1.0 && self.passing {
+                    delayed
+                } else {
+                    (delayed * self.gain).clamp(-self.ceiling, self.ceiling)
+                };
             }
             self.widx = (self.widx + 1) % self.lookahead;
         }

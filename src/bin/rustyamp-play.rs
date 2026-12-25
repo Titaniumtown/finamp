@@ -1,77 +1,156 @@
-//! Plays a list of tracks through the default audio device with transitions.
+//! Plays a list of tracks with transitions.
 //!
 //! Usage: rustyamp-play [--fade off|crossfade|sweet|sweeter] [--max SECS]
 //!                [--crossfade SECS] [--cache DIR | --no-cache] [--tail SECS] [--start SECS]
-//!                TRACK TRACK [TRACK...]
+//!                [--output device|null] [--no-analysis] [--for SECS] [--report SECS]
+//!                TRACK [TRACK...]
 //!
-//! `--max` is the longest Sweet or Sweeter fade. `--tail` starts each track
-//! that many seconds before its transition, and stops that many seconds
+//! `--max` is the longest Sweet or Sweeter fade. `--tail` skips each track
+//! to that many seconds before its transition, and stops that many seconds
 //! into the last track, to audition transitions. Analyses are kept in the
 //! cache directory (default: the user cache directory).
+//!
+//! `--output null` plays to nowhere at the pace of a real device, at
+//! 48000 Hz or at the rate given as `null:HZ`.
+//! `--report SECS` prints, every that many seconds and at the end, what
+//! playback cost as a line of JSON: processor seconds per hour of playback
+//! and wakeups per second, per thread. `--for SECS` stops after that long.
+//! `--no-analysis` skips analysis, so tracks join without fades. `--paused`
+//! pauses after two seconds and stays paused.
 
-use std::time::Duration;
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{SampleFormat, StreamConfig};
-use rustyamp::CHANNELS;
+use rustyamp::output::{NullOutput, Output};
+use rustyamp::player::{Player, PlayerEvent, PlayerOptions, QueueItem};
+use rustyamp::sweeter::planner::describe;
 
+#[path = "shared/meter.rs"]
+mod meter;
 #[path = "shared/mod.rs"]
 mod shared;
 
+fn report(label: &str, usage: &meter::Usage, player: &Player, since: &mut rustyamp::player::PlayerStats) {
+    // The engine's own threads; the stand-in device and this tool's main
+    // thread are listed but not counted.
+    let ours = |name: &str| matches!(name, "rustyamp-engine" | "rustyamp-decode" | "rustyamp-device");
+    let (cpu, wakeups) = usage.total(ours);
+    let now = player.stats();
+    let threads: Vec<String> = usage
+        .threads
+        .iter()
+        .map(|(name, (cpu, wakes))| format!("\"{name}\":{{\"cpu_s_per_hour\":{cpu:.3},\"wakeups_per_s\":{wakes:.2}}}"))
+        .collect();
+    println!(
+        "{{\"report\":\"{label}\",\"seconds\":{:.1},\"cpu_s_per_hour\":{cpu:.3},\"wakeups_per_s\":{wakeups:.2},\
+         \"engine_wakes_per_s\":{:.2},\"decode_bursts_per_s\":{:.3},\"blocks\":{},\"plain_blocks\":{},\
+         \"underrun_frames\":{},\"threads\":{{{}}}}}",
+        usage.seconds,
+        (now.engine_wakes - since.engine_wakes) as f64 / usage.seconds,
+        (now.decode_bursts - since.decode_bursts) as f64 / usage.seconds,
+        now.blocks - since.blocks,
+        now.plain_blocks - since.plain_blocks,
+        now.output.underrun_frames - since.output.underrun_frames,
+        threads.join(",")
+    );
+    *since = now;
+}
+
 fn main() -> Result<(), shared::Error> {
-    let options = shared::options(&[])?;
+    let options = shared::options(&["--output", "--for", "--report"])?;
+    let extra = |name: &str| options.extra.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str());
+    let run_for: Option<f64> = extra("--for").map(str::parse).transpose()?;
+    let report_every: Option<f64> = extra("--report").map(str::parse).transpose()?;
 
-    let device = cpal::default_host().default_output_device().ok_or("no audio output device")?;
-    let supported = device.default_output_config()?;
-    if supported.sample_format() != SampleFormat::F32 {
-        return Err(format!("output format {:?} not supported yet", supported.sample_format()).into());
-    }
-    let rate = supported.sample_rate();
-    let out_channels = supported.channels() as usize;
-    let config: StreamConfig = supported.config();
-    eprintln!("output: {rate} Hz, {out_channels} channels");
-
-    // About half a second of audio between the mixer and the device.
-    let (mut tx, mut rx) = rtrb::RingBuffer::<f32>::new(rate as usize * CHANNELS / 2);
-    let stream = device.build_output_stream(
-        config,
-        move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
-            for frame in out.chunks_mut(out_channels) {
-                let l = rx.pop().unwrap_or(0.0);
-                let r = rx.pop().unwrap_or(0.0);
-                for (i, s) in frame.iter_mut().enumerate() {
-                    *s = match i {
-                        0 => l,
-                        1 => r,
-                        _ => 0.0,
-                    };
-                }
-                if out_channels == 1 {
-                    frame[0] = 0.5 * (l + r);
-                }
-            }
-        },
-        |e| eprintln!("audio error: {e}"),
-        None,
-    )?;
-    stream.play()?;
-
-    let analysed = shared::analyse(&options, rate)?;
-    shared::run(&options, &analysed, rate, |block| {
-        let mut rest = block;
-        while !rest.is_empty() {
-            let n = tx.slots().min(rest.len());
-            if n == 0 {
-                std::thread::sleep(Duration::from_millis(5));
-                continue;
-            }
-            for s in &rest[..n] {
-                let _ = tx.push(*s);
-            }
-            rest = &rest[n..];
+    let output: Box<dyn Output> = match extra("--output").unwrap_or("device") {
+        null if null == "null" || null.starts_with("null:") => {
+            let rate = null.strip_prefix("null:").map_or(Ok(48_000), str::parse)?;
+            Box::new(NullOutput::new(rate, 1024))
         }
-        Ok(())
-    })?;
-    std::thread::sleep(Duration::from_millis(700));
+        "device" => {
+            #[cfg(feature = "device")]
+            {
+                let device = rustyamp::device::DeviceOutput::open_default()?;
+                let f = device.format();
+                eprintln!("output: {} Hz, {} channels, {}", f.rate, f.channels, f.sample);
+                Box::new(device)
+            }
+            #[cfg(not(feature = "device"))]
+            return Err("built without audio device support; use --output null".into());
+        }
+        other => return Err(format!("unknown output {other}").into()),
+    };
+    let rate = output.rate();
+
+    let mut items: Vec<QueueItem> =
+        options.tracks.iter().enumerate().map(|(i, path)| QueueItem::file(i as u64, path.clone())).collect();
+    if !options.no_analysis {
+        for (item, analysis) in items.iter_mut().zip(shared::analyse(&options, rate)?) {
+            item.analysis = Some(Arc::new(analysis));
+        }
+    }
+    let last = items.len() - 1;
+    let name = |index: usize| options.tracks[index].file_name().unwrap_or_default().to_string_lossy().into_owned();
+
+    let player = Player::new(output, PlayerOptions { fades: options.settings, ..Default::default() })?;
+    let mut meter = meter::Meter::start();
+    let mut since = player.stats();
+    let started = Instant::now();
+    let mut next_report = report_every.map(|every| started + Duration::from_secs_f64(every));
+    let mut stop_at = run_for.map(|secs| started + Duration::from_secs_f64(secs));
+    player.set_queue(items, 0, (f64::from(options.start) * f64::from(rate)) as u64);
+    if options.paused {
+        // Play a moment, then sit paused: what an idle player costs.
+        std::thread::sleep(Duration::from_secs(2));
+        player.pause();
+        std::thread::sleep(Duration::from_secs(1));
+        meter.reset();
+        since = player.stats();
+    }
+
+    loop {
+        match player.events().recv_timeout(Duration::from_secs(1)) {
+            Ok(PlayerEvent::NowPlaying { index, .. }) => {
+                eprintln!("now playing {}", name(index));
+                if let (Some(tail), true) = (options.tail, index == last && last > 0) {
+                    stop_at = Some(Instant::now() + Duration::from_secs_f32(tail));
+                }
+            }
+            Ok(PlayerEvent::JoinPlanned { plan, .. }) => {
+                eprintln!("next: {} | {}", plan.mv.name(), describe(&plan));
+                if let Some(tail) = options.tail {
+                    player.audition(tail);
+                }
+            }
+            Ok(PlayerEvent::TrackError { index, message, .. }) => eprintln!("{}: {message}", name(index)),
+            Ok(PlayerEvent::Buffering { waiting }) => eprintln!("{}", if waiting { "waiting for data" } else { "playing again" }),
+            Ok(PlayerEvent::RateChanged { rate }) => eprintln!("output now at {rate} Hz"),
+            Ok(PlayerEvent::OutputLost { message }) => eprintln!("output lost: {message}"),
+            Ok(PlayerEvent::QueueEnded) => break,
+            Ok(_) => {}
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        meter.sample();
+        let now = Instant::now();
+        if let (Some(at), Some(every)) = (next_report, report_every) {
+            if now >= at {
+                report("window", &meter.usage(), &player, &mut since);
+                meter.reset();
+                next_report = Some(at + Duration::from_secs_f64(every));
+            }
+        }
+        if stop_at.is_some_and(|at| now >= at) {
+            break;
+        }
+    }
+    if report_every.is_some() {
+        report("last", &meter.usage(), &player, &mut since);
+    }
+    // Let what is buffered play out.
+    if stop_at.is_none() {
+        std::thread::sleep(Duration::from_millis(1200));
+    }
     Ok(())
 }

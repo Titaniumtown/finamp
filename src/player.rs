@@ -1,0 +1,806 @@
+//! The player: a queue of tracks played through the mixer to an output.
+//!
+//! A [`Player`] owns one engine thread. That thread renders audio in bursts
+//! into the output's buffer and sleeps in between; commands (pause, seek,
+//! skip and so on) wake it. Tracks are decoded ahead on threads of their
+//! own, so the engine thread only mixes.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle, Thread};
+use std::time::{Duration, Instant};
+
+use crate::ahead::{AheadOptions, AheadProbe, DecodeAhead};
+use crate::cache::TrackAnalysis;
+use crate::decode::FileSource;
+use crate::dsp::Limiter;
+use crate::fades::{plan_join, FadeSettings, JoinTrack};
+use crate::output::{self, Feed, Output, OutputChange, OutputStats, SharedDrain};
+use crate::source::PcmSource;
+use crate::sweeter::policy::TrackTag;
+use crate::sweeter::queue::{QueueEvent, QueueMixer};
+use crate::sweeter::Plan;
+use crate::CHANNELS;
+
+/// Frames rendered at a time.
+const BLOCK_FRAMES: usize = 1024;
+/// A track's length when nothing says what it is.
+const UNKNOWN_FRAMES: u64 = u64::MAX / 4;
+/// While a source is behind, playback holds once less than this is left in
+/// the output buffer, and starts again when the source has this much ready.
+const HOLD_BELOW_SECS: f32 = 0.1;
+const RESUME_WITH_SECS: f32 = 1.0;
+/// A hold shorter than this is not reported.
+const REPORT_HOLD_AFTER: Duration = Duration::from_millis(250);
+
+/// Opens a track as a source at the given sample rate.
+pub type Opener = Arc<dyn Fn(u32) -> Result<Box<dyn PcmSource>, String> + Send + Sync>;
+
+/// One entry in the play queue.
+#[derive(Clone)]
+pub struct QueueItem {
+    /// The caller's name for the track; it comes back in events.
+    pub id: u64,
+    pub open: Opener,
+    /// What analysis found, if it has been done. Without it the track joins
+    /// its neighbours without a fade.
+    pub analysis: Option<Arc<TrackAnalysis>>,
+    pub tag: TrackTag,
+    /// Leveling gain in dB.
+    pub gain_db: f32,
+}
+
+impl QueueItem {
+    /// A track in a file.
+    pub fn file(id: u64, path: impl Into<PathBuf>) -> Self {
+        let path: PathBuf = path.into();
+        let open: Opener = Arc::new(move |rate| {
+            let source = FileSource::open(&path, rate).map_err(|e| format!("{}: {e}", path.display()))?;
+            Ok(Box::new(source) as Box<dyn PcmSource>)
+        });
+        Self { id, open, analysis: None, tag: TrackTag::default(), gain_db: 0.0 }
+    }
+
+    pub fn with_analysis(mut self, analysis: Arc<TrackAnalysis>) -> Self {
+        self.analysis = Some(analysis);
+        self
+    }
+
+    pub fn with_tag(mut self, tag: TrackTag) -> Self {
+        self.tag = tag;
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PlayerOptions {
+    pub fades: FadeSettings,
+    /// Whether the queue plays whole albums in order, which keeps album
+    /// tracks gapless.
+    pub queue_is_albums: bool,
+    pub ahead: AheadOptions,
+    /// Seconds of rendered audio kept ready for the output, and the level
+    /// at which the engine wakes to render more.
+    pub output_buffer_secs: f32,
+    pub output_refill_secs: f32,
+    pub limiter: bool,
+}
+
+impl Default for PlayerOptions {
+    fn default() -> Self {
+        Self {
+            fades: FadeSettings::default(),
+            queue_is_albums: false,
+            ahead: AheadOptions::default(),
+            output_buffer_secs: 1.0,
+            output_refill_secs: 0.5,
+            limiter: true,
+        }
+    }
+}
+
+/// Something the player reports. `index` is the track's place in the queue.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PlayerEvent {
+    /// The track's first frame was mixed in.
+    Started { id: u64, index: usize },
+    /// The track became the one to show as playing.
+    NowPlaying { id: u64, index: usize },
+    Ended { id: u64, index: usize },
+    /// The track could not be opened, or broke off part-way.
+    TrackError { id: u64, index: usize, message: String },
+    /// Playback is waiting for a track's data, or has stopped waiting.
+    Buffering { waiting: bool },
+    /// Nothing is left to play.
+    QueueEnded,
+    /// How the track at `to` will follow the one before it.
+    JoinPlanned { to: usize, plan: Box<Plan> },
+    /// The output changed its sample rate and playback was rebuilt for it.
+    RateChanged { rate: u32 },
+    /// The output stopped working.
+    OutputLost { message: String },
+}
+
+/// Where playback is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Position {
+    pub id: u64,
+    pub index: usize,
+    /// Frames into the track, at `rate`.
+    pub frame: u64,
+    pub rate: u32,
+}
+
+impl Position {
+    pub fn seconds(&self) -> f64 {
+        self.frame as f64 / self.rate.max(1) as f64
+    }
+}
+
+/// Counters for judging how much work playback takes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlayerStats {
+    /// Times the engine thread woke up.
+    pub engine_wakes: u64,
+    /// Blocks rendered, and how many of them were a single track passed
+    /// through untouched.
+    pub blocks: u64,
+    pub plain_blocks: u64,
+    /// Times decoding threads woke to refill their buffers.
+    pub decode_bursts: u64,
+    pub output: OutputStats,
+}
+
+enum Command {
+    SetQueue { items: Vec<QueueItem>, index: usize, frame: u64 },
+    Append(Vec<QueueItem>),
+    Pause,
+    Resume,
+    Seek(u64),
+    Next,
+    Jump(usize),
+    Audition(f32),
+    Stop,
+    SetFades(FadeSettings),
+    Shutdown,
+}
+
+/// A point where the shown track or its position jumped: from output frame
+/// `fed` on, queue entry `index` plays from `frame`.
+#[derive(Clone, Copy)]
+struct Marker {
+    fed: u64,
+    id: u64,
+    index: usize,
+    frame: u64,
+    /// False once the queue has run out: the position stays at `frame`.
+    moving: bool,
+}
+
+struct Status {
+    commands: Mutex<VecDeque<Command>>,
+    markers: Mutex<Vec<Marker>>,
+    output: Mutex<Option<Arc<output::Shared>>>,
+    rate: AtomicU64,
+    paused: AtomicBool,
+    engine_wakes: AtomicU64,
+    blocks: AtomicU64,
+    plain_blocks: AtomicU64,
+    decode_bursts: AtomicU64,
+}
+
+/// Plays a queue of tracks. Dropping it stops playback.
+pub struct Player {
+    status: Arc<Status>,
+    engine: Thread,
+    thread: Option<JoinHandle<()>>,
+    events: Receiver<PlayerEvent>,
+}
+
+impl Player {
+    /// Starts the engine on `output`.
+    pub fn new(output: Box<dyn Output>, options: PlayerOptions) -> Result<Self, String> {
+        let status = Arc::new(Status {
+            commands: Mutex::new(VecDeque::new()),
+            markers: Mutex::new(Vec::new()),
+            output: Mutex::new(None),
+            rate: AtomicU64::new(u64::from(output.rate())),
+            paused: AtomicBool::new(false),
+            engine_wakes: AtomicU64::new(0),
+            blocks: AtomicU64::new(0),
+            plain_blocks: AtomicU64::new(0),
+            decode_bursts: AtomicU64::new(0),
+        });
+        let (tx, events) = channel();
+        let (ready_tx, ready_rx) = channel();
+        let for_engine = status.clone();
+        let handle = thread::Builder::new()
+            .name("rustyamp-engine".into())
+            .spawn(move || match Engine::new(output, options, for_engine, tx) {
+                Ok(mut engine) => {
+                    let _ = ready_tx.send(Ok(()));
+                    engine.run();
+                }
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        ready_rx.recv().map_err(|_| "the engine thread ended early".to_string())??;
+        Ok(Self { status, engine: handle.thread().clone(), thread: Some(handle), events })
+    }
+
+    fn send(&self, command: Command) {
+        if let Ok(mut queue) = self.status.commands.lock() {
+            queue.push_back(command);
+        }
+        self.engine.unpark();
+    }
+
+    /// Replaces the queue and plays `items[index]` from `frame`.
+    pub fn set_queue(&self, items: Vec<QueueItem>, index: usize, frame: u64) {
+        self.send(Command::SetQueue { items, index, frame });
+    }
+
+    /// Adds tracks to the end of the queue.
+    pub fn append(&self, items: Vec<QueueItem>) {
+        self.send(Command::Append(items));
+    }
+
+    pub fn pause(&self) {
+        self.send(Command::Pause);
+    }
+
+    pub fn resume(&self) {
+        self.send(Command::Resume);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.status.paused.load(Ordering::Acquire)
+    }
+
+    /// Seeks in the track shown as playing, in frames at [`Player::rate`].
+    pub fn seek(&self, frame: u64) {
+        self.send(Command::Seek(frame));
+    }
+
+    pub fn seek_seconds(&self, seconds: f64) {
+        self.seek((seconds.max(0.0) * self.rate() as f64) as u64);
+    }
+
+    /// Moves on to the next track now.
+    pub fn next(&self) {
+        self.send(Command::Next);
+    }
+
+    /// Plays the queue entry at `index` from its start.
+    pub fn jump(&self, index: usize) {
+        self.send(Command::Jump(index));
+    }
+
+    /// Skips ahead in the current track to `lead_secs` before the coming
+    /// transition, to hear it without waiting for it.
+    pub fn audition(&self, lead_secs: f32) {
+        self.send(Command::Audition(lead_secs));
+    }
+
+    pub fn stop(&self) {
+        self.send(Command::Stop);
+    }
+
+    pub fn set_fades(&self, fades: FadeSettings) {
+        self.send(Command::SetFades(fades));
+    }
+
+    /// What has happened since the last look.
+    pub fn events(&self) -> &Receiver<PlayerEvent> {
+        &self.events
+    }
+
+    /// The rate the engine and its output run at.
+    pub fn rate(&self) -> u32 {
+        self.status.rate.load(Ordering::Acquire) as u32
+    }
+
+    /// What the listener is hearing now: buffered audio and the output's
+    /// own delay are taken into account.
+    pub fn position(&self) -> Option<Position> {
+        let shared = self.status.output.lock().ok()?.clone()?;
+        let heard = shared.taken_frames().saturating_sub(shared.latency_frames());
+        let markers = self.status.markers.lock().ok()?;
+        let marker = markers.iter().rev().find(|m| m.fed <= heard).or(markers.first())?;
+        Some(Position {
+            id: marker.id,
+            index: marker.index,
+            frame: marker.frame + if marker.moving { heard.saturating_sub(marker.fed) } else { 0 },
+            rate: self.rate(),
+        })
+    }
+
+    pub fn stats(&self) -> PlayerStats {
+        let output = self.status.output.lock().ok().and_then(|o| o.as_ref().map(|s| s.stats())).unwrap_or_default();
+        PlayerStats {
+            engine_wakes: self.status.engine_wakes.load(Ordering::Relaxed),
+            blocks: self.status.blocks.load(Ordering::Relaxed),
+            plain_blocks: self.status.plain_blocks.load(Ordering::Relaxed),
+            decode_bursts: self.status.decode_bursts.load(Ordering::Relaxed),
+            output,
+        }
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.send(Command::Shutdown);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// A track handed to the mixer.
+struct Lined {
+    index: usize,
+    probe: AheadProbe,
+    /// Decoding bursts already added to the statistics.
+    counted: u64,
+}
+
+struct Engine {
+    rate: u32,
+    /// The output plays at the pace of time, so waiting must be covered.
+    realtime: bool,
+    options: PlayerOptions,
+    status: Arc<Status>,
+    events: Sender<PlayerEvent>,
+    output: Box<dyn Output>,
+    drain: SharedDrain,
+    feed: Feed,
+    mixer: QueueMixer,
+    limiter: Limiter,
+    block: Vec<f32>,
+    queue: Vec<QueueItem>,
+    /// Changes whenever the queue is replaced, so mixer events from an old
+    /// queue are not mistaken for the new one's.
+    generation: u64,
+    current: Option<Lined>,
+    next: Option<Lined>,
+    last_ended: Option<usize>,
+    /// Playback was stopped on purpose.
+    halted: bool,
+    paused: bool,
+    /// No audio has been rendered since playback (re)started.
+    starting: bool,
+    held_since: Option<Instant>,
+    hold_reported: bool,
+    idle: bool,
+}
+
+impl Engine {
+    fn new(
+        output: Box<dyn Output>,
+        options: PlayerOptions,
+        status: Arc<Status>,
+        events: Sender<PlayerEvent>,
+    ) -> Result<Self, String> {
+        let rate = output.rate();
+        let (feed, drain) = output::buffer(rate, options.output_buffer_secs, options.output_refill_secs, thread::current());
+        if let Ok(mut slot) = status.output.lock() {
+            *slot = Some(feed.shared());
+        }
+        feed.set_finished(true);
+        let mut limiter = Limiter::new(rate);
+        limiter.enabled = options.limiter;
+        let mut engine = Self {
+            rate,
+            realtime: output.realtime(),
+            options,
+            status,
+            events,
+            output,
+            drain: Arc::new(Mutex::new(drain)),
+            feed,
+            mixer: QueueMixer::new(rate),
+            limiter,
+            block: vec![0.0; BLOCK_FRAMES * CHANNELS],
+            queue: Vec::new(),
+            generation: 0,
+            current: None,
+            next: None,
+            last_ended: None,
+            halted: false,
+            paused: false,
+            starting: true,
+            held_since: None,
+            hold_reported: false,
+            idle: true,
+        };
+        engine.output.start(engine.drain.clone())?;
+        Ok(engine)
+    }
+
+    fn emit(&self, event: PlayerEvent) {
+        let _ = self.events.send(event);
+    }
+
+    fn mixer_id(&self, index: usize) -> u64 {
+        (self.generation << 32) | index as u64
+    }
+
+    /// The queue index a mixer id stands for, if it is from this queue.
+    fn index_of(&self, mixer_id: u64) -> Option<usize> {
+        (mixer_id >> 32 == self.generation).then_some((mixer_id & 0xFFFF_FFFF) as usize)
+    }
+
+    /// The track's length in frames at the engine's rate.
+    fn frames_of(&self, item: &QueueItem) -> u64 {
+        match item.analysis.as_ref() {
+            Some(a) if a.profile.rate == self.rate => a.profile.frames_total,
+            Some(a) if a.profile.rate > 0 => {
+                (u128::from(a.profile.frames_total) * u128::from(self.rate) / u128::from(a.profile.rate)) as u64
+            }
+            _ => UNKNOWN_FRAMES,
+        }
+    }
+
+    fn open(&self, index: usize) -> (Box<dyn PcmSource>, Lined) {
+        let (open, rate) = (self.queue[index].open.clone(), self.rate);
+        let source = DecodeAhead::start(rate, self.options.ahead, move || open(rate));
+        let lined = Lined { index, probe: source.probe(), counted: 0 };
+        (Box::new(source), lined)
+    }
+
+    /// Drops what is buffered for the output, after a jump of any kind.
+    fn cut(&mut self) {
+        self.feed.flush();
+        // Silence until the new audio is ready is expected, not a fault.
+        self.feed.set_finished(true);
+        self.limiter = Limiter::new(self.rate);
+        self.limiter.enabled = self.options.limiter;
+        self.starting = true;
+        self.release_hold();
+    }
+
+    /// Plays from `index` now, dropping what was buffered before.
+    fn play(&mut self, index: usize, frame: u64) {
+        if index >= self.queue.len() {
+            self.retire_counts();
+            self.mixer.stop();
+            self.current = None;
+            self.next = None;
+            self.halted = true;
+            self.cut();
+            return;
+        }
+        self.start(index, frame);
+        self.cut();
+    }
+
+    /// Puts the track at `index` on the mixer as the current one.
+    fn start(&mut self, index: usize, frame: u64) {
+        self.retire_counts();
+        self.halted = false;
+        let (source, lined) = self.open(index);
+        let total = self.frames_of(&self.queue[index]);
+        self.mixer.play_now(self.mixer_id(index), source, total);
+        if frame > 0 {
+            self.mixer.seek_current(frame);
+        }
+        self.current = Some(lined);
+        self.next = None;
+        self.idle = false;
+        self.line_up();
+    }
+
+    /// Hands the mixer the track after the current one, with the plan for
+    /// getting there.
+    fn line_up(&mut self) {
+        let Some(current) = self.current.as_ref().map(|c| c.index) else { return };
+        let index = current + 1;
+        if self.next.is_some() || index >= self.queue.len() {
+            return;
+        }
+        let (from, to) = (&self.queue[current], &self.queue[index]);
+        let plan = match (from.analysis.as_ref(), to.analysis.as_ref()) {
+            (Some(a), Some(b)) => plan_join(
+                &self.options.fades,
+                self.options.queue_is_albums,
+                &JoinTrack { analysis: a, tag: &from.tag, gain_db: from.gain_db },
+                &JoinTrack { analysis: b, tag: &to.tag, gain_db: to.gain_db },
+            ),
+            _ => Plan::default(),
+        };
+        let (source, lined) = self.open(index);
+        let total = self.frames_of(&self.queue[index]);
+        let planned = Box::new(plan.clone());
+        if self.mixer.set_next(self.mixer_id(index), source, total, plan) {
+            self.next = Some(lined);
+            self.emit(PlayerEvent::JoinPlanned { to: index, plan: planned });
+        }
+    }
+
+    /// Brings the count of decoding bursts up to date.
+    fn retire_counts(&mut self) {
+        for lined in self.current.iter_mut().chain(self.next.iter_mut()) {
+            let bursts = lined.probe.bursts();
+            self.status.decode_bursts.fetch_add(bursts - lined.counted, Ordering::Relaxed);
+            lined.counted = bursts;
+        }
+    }
+
+    fn release_hold(&mut self) {
+        if self.held_since.take().is_some() {
+            self.feed.set_hold(false);
+            if self.hold_reported {
+                self.hold_reported = false;
+                self.emit(PlayerEvent::Buffering { waiting: false });
+            }
+        }
+    }
+
+    fn apply(&mut self, command: Command) -> bool {
+        match command {
+            Command::SetQueue { items, index, frame } => {
+                self.queue = items;
+                self.generation += 1;
+                self.play(index, frame);
+            }
+            Command::Append(items) => {
+                self.queue.extend(items);
+                // Carry on if the queue had run out; otherwise the new
+                // tracks may include the one to line up next.
+                let after = self.last_ended.map_or(0, |i| i + 1);
+                if self.idle && !self.halted && after < self.queue.len() {
+                    self.play(after, 0);
+                } else {
+                    self.line_up();
+                }
+            }
+            Command::Pause | Command::Resume => {
+                self.paused = matches!(command, Command::Pause);
+                self.status.paused.store(self.paused, Ordering::Release);
+                self.feed.set_paused(self.paused);
+            }
+            Command::Seek(frame) => {
+                if self.mixer.seek_current(frame) {
+                    self.cut();
+                }
+            }
+            Command::Next => {
+                let after = self.shown_index().map_or(0, |i| i + 1);
+                if self.next.as_ref().is_some_and(|n| n.index == after) && self.mixer.skip_to_next() {
+                    self.cut();
+                } else {
+                    self.play(after, 0);
+                }
+            }
+            Command::Jump(index) => self.play(index, 0),
+            Command::Audition(lead_secs) => {
+                let lead = (lead_secs.max(0.0) * self.rate as f32) as u64;
+                if let Some(start) = self.mixer.next_starts_at() {
+                    let to = start.saturating_sub(lead);
+                    if self.mixer.current_position().is_some_and(|(_, at)| at < to) {
+                        self.mixer.skip_current_to(to);
+                        self.cut();
+                    }
+                }
+            }
+            Command::Stop => {
+                let end = self.queue.len();
+                self.play(end, 0);
+            }
+            Command::SetFades(fades) => {
+                self.options.fades = fades;
+                // Plan the coming join again, unless it is already audible.
+                if self.next.is_some() && self.mixer.clear_next() {
+                    self.next = None;
+                    self.line_up();
+                }
+            }
+            Command::Shutdown => return false,
+        }
+        true
+    }
+
+    fn shown_index(&self) -> Option<usize> {
+        self.mixer.shown_position().and_then(|(id, _)| self.index_of(id))
+    }
+
+    /// Notes where the shown track is as of the next frame fed, if that is
+    /// not where the last note says it would be.
+    fn mark(&mut self) {
+        let Some((mixer_id, frame)) = self.mixer.shown_position() else { return };
+        let Some(index) = self.index_of(mixer_id) else { return };
+        let fed = self.feed.fed_frames() + self.limiter.latency() as u64;
+        let Ok(mut markers) = self.status.markers.lock() else { return };
+        if let Some(last) = markers.last() {
+            if last.moving
+                && last.index == index
+                && last.id == self.queue[index].id
+                && last.frame + (fed - last.fed) == frame
+            {
+                return;
+            }
+        }
+        // Keep the note the listener is in, and what follows it.
+        let heard = self.feed.taken_frames();
+        if let Some(keep) = markers.iter().rposition(|m| m.fed <= heard) {
+            markers.drain(..keep);
+        }
+        markers.push(Marker { fed, id: self.queue[index].id, index, frame, moving: true });
+    }
+
+    fn handle_mixer_events(&mut self) {
+        let events: Vec<QueueEvent> = self.mixer.drain_events().collect();
+        self.mixer.drop_retired();
+        for event in events {
+            match event {
+                QueueEvent::Started { id } => {
+                    if let Some(index) = self.index_of(id) {
+                        self.emit(PlayerEvent::Started { id: self.queue[index].id, index });
+                    }
+                }
+                QueueEvent::NowPlaying { id } => {
+                    if let Some(index) = self.index_of(id) {
+                        self.emit(PlayerEvent::NowPlaying { id: self.queue[index].id, index });
+                    }
+                }
+                QueueEvent::Ended { id } => {
+                    let Some(index) = self.index_of(id) else { continue };
+                    self.retire_counts();
+                    if let Some(c) = self.current.as_ref().filter(|c| c.index == index) {
+                        if let Some(message) = c.probe.error() {
+                            self.emit(PlayerEvent::TrackError { id: self.queue[index].id, index, message });
+                        }
+                    }
+                    self.emit(PlayerEvent::Ended { id: self.queue[index].id, index });
+                    self.last_ended = Some(index);
+                    // The track that was next is the current one now.
+                    if self.current.as_ref().is_some_and(|c| c.index == index) {
+                        self.current = self.next.take();
+                    }
+                }
+                QueueEvent::NextDropped { .. } => self.next = None,
+                QueueEvent::Idle => {
+                    // A track that ended as soon as it began (a broken
+                    // one, say) leaves the mixer empty before the one
+                    // after it could be lined up. Carry on with that one.
+                    let after = self.last_ended.map_or(usize::MAX, |i| i + 1);
+                    if after < self.queue.len() && !self.halted {
+                        self.start(after, 0);
+                        continue;
+                    }
+                    self.idle = true;
+                    self.feed.set_finished(true);
+                    // The position stops where the last track ended.
+                    let fed = self.feed.fed_frames() + self.limiter.latency() as u64;
+                    if let Ok(mut markers) = self.status.markers.lock() {
+                        if let Some(last) = markers.last().copied().filter(|m| m.moving) {
+                            let frame = last.frame + fed.saturating_sub(last.fed);
+                            markers.push(Marker { fed, frame, moving: false, ..last });
+                        }
+                    }
+                    self.emit(PlayerEvent::QueueEnded);
+                }
+            }
+        }
+        if !self.idle {
+            self.line_up();
+        }
+    }
+
+    /// Renders until the output buffer is full, the queue runs out, or a
+    /// track's data is not there yet. Returns how long to sleep.
+    fn render(&mut self) -> Duration {
+        let rate = self.rate as f32;
+        while !self.idle && self.feed.room() >= BLOCK_FRAMES {
+            // A track that is behind: wait for it instead of stalling the
+            // whole engine inside a read.
+            let need = if self.held_since.is_some() { (RESUME_WITH_SECS * rate) as u64 } else { 4 * BLOCK_FRAMES as u64 };
+            if self.mixer.starved(need) {
+                let running_dry = self.feed.level() < (HOLD_BELOW_SECS * rate) as usize;
+                if self.realtime && !self.starting && running_dry {
+                    if self.held_since.is_none() {
+                        self.held_since = Some(Instant::now());
+                        self.feed.set_hold(true);
+                    } else if !self.hold_reported
+                        && self.held_since.is_some_and(|since| since.elapsed() >= REPORT_HOLD_AFTER)
+                    {
+                        self.hold_reported = true;
+                        self.emit(PlayerEvent::Buffering { waiting: true });
+                    }
+                }
+                return Duration::from_millis(5);
+            }
+            self.release_hold();
+
+            let plain = self.mixer.is_plain(BLOCK_FRAMES as u64);
+            self.limiter.set_passing(plain);
+            self.mark();
+            self.mixer.render(&mut self.block);
+            self.limiter.process(&mut self.block);
+            self.feed.push(&self.block);
+            if self.starting {
+                self.starting = false;
+                self.feed.set_finished(false);
+            }
+            self.status.blocks.fetch_add(1, Ordering::Relaxed);
+            if plain {
+                self.status.plain_blocks.fetch_add(1, Ordering::Relaxed);
+            }
+            self.handle_mixer_events();
+        }
+        self.retire_counts();
+        // The output wakes the engine when its buffer runs low; this is
+        // only a fallback.
+        Duration::from_secs(2)
+    }
+
+    fn rebuild_for_rate(&mut self, rate: u32) {
+        // Where the listener is, in seconds, to carry on from there.
+        let shown = self.mixer.shown_position().and_then(|(id, frame)| Some((self.index_of(id)?, frame)));
+        let old_rate = self.rate;
+        self.output.stop();
+        self.rate = rate;
+        self.status.rate.store(u64::from(rate), Ordering::Release);
+        let (feed, drain) =
+            output::buffer(rate, self.options.output_buffer_secs, self.options.output_refill_secs, thread::current());
+        feed.set_paused(self.paused);
+        if let Ok(mut slot) = self.status.output.lock() {
+            *slot = Some(feed.shared());
+        }
+        if let Ok(mut markers) = self.status.markers.lock() {
+            markers.clear();
+        }
+        self.feed = feed;
+        self.drain = Arc::new(Mutex::new(drain));
+        self.mixer = QueueMixer::new(rate);
+        self.current = None;
+        self.next = None;
+        if let Some((index, frame)) = shown {
+            let frame = (u128::from(frame) * u128::from(rate) / u128::from(old_rate.max(1))) as u64;
+            self.play(index, frame);
+        } else {
+            self.cut();
+            self.feed.set_finished(true);
+        }
+        if let Err(message) = self.output.start(self.drain.clone()) {
+            self.emit(PlayerEvent::OutputLost { message });
+        }
+        self.emit(PlayerEvent::RateChanged { rate });
+    }
+
+    fn run(&mut self) {
+        loop {
+            self.status.engine_wakes.fetch_add(1, Ordering::Relaxed);
+            loop {
+                let command = self.status.commands.lock().ok().and_then(|mut q| q.pop_front());
+                match command {
+                    Some(command) => {
+                        if !self.apply(command) {
+                            self.output.stop();
+                            return;
+                        }
+                    }
+                    None => break,
+                }
+            }
+            match self.output.poll() {
+                Some(OutputChange::Rate(rate)) if rate != self.rate => self.rebuild_for_rate(rate),
+                Some(OutputChange::Rate(_)) => {
+                    if let Err(message) = self.output.start(self.drain.clone()) {
+                        self.emit(PlayerEvent::OutputLost { message });
+                    }
+                }
+                Some(OutputChange::Lost(message)) => self.emit(PlayerEvent::OutputLost { message }),
+                None => {}
+            }
+            let sleep = self.render();
+            // A command that arrived meanwhile has already unparked us.
+            thread::park_timeout(sleep);
+        }
+    }
+}

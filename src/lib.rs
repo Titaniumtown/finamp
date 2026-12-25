@@ -5,8 +5,12 @@ pub mod ahead;
 pub mod analysis;
 pub mod cache;
 pub mod decode;
+#[cfg(feature = "device")]
+pub mod device;
 pub mod dsp;
 pub mod fades;
+pub mod output;
+pub mod player;
 pub mod store;
 pub mod source;
 pub mod sweeter;
