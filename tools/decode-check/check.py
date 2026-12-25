@@ -1,14 +1,14 @@
 """Checks the engine's decoding against ffmpeg.
 
 Takes lossless tracks, makes Opus (and, for information, MP3, AAC and
-Vorbis) copies of them, and compares what `fe-decode` gives with what
+Vorbis) copies of them, and compares what `rustyamp-decode` gives with what
 ffmpeg gives: the audio itself, its exact length, where a seek lands, the
 tags, and the processor time used.
 
   check.py [quick|full]
 
 Environment: DECODE_TRACKS (folder of .flac files), DECODE_TMP (work
-folder), DECODE_ENGINE (the fe-decode binary).
+folder), DECODE_ENGINE (the rustyamp-decode binary).
 """
 import json, os, random, subprocess, sys, zlib
 import numpy as np
@@ -17,7 +17,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
 TRACKS = os.environ.get("DECODE_TRACKS", os.path.join(ROOT, "..", "music-work", "tracks"))
 TMP = os.environ.get("DECODE_TMP", os.path.join(ROOT, "..", "music-work", "decode-tmp"))
-ENGINE = os.environ.get("DECODE_ENGINE", os.path.join(ROOT, "target", "release", "fe-decode"))
+ENGINE = os.environ.get("DECODE_ENGINE", os.path.join(ROOT, "target", "release", "rustyamp-decode"))
 
 MODE = sys.argv[1] if len(sys.argv) > 1 else "quick"
 COUNT = {"quick": 8, "full": 60}[MODE]

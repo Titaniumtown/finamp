@@ -1,7 +1,7 @@
 //! Renders a list of tracks with transitions to a WAV file, for checking the
-//! engine without an audio device. Same engine path as `fe-play`.
+//! engine without an audio device. Same engine path as `rustyamp-play`.
 //!
-//! Usage: fe-render [--fade off|crossfade|sweet|sweeter] [--max SECS]
+//! Usage: rustyamp-render [--fade off|crossfade|sweet|sweeter] [--max SECS]
 //!                  [--crossfade SECS] [--cache DIR | --no-cache]
 //!                  [--lead SECS] [--rate HZ] -o OUT.wav TRACK TRACK [TRACK...]
 //!

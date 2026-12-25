@@ -1,6 +1,6 @@
 //! Plans the transition between consecutive tracks and prints the result.
 //!
-//! Usage: fe-plan [--max SECS] TRACK TRACK [TRACK...]
+//! Usage: rustyamp-plan [--max SECS] TRACK TRACK [TRACK...]
 
 use std::path::PathBuf;
 use std::time::Instant;

@@ -1,6 +1,6 @@
 //! Plays a list of tracks through the default audio device with transitions.
 //!
-//! Usage: fe-play [--fade off|crossfade|sweet|sweeter] [--max SECS]
+//! Usage: rustyamp-play [--fade off|crossfade|sweet|sweeter] [--max SECS]
 //!                [--crossfade SECS] [--cache DIR | --no-cache] [--tail SECS]
 //!                TRACK TRACK [TRACK...]
 //!

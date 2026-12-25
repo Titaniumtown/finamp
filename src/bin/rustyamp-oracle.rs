@@ -1,9 +1,9 @@
 //! Dumps the engine's edge analysis and transition plans as JSON, in the
 //! same layout as the reference harness, so the two can be compared.
 //!
-//! Usage: fe-oracle prep TRACK OUT.f32      write mono 11025 Hz float audio
-//!        fe-oracle edges MONO.f32
-//!        fe-oracle plan A.f32 B.f32 MAX_OVERLAP
+//! Usage: rustyamp-oracle prep TRACK OUT.f32      write mono 11025 Hz float audio
+//!        rustyamp-oracle edges MONO.f32
+//!        rustyamp-oracle plan A.f32 B.f32 MAX_OVERLAP
 
 use std::io::Write;
 use std::path::Path;
@@ -462,7 +462,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 mv
             );
         }
-        _ => return Err("usage: fe-oracle prep TRACK OUT.f32 | edges MONO.f32 | plan A.f32 B.f32 MAX".into()),
+        _ => return Err("usage: rustyamp-oracle prep TRACK OUT.f32 | edges MONO.f32 | plan A.f32 B.f32 MAX".into()),
     }
     Ok(())
 }

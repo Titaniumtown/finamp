@@ -1,6 +1,6 @@
 //! Prints the edge analysis of audio files: tempo, key, loudness, structure.
 //!
-//! Usage: fe-edges TRACK [TRACK...]
+//! Usage: rustyamp-edges TRACK [TRACK...]
 
 use std::path::PathBuf;
 use std::time::Instant;

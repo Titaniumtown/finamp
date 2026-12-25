@@ -19,7 +19,7 @@ symphonia = { version = "0.6.1", features = ["all"] }
 default = ["device", "opus"]
 # Opus decoding with the reference C library, built from source and linked in.
 opus = ["dep:opusic-sys"]
-# Output to the system's audio device (the `fe-play` tool). Leave it out to
+# Output to the system's audio device (the `rustyamp-play` tool). Leave it out to
 # build the engine without an audio backend, for instance when cross-compiling.
 device = ["dep:cpal", "dep:rtrb"]
 # Development only: run a reference vocal network from an external parameter
@@ -30,6 +30,6 @@ dev-reference-vocal = []
 fast-stretch = []
 
 [[bin]]
-name = "fe-play"
-path = "src/bin/fe-play.rs"
+name = "rustyamp-play"
+path = "src/bin/rustyamp-play.rs"
 required-features = ["device"]

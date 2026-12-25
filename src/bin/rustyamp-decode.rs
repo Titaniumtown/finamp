@@ -1,7 +1,7 @@
 //! Decodes a file to raw interleaved stereo (32-bit float, little-endian)
 //! and reports what it found, for checking the decoder against others.
 //!
-//!   fe-decode FILE [--out RAW] [--rate HZ] [--seek FRAME] [--frames N]
+//!   rustyamp-decode FILE [--out RAW] [--rate HZ] [--seek FRAME] [--frames N]
 //!
 //! Without `--rate` the track is decoded at its own rate. `--seek` starts
 //! at that frame; `--frames` stops after that many.
@@ -29,7 +29,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => file = Some(a.clone()),
         }
     }
-    let file = file.ok_or("usage: fe-decode FILE [--out RAW] [--rate HZ] [--seek FRAME] [--frames N]")?;
+    let file = file.ok_or("usage: rustyamp-decode FILE [--out RAW] [--rate HZ] [--seek FRAME] [--frames N]")?;
     let mut sink: Option<std::io::BufWriter<std::fs::File>> = match &out {
         Some(p) => Some(std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(p)?)),
         None => None,
