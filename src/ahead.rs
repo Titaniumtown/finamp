@@ -27,11 +27,19 @@ pub struct AheadOptions {
     pub buffer_secs: f32,
     /// The worker refills once less than this is left.
     pub refill_below_secs: f32,
+    /// The most frames the buffer holds, to bound its memory at high
+    /// sample rates: both times above shrink together to fit, though the
+    /// buffer never holds less than [`LEAST_SECS`] seconds.
+    pub max_frames: usize,
 }
+
+/// However high the sample rate, the buffer holds this many seconds.
+pub const LEAST_SECS: f32 = 2.0;
 
 impl Default for AheadOptions {
     fn default() -> Self {
-        Self { buffer_secs: 8.0, refill_below_secs: 4.0 }
+        // Eight seconds up to 48 kHz, 3 MB; four at 96 kHz, two at 192 kHz.
+        Self { buffer_secs: 8.0, refill_below_secs: 4.0, max_frames: 384_000 }
     }
 }
 
@@ -80,6 +88,15 @@ pub struct DecodeAhead {
     refill_below: usize,
 }
 
+/// The buffer's size and the level it is refilled below, in samples.
+fn sizes(rate: u32, options: &AheadOptions) -> (usize, usize) {
+    let most = (options.max_frames as f32 / rate.max(1) as f32).max(LEAST_SECS);
+    let fit = (most / options.buffer_secs.max(0.05)).min(1.0);
+    let samples = |secs: f32| ((secs.max(0.05) * fit * rate as f32) as usize).max(CHUNK_FRAMES) * CHANNELS;
+    let capacity = samples(options.buffer_secs);
+    (capacity, samples(options.refill_below_secs).min(capacity))
+}
+
 impl DecodeAhead {
     /// Starts a worker that opens the source with `open` and decodes ahead.
     /// `rate` is the rate the source plays at, to size the buffer.
@@ -87,9 +104,7 @@ impl DecodeAhead {
     where
         F: FnOnce() -> Result<Box<dyn PcmSource>, String> + Send + 'static,
     {
-        let samples = |secs: f32| ((secs.max(0.05) * rate as f32) as usize).max(CHUNK_FRAMES) * CHANNELS;
-        let capacity = samples(options.buffer_secs);
-        let refill_below = samples(options.refill_below_secs).min(capacity);
+        let (capacity, refill_below) = sizes(rate, &options);
         let (tx, rx) = RingBuffer::<f32>::new(capacity);
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
@@ -400,7 +415,7 @@ mod tests {
     }
 
     fn counter(total: u64) -> DecodeAhead {
-        let options = AheadOptions { buffer_secs: 0.5, refill_below_secs: 0.25 };
+        let options = AheadOptions { buffer_secs: 0.5, refill_below_secs: 0.25, ..Default::default() };
         DecodeAhead::wrap(48_000, options, Box::new(Counter { at: 0, total, seekable: true }))
     }
 
@@ -468,6 +483,24 @@ mod tests {
             full_enough(&source);
             assert_eq!(read_frames(&mut source, 1)[0], target as f32);
         }
+    }
+
+    #[test]
+    fn the_buffer_is_bounded_at_high_sample_rates() {
+        let o = AheadOptions::default();
+        let seconds = |rate: u32| {
+            let (capacity, refill) = sizes(rate, &o);
+            (capacity as f32 / (rate as usize * CHANNELS) as f32, refill as f32 / (rate as usize * CHANNELS) as f32)
+        };
+        assert_eq!(seconds(44_100), (8.0, 4.0));
+        assert_eq!(seconds(48_000), (8.0, 4.0));
+        assert_eq!(seconds(96_000), (4.0, 2.0));
+        assert_eq!(seconds(192_000), (2.0, 1.0));
+        // Never less than two seconds.
+        assert_eq!(seconds(384_000), (2.0, 1.0));
+        // A smaller buffer asked for is left as asked.
+        let small = AheadOptions { buffer_secs: 0.5, refill_below_secs: 0.25, ..o };
+        assert_eq!(sizes(48_000, &small), (48_000, 24_000));
     }
 
     #[test]

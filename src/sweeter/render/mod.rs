@@ -54,7 +54,10 @@ pub struct StretchedSource {
     inner: Box<dyn PcmSource>,
     rate_at: RateFn,
     sr: f64,
-    stretcher: TimeStretcher,
+    /// There only while it is switched in: it holds several megabytes,
+    /// and most tracks are never stretched.
+    stretcher: Option<TimeStretcher>,
+    rate: u32,
     engaged: bool,
     /// Output frame at which the stretcher was switched in.
     engaged_at: u64,
@@ -73,7 +76,8 @@ impl StretchedSource {
             inner,
             rate_at,
             sr: rate.max(1) as f64,
-            stretcher: TimeStretcher::new(rate),
+            stretcher: None,
+            rate,
             engaged: false,
             engaged_at: 0,
             engage_next_at: None,
@@ -117,7 +121,7 @@ impl PcmSource for StretchedSource {
                 }
                 if self.engage_next_at == Some(self.out_frames) {
                     self.engage_next_at = None;
-                    self.stretcher.reset();
+                    self.stretcher = Some(TimeStretcher::new(self.rate));
                     self.engaged = true;
                     self.engaged_at = self.out_frames;
                     continue;
@@ -179,21 +183,26 @@ impl PcmSource for StretchedSource {
                 continue;
             }
 
-            let got = self.stretcher.pull(&mut out[done * CHANNELS..total * CHANNELS]);
+            let Some(stretcher) = self.stretcher.as_mut() else {
+                self.engaged = false;
+                continue;
+            };
+            let got = stretcher.pull(&mut out[done * CHANNELS..total * CHANNELS]);
             done += got;
             self.out_frames += got as u64;
             if done == total {
                 break;
             }
-            if self.stretcher.is_passthrough() && self.stretcher.available() == 0 {
+            if stretcher.is_passthrough() && stretcher.available() == 0 {
                 // Everything the stretcher held has been played; from here
                 // the wrapped source continues seamlessly.
-                self.shift_total += self.stretcher.shift_frames();
+                self.shift_total += stretcher.shift_frames();
                 self.engaged = false;
+                self.stretcher = None;
                 continue;
             }
             if self.inner_ended {
-                if self.stretcher.available() == 0 {
+                if stretcher.available() == 0 {
                     break;
                 }
                 continue;
@@ -203,11 +212,11 @@ impl PcmSource for StretchedSource {
             let rate_at = &mut self.rate_at;
             let mut rate = |t: f64| rate_at(base + t);
             if fed > 0 {
-                self.stretcher.push_with(&self.feed[..fed * CHANNELS], &mut rate);
+                stretcher.push_with(&self.feed[..fed * CHANNELS], &mut rate);
             }
             if fed < FEED_FRAMES {
                 self.inner_ended = true;
-                self.stretcher.finish_with(&mut rate);
+                stretcher.finish_with(&mut rate);
             }
         }
         done
@@ -216,14 +225,14 @@ impl PcmSource for StretchedSource {
     fn seek(&mut self, frame: u64) -> bool {
         // Positions here count delivered frames, which differ from the
         // wrapped source's by whatever stretching has shifted so far.
-        let shift = self.shift_total + if self.engaged { self.stretcher.shift_frames() } else { 0 };
+        let shift = self.shift_total + self.stretcher.as_ref().map_or(0, |s| s.shift_frames());
         if !self.inner.seek((frame as i64 - shift).max(0) as u64) {
             return false;
         }
         if self.engaged {
             self.shift_total = shift;
         }
-        self.stretcher.reset();
+        self.stretcher = None;
         self.engaged = false;
         self.engage_next_at = None;
         self.inner_ended = false;

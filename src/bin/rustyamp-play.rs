@@ -41,10 +41,18 @@ use rustyamp::output::{NullOutput, Output};
 use rustyamp::player::{Player, PlayerEvent, PlayerOptions, QueueItem};
 use rustyamp::sweeter::planner::describe;
 
+#[path = "shared/heap.rs"]
+mod heap;
 #[path = "shared/meter.rs"]
 mod meter;
+
+#[global_allocator]
+static HEAP: heap::Counting = heap::Counting;
 #[path = "shared/mod.rs"]
 mod shared;
+
+/// The count of allocations at the last report.
+static ALLOCATIONS_BEFORE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn report(label: &str, usage: &meter::Usage, player: &Player, since: &mut rustyamp::player::PlayerStats) {
     // The engine's own threads; the stand-in device and this tool's main
@@ -60,19 +68,30 @@ fn report(label: &str, usage: &meter::Usage, player: &Player, since: &mut rustya
     println!(
         "{{\"report\":\"{label}\",\"seconds\":{:.1},\"cpu_s_per_hour\":{cpu:.3},\"wakeups_per_s\":{wakeups:.2},\
          \"engine_wakes_per_s\":{:.2},\"decode_bursts_per_s\":{:.3},\"blocks\":{},\"plain_blocks\":{},\
-         \"underrun_frames\":{},\"threads\":{{{}}}}}",
+         \"underrun_frames\":{},\"heap_mb\":{:.2},\"heap_peak_mb\":{:.2},\"allocations_per_s\":{:.1},\
+         \"threads\":{{{}}}}}",
         usage.seconds,
         (now.engine_wakes - since.engine_wakes) as f64 / usage.seconds,
         (now.decode_bursts - since.decode_bursts) as f64 / usage.seconds,
         now.blocks - since.blocks,
         now.plain_blocks - since.plain_blocks,
         now.output.underrun_frames - since.output.underrun_frames,
+        heap::live() as f64 / 1e6,
+        heap::peak() as f64 / 1e6,
+        (heap::allocations() - ALLOCATIONS_BEFORE.swap(heap::allocations(), std::sync::atomic::Ordering::Relaxed)) as f64
+            / usage.seconds,
         threads.join(",")
     );
+    heap::reset_peak();
     *since = now;
 }
 
 fn main() -> Result<(), shared::Error> {
+    // RUSTYAMP_HEAP_TRACE=BYTES prints where every request for that much
+    // memory or more comes from.
+    if let Some(bytes) = std::env::var("RUSTYAMP_HEAP_TRACE").ok().and_then(|v| v.parse().ok()) {
+        heap::trace_from(bytes);
+    }
     let options = shared::options(&["--output", "--for", "--report", "--analysis"])?;
     let extra = |name: &str| options.extra.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str());
     let run_for: Option<f64> = extra("--for").map(str::parse).transpose()?;
