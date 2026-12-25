@@ -28,7 +28,9 @@
 //!
 //! Commands: `{"op": "set_queue", "items": […], "index": 0,
 //! "position_ms": 0}`, `{"op": "set_upcoming", "items": […]}`,
-//! `{"op": "pause"}`, `{"op": "resume"}`, `{"op": "seek", "position_ms":
+//! `{"op": "precache", "items": […], "even_if_metered": false}` (fetch
+//! these into the cache for later, behind everything being played; the
+//! list replaces the one before), `{"op": "pause"}`, `{"op": "resume"}`, `{"op": "seek", "position_ms":
 //! 0}`, `{"op": "next"}`, `{"op": "stop"}`, `{"op": "ceiling", "bits":
 //! 128000}` (or null), `{"op": "network", "id": "wifi:home", "online":
 //! true, "metered": false, "bits": null}` (what the device is connected
@@ -81,7 +83,7 @@ use std::thread::JoinHandle;
 use rustyamp::analyzer::{AnalysisJob, Analyzer, AnalyzerEvent, Urgency};
 use rustyamp::fades::{FadeMode, FadeSettings};
 use rustyamp::net::jellyfin::{Jellyfin, JellyfinTrack, LADDER};
-use rustyamp::net::stream::{Delivery, StreamEvent, StreamOptions, StreamSpec, StreamTrack, Variant, Why};
+use rustyamp::net::stream::{Delivery, Stocked, StreamEvent, StreamOptions, StreamSpec, StreamTrack, Variant, Why};
 use rustyamp::net::{Net, NetOptions, Network, Request};
 use rustyamp::output::{ManualOutput, Output};
 use rustyamp::player::{Player, PlayerEvent, PlayerOptions, QueueItem};
@@ -168,6 +170,8 @@ pub struct Handle {
     /// Where what is learnt of each network is kept.
     memory: Arc<Namespace>,
     network: Network,
+    /// Tracks being fetched for later: see the "precache" command.
+    stocked: Vec<Stocked>,
     server: Option<Server>,
     ears: Arc<Ears>,
     events: Option<JoinHandle<()>>,
@@ -307,6 +311,7 @@ impl Handle {
             cache,
             memory,
             network,
+            stocked: Vec::new(),
             server,
             ears,
             events: Some(events),
@@ -441,6 +446,22 @@ impl Handle {
                 }
                 let items = self.items(&command["items"])?;
                 self.player.set_upcoming(items);
+            }
+            "precache" => {
+                // Those no longer asked for are let go; one that was
+                // well on its way is finished all the same.
+                let even_if_metered = command["even_if_metered"].as_bool().unwrap_or(false);
+                let mut stocked = Vec::new();
+                for item in command["items"].as_array().ok_or("no items")? {
+                    if item.get("path").is_some() {
+                        continue;
+                    }
+                    let id = item["id"].as_u64().ok_or("an item without an id")?;
+                    self.item(item)?;
+                    let track = self.study.streams.lock().ok().and_then(|streams| streams.get(&id).cloned());
+                    stocked.extend(track.and_then(|track| track.stock(even_if_metered)));
+                }
+                self.stocked = stocked;
             }
             "pause" => self.player.pause(),
             "resume" => self.player.resume(),

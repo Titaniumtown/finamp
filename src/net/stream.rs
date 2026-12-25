@@ -327,6 +327,37 @@ impl StreamTrack {
         }
     }
 
+    /// Fetches the track into the cache for later, in the best quality
+    /// allowed that is a file: for tracks further down the queue, or ones
+    /// first heard in a lesser quality. It goes after everything that is
+    /// being played or about to be, one file at a time, and is taken up
+    /// where it stopped if it is broken off. The fetching goes on while
+    /// what is returned is kept. `None` if there is nothing to do: it is
+    /// in the cache, or no quality allowed is a file; or, unless
+    /// `even_if_metered`, the network is paid for by the byte.
+    pub fn stock(&self, even_if_metered: bool) -> Option<Stocked> {
+        let shared = &self.shared;
+        if shared.net.metered() && !even_if_metered {
+            return None;
+        }
+        let variant = (0..shared.spec.variants.len()).find(|&i| {
+            let v = &shared.spec.variants[i];
+            shared.allowed(i) && v.cache_key.is_some() && matches!(v.delivery, Delivery::File(_))
+        })?;
+        if (0..=variant).any(|i| shared.cached(i)) {
+            return None;
+        }
+        let Delivery::File(request) = &shared.spec.variants[variant].delivery else { return None };
+        let fresh = shared.files.lock().unwrap_or_else(|p| p.into_inner())[variant].upgrade().is_none();
+        let feed = shared.file_feed(variant, request).ok()?;
+        if fresh && Arc::strong_count(&feed) == 1 {
+            // Nobody plays it: it waits its turn behind what is played.
+            feed.control.background.store(true, Ordering::Release);
+            feed.control.wake();
+        }
+        Some(Stocked { _feed: feed })
+    }
+
     /// The track for [`crate::analyzer::Analyzer`], as `id`: read from
     /// the cache, in the best quality that is whole there. `None` while
     /// none is; [`StreamEvent::Kept`] says when one has come. Analysing
@@ -350,6 +381,11 @@ impl StreamTrack {
     pub fn counts(&self) -> (u64, u64) {
         (self.shared.counts.moves.load(Ordering::Relaxed), self.shared.counts.waits.load(Ordering::Relaxed))
     }
+}
+
+/// A track being fetched for later: see [`StreamTrack::stock`].
+pub struct Stocked {
+    _feed: Arc<Feed>,
 }
 
 /// What a leg's reader and the source that plays it tell each other.
@@ -575,6 +611,8 @@ fn prepare_inner(
             let feed = shared.file_feed(variant, request)?;
             *fed.lock().unwrap_or_else(|p| p.into_inner()) = Some(feed.clone());
             feed.control.hold.store(false, Ordering::Release);
+            // It is wanted for playing now, whatever it was started for.
+            feed.control.background.store(false, Ordering::Release);
             feed.control.wake();
             let mut source = FileSource::new(TrackDecoder::open(watched(&feed), extension)?, rate)?;
             if start > 0 && !source.seek(start) {

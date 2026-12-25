@@ -42,6 +42,9 @@ pub(crate) struct Control {
     /// This many bytes past where the reader is are fetched whoever's
     /// turn it is: what playing needs soon.
     pub urgent: AtomicU64,
+    /// Fetched for later and not for playing: it goes after everything
+    /// else.
+    pub background: AtomicBool,
     /// The order it was started in: see [`Net::my_turn`].
     serial: u64,
     /// It has something to fetch and is not being held back.
@@ -70,6 +73,7 @@ impl Control {
             orphan: AtomicBool::new(false),
             ahead_limit: AtomicU64::new(0),
             urgent: AtomicU64::new(1 << 20),
+            background: AtomicBool::new(false),
             serial,
             wanting: AtomicBool::new(false),
             read_at: AtomicU64::new(0),
@@ -115,7 +119,9 @@ impl Control {
     /// be, then what nobody plays any more; among equals, the older.
     fn rank(&self, now: u64) -> (u8, u64) {
         let read = self.read_at.load(Ordering::Relaxed);
-        let class = if self.orphan.load(Ordering::Acquire) {
+        let class = if self.background.load(Ordering::Acquire) {
+            3
+        } else if self.orphan.load(Ordering::Acquire) {
             2
         } else if read > 0 && now.saturating_sub(read) < PLAYING {
             0
@@ -450,7 +456,8 @@ async fn ranged(net: Net, request: Request, filler: Arc<Filler>, control: Arc<Co
         let far = limit > 0 && gap.start > filler.read_end().saturating_add(limit);
         let held = control.hold.load(Ordering::Acquire) || far;
         control.set_wanting(!held, &net);
-        let urgent = gap.start < filler.read_end().saturating_add(control.urgent.load(Ordering::Relaxed));
+        let urgent = !control.background.load(Ordering::Acquire)
+            && gap.start < filler.read_end().saturating_add(control.urgent.load(Ordering::Relaxed));
         if !awaited && (held || (!urgent && !net.my_turn(&control))) {
             body = None;
             pause(&net, &control, Duration::from_secs(2)).await;

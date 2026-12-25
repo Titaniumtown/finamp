@@ -195,6 +195,20 @@ if session:
     say(quality and quality["name"].startswith("opus"), f"under a limit, a lesser quality is asked for: {quality}")
     command(handle, op="ceiling", bits=None)
 
+    # Fetching for later.
+    wait.seen = len(events)
+    command(handle, op="network", id="cellular", online=True, metered=True)
+    command(handle, op="precache", items=[item(30, tracks[3])])
+    say(wait(lambda e: e["event"] == "kept" and e["id"] == 30, 3.0) is None, "on a network paid for by the byte nothing is fetched for later")
+    command(handle, op="network", online=True)
+    say(command(handle, op="precache", items=[item(31, tracks[3])]) == 0, "tracks are taken for fetching ahead")
+    kept = wait(lambda e: e["event"] == "kept" and e["id"] == 31, 30.0)
+    analysed = wait(lambda e: e["event"] == "analysed" and e["id"] == 31, 60.0)
+    say(kept and analysed, "a track fetched for later is kept, and analysed for its joins")
+    command(handle, op="set_queue", items=[item(32, tracks[3])], index=0, position_ms=0)
+    quality = wait(lambda e: e["event"] == "quality" and e["id"] == 32)
+    say(quality and quality["cached"] and quality["name"] == "original", f"and plays from the cache when its turn comes: {quality}")
+
     # The network: named, counted, and gone.
     say(query(handle, q="nonsense") is None, "a question that does not exist is refused")
     command(handle, op="network", id="wifi:check", online=True)
