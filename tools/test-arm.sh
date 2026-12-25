@@ -1,14 +1,89 @@
-# Builds the engine for 64-bit ARM and runs the stretcher tests (NEON kernels) and the
-# decoder tests (with libopus cross-built) under emulation.
-# Needs the aarch64 Rust target, aarch64-linux-gnu-gcc and qemu-aarch64 (all in the dev container).
-cd "$(dirname "$0")/.."
+#!/bin/bash
+# Builds everything for 64-bit ARM and runs every test under emulation:
+# the unit tests (NEON kernels, the stretcher in both precisions, the
+# decoders with libopus cross-built), the player tests, and a comparison
+# of what the ARM build decodes with what this machine's build decodes.
+#
+#   tools/test-arm.sh [quick]
+#
+# Run inside the dev container: it needs the aarch64 Rust target,
+# aarch64-linux-gnu-gcc and qemu-aarch64. Without the audio device
+# backend, which would need the target's ALSA libraries.
+# `quick` leaves out the tests that play in real time.
+cd "$(dirname "$0")/.." || exit 1
 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
 export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="qemu-aarch64 -L /usr/aarch64-linux-gnu"
-for feat in "" "fast-stretch"; do
-  echo "== aarch64 ${feat:-double precision}"
-  CARGO_TARGET_DIR=target-arm cargo test --release --target aarch64-unknown-linux-gnu --lib --no-default-features --features "$feat" -- render 2>&1 | grep -E '^error|test result|FAILED|panicked|could not|linker' -A8 | head -30
-  CARGO_TARGET_DIR=target-arm cargo test --release --target aarch64-unknown-linux-gnu --lib --no-default-features --features "$feat" -- --ignored stretcher_speed --nocapture 2>&1 | grep -E '^stretcher kernels'
-done
-echo "== aarch64 decoding"
-CARGO_TARGET_DIR=target-arm cargo test --release --target aarch64-unknown-linux-gnu --lib --no-default-features --features opus -- decode 2>&1 | grep -E '^error|test result|FAILED|panicked|could not|linker' -A8 | head -30
+export CARGO_TARGET_DIR=target-arm
+TARGET=aarch64-unknown-linux-gnu
+failed=0
+run() {
+  # $1: what it is; the rest: cargo arguments.
+  local what=$1; shift
+  local out
+  out=$(cargo "$@" 2>&1)
+  local code=$?
+  local passed
+  passed=$(echo "$out" | grep -E '^test result' | sed -E 's/.* ([0-9]+) passed.*/\1/' | paste -sd+ | bc 2>/dev/null)
+  if [ $code -eq 0 ]; then
+    echo "PASS  $what${passed:+: $passed tests}"
+  else
+    echo "FAIL  $what"
+    echo "$out" | grep -E '^error|FAILED|panicked|failed|could not|linker' -A6 | head -40
+    failed=1
+  fi
+}
+
+run "everything builds (library, tools, tests)" build --release --target $TARGET --no-default-features --features opus --all-targets
+run "unit tests" test --release --target $TARGET --no-default-features --features opus --lib
+run "stretcher in single precision" test --release --target $TARGET --no-default-features --features fast-stretch --lib -- render
+if [ "$1" != quick ]; then
+  # One at a time: under emulation the machine is several times slower,
+  # and these play against the clock.
+  run "player tests" test --release --target $TARGET --no-default-features --features opus --tests -- --test-threads 1
+fi
+cargo test --release --target $TARGET --lib --no-default-features --features opus -- --ignored stretcher_speed --nocapture 2>&1 | grep -E '^stretcher kernels' | sed 's/^/      /'
+
+# The same file through both builds.
+W=../music-work
+NATIVE=${NATIVE_DECODE:-target-dev/release/rustyamp-decode}
+ARM="qemu-aarch64 -L /usr/aarch64-linux-gnu target-arm/$TARGET/release/rustyamp-decode"
+S=$(mktemp -d)
+if [ -x "$NATIVE" ] && [ -d $W/decode-tmp ]; then
+  for f in $W/tracks/0000.flac $W/decode-tmp/0000.128.opus $W/decode-tmp/0000.join.a.mp3 $W/decode-tmp/0000.join.a.ogg $W/decode-tmp/0000.join.a.m4a; do
+    [ -f "$f" ] || continue
+    $NATIVE "$f" --out $S/native.raw --frames 2000000 >/dev/null 2>&1
+    $ARM "$f" --out $S/arm.raw --frames 2000000 >/dev/null 2>&1
+    if cmp -s $S/native.raw $S/arm.raw; then
+      echo "PASS  $(basename "$f") decodes to the same samples on both"
+    else
+      # Lossy decoders round differently from one processor to another.
+      worst=$(python3 -I - $S/native.raw $S/arm.raw <<'PY'
+import sys, array
+a = array.array('f'); b = array.array('f')
+with open(sys.argv[1], 'rb') as f: a.frombytes(f.read())
+with open(sys.argv[2], 'rb') as f: b.frombytes(f.read())
+if len(a) != len(b) or not a:
+    print('length', len(a) // 2, 'against', len(b) // 2)
+else:
+    import math
+    worst = max(abs(x - y) for x, y in zip(a, b))
+    print('%.1f' % (20 * math.log10(worst) if worst > 0 else -999))
+PY
+)
+      case "$worst" in
+        length*) echo "FAIL  $(basename "$f"): $worst frames"; failed=1 ;;
+        *) if [ "$(echo "$worst < -90" | bc)" = 1 ]; then
+             echo "PASS  $(basename "$f") decodes alike on both (largest difference $worst dB)"
+           else
+             echo "FAIL  $(basename "$f"): largest difference $worst dB"; failed=1
+           fi ;;
+      esac
+    fi
+  done
+else
+  echo "      (no native build or test files here: decoding not compared)"
+fi
+rm -rf "$S"
+[ $failed -eq 0 ] && echo "all passed" || echo "SOMETHING FAILED"
+exit $failed
