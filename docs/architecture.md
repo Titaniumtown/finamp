@@ -1,0 +1,285 @@
+# How RustyAmp is put together
+
+RustyAmp is an audio playback engine: it is given a queue of tracks and an
+output, and plays the queue with the joins between tracks done well. It
+decodes, analyses, mixes, levels and outputs; it does not fetch anything
+over a network, keep a library, or draw anything. A program that uses it
+(Finamp is the first intended one) hands it tracks and listens for events.
+
+This document says what the parts are, which thread does what, and why the
+parts are cut the way they are. For how the engine is checked, see
+[checkers.md](checkers.md).
+
+## The path of the audio
+
+```
+bytes            file, memory, cache entry, or a download still arriving
+  │                (decode/input.rs: ByteSource; growing.rs)
+  ▼
+TrackDecoder     one track at its own rate, exact positions, stereo
+  │                (decode/track.rs; symphonia, libopus for Opus)
+  ▼
+FileSource       the same at the output's rate (decode/resample.rs)
+  │
+  ▼
+DecodeAhead      a thread per track, filling a buffer seconds ahead (ahead.rs)
+  │
+  ▼
+QueueMixer       the current track, the next one, and the plan for
+  │              getting from one to the other (sweeter/queue.rs)
+  │                per track: stretcher → shaper → gain   (sweeter/render)
+  ▼
+Limiter          only does anything when the mix would clip (dsp.rs)
+  │
+  ▼
+Feed ─ ring ─ Drain   one second of audio between engine and device (output.rs)
+  │
+  ▼
+the device       cpal's real-time callback takes from the Drain (device.rs)
+```
+
+Everything from the decoder down works in interleaved stereo `f32` at the
+output's sample rate. Whatever the file has (mono, 5.1, 96 kHz) is turned
+into that as early as possible, in the decoder and the rate converter, so
+that nothing further down has cases for it.
+
+When a track plays alone, with no fade, leveling or limiting in force, the
+samples that reach the device are the decoder's own, bit for bit; each
+stage has a quick path for that case and there is a test that proves it
+(`tests/player.rs`).
+
+## Threads
+
+| Thread | Name | What it does | When it runs |
+| --- | --- | --- | --- |
+| Engine | `rustyamp-engine` | Takes commands, lines tracks up, mixes 1024 frames at a time into the output's buffer | In bursts: fills the buffer, then sleeps until it is half empty or a command comes |
+| Decode, one per track in play | `rustyamp-decode` | Opens the track and decodes ahead into its own buffer | In bursts, like the engine |
+| Device | `rustyamp-device` | Owns the system's audio stream | Asleep unless asked to start, stop or look at the device |
+| The system's audio callback | (the system's) | Copies from the buffer to the device, applying pause and seek fades | Every few milliseconds |
+| Analysis | `rustyamp-analysis` | Analyses tracks that are coming up | Lowest priority, one track at a time, can be paused |
+
+The rule the cut follows: **the audio callback never waits**. It does not
+allocate, lock anything another thread can hold for long, read a file or
+decode. `tests/realtime.rs` counts allocations per thread to hold it to
+that. The engine thread never opens a file or decodes either, so a slow
+disk or a slow download can stall a decode thread without the mix
+stopping: the engine sees a buffer that is not filling, holds playback
+(the output fades to silence rather than clicking), says so
+(`Buffering`), and carries on when there is audio again.
+
+Bursts are what make playback cheap: a FLAC track playing costs about
+nine seconds of one processor core per hour, and the engine wakes a few
+times a second, not hundreds.
+
+Pause, seek and skip take effect on the *drain* side of the output buffer,
+within milliseconds, by fading out what is buffered and dropping it; the
+engine then renders from the new place. That is why a seek is immediate
+although a second of audio is always already rendered.
+
+## Joining tracks
+
+`fades.rs` is the one place that decides how two tracks meet. Given the
+settings and what is known about both tracks it returns a `Plan`:
+
+| Mode | The join |
+| --- | --- |
+| `Off` | End to start. Gapless: the first sample of one follows the last of the other, and for tracks cut from one recording the join cannot be found in the output |
+| `Crossfade` | A timed, equal-power overlap |
+| `Sweet` | An overlap whose length comes from how each track's loudness falls and rises at its edges |
+| `Sweeter` | A planned transition: beat-matched where the tracks allow it, with tempo ramps, filter sweeps and bass or mid hand-overs chosen from the analysis |
+
+Whatever the mode, `sweeter/policy.rs` leaves alone what should not be
+faded: consecutive tracks of one album, and long-form items.
+
+The three stages of a Sweeter fade are separate so that each can be
+checked by itself:
+
+* **Analysis** (`sweeter/analyze`): the first and last minute of a track
+  at 11025 Hz mono: level curves, onsets, tempo and beats, key, where the
+  bars and phrases fall, and where there are vocals.
+* **Planner** (`sweeter/planner`): from two analyses, a `Plan`: how long
+  the overlap is, what each side does, the tempo of each side over time.
+  No audio is involved; plans are compared as numbers.
+* **Renderer** (`sweeter/render`): per track, a time stretcher (a two-band
+  phase vocoder, running only while the plan changes that track's tempo)
+  and a shaper (filters and gains), then the sum.
+
+The planner's rules, the shaper's curves and the stretcher follow
+Plexamp's, and are compared with its library output number for number
+during development (see the checkers guide). The vocal detector used in
+development builds runs parameters taken from Plexamp; those are not in
+this repository and must not be shipped. The shipped default is a
+signal-processing heuristic until the project has a network of its own.
+
+### Analysis and its cache
+
+A join can only be planned when both tracks have been analysed. An
+`Analyzer` does that in the background at the lowest priority: tracks
+about to play go first, the rest of the queue behind them. Results are
+kept in the cache (about 50 kB a track) and handed to the player with
+`set_analysis`, which re-plans the coming join if it is not too late. A
+track whose analysis is not there in time is joined plainly.
+
+Analysis runs at about 270 times real time on one Steam Deck core.
+
+## Leveling
+
+`leveling.rs` picks a gain per track from the best source there is: one
+the caller gives (a server's), ReplayGain or R128 tags, or the loudness
+the analysis measured. Tracks of an album played in order share the
+album's gain. Gains that would clip are held down by the limiter, which
+looks 5 ms ahead and is otherwise out of the path.
+
+## Decoding
+
+`decode/track.rs` wraps symphonia for containers and most codecs, and the
+reference C library for Opus. What it adds is exactness:
+
+* positions are frames of the track, and a seek lands on the exact frame,
+  with the same samples that playing through would have given;
+* the encoder's lead-in and padding are removed (MP4 edit lists and
+  iTunes tags, Opus pre-skip, MP3 `Xing`/`LAME` tags), so tracks are the
+  length they should be and gapless albums are gapless in every format;
+* files that other players put up with are put up with: several kinds of
+  odd Ogg and MP4 files found in a real collection have their own handling
+  (`decode/ogg.rs`, `decode/mp4.rs`, `decode/mp3.rs`);
+* a damaged file never takes the program down: decoders are run where a
+  panic can be caught, damaged stretches become silence of the right
+  length, and what happened is reported.
+
+FLAC and Opus are the formats cared about most. FLAC decodes at about 890
+times real time and Opus at about 400 on one Steam Deck core; both are
+faster than ffmpeg's decoders on the same machine.
+
+The rate converter (`decode/resample.rs`, on `rubato`) is flat to 21 kHz
+at every change of rate with stop-band rejection around -138 dB.
+
+## Streaming
+
+The engine does not fetch. It is built so that something else can, while
+the track plays (`growing.rs`):
+
+* `grow()` starts a cache entry and returns two ends. The `Filler` is
+  written to by the fetcher as bytes arrive, in any order and from any
+  number of requests at once. `GrowingBytes` is a `ByteSource`: reading
+  bytes that are there returns at once, reading bytes that are not waits.
+* A waiting reader says where it waits. `Filler::next_gap` tells the
+  fetcher what to fetch next, and sends it to the waiting reader when that
+  is quicker than carrying on. A seek past what has arrived becomes a
+  range request this way; so does anything else a decoder needs out of
+  order.
+* When everything has arrived the entry is sealed into the cache with its
+  length and checksum, and the next play opens it from there.
+* A fetcher that fails, goes away, or sends nothing for longer than the
+  reader's patience (30 s by default) ends the read. The track then ends
+  with a 12 ms fade and a `TrackError` of kind `Io`; what had arrived is
+  played.
+
+Opening a file that is still arriving is done differently from opening
+one that is whole, so that the first note comes after as few bytes and
+requests as possible: tags at the end of the file are not looked for, and
+an Ogg file is started on without the look at its end that tells its
+length (a reader that has seen the end takes over at the first seek).
+With that, FLAC, MP3, Ogg Vorbis and Opus all start from a single request.
+MP4 files whose index is at the end need a few.
+
+Not done yet: the fetcher itself (HTTP, retries, bandwidth), and streams
+whose format changes on the way (adaptive bit rate).
+
+## The cache
+
+`store.rs` is one directory of named namespaces (`analysis`, `audio`),
+one file per entry, each with an optional size budget and
+least-recently-used eviction. Entries are written to a temporary file and
+renamed, and carry their length and a checksum, so an entry is whole or
+absent whatever happens to the program or the disk. A cache that cannot
+be written just stays cold. Only files the cache made are ever removed.
+
+## Output
+
+`output.rs` defines what an output is (something that takes from a
+`Drain`) and has three: the system's device (`device.rs`, on cpal), a
+null output that takes audio at the pace of a device (for measuring), and
+a manual one that tests pull from.
+
+The device is opened in whatever format it wants; conversion to 16- or
+32-bit integers is done by hand-written AVX2 and NEON kernels
+(`kernels.rs`). If the device goes away, playback stays where it is and
+resumes by itself when there is a device again; if its sample rate
+changes, the engine rebuilds for the new rate from where the listener
+was. The position reported is what is being heard: what has left the
+buffer, less the device's own latency.
+
+## What a program sees
+
+```rust
+let player = Player::new(Box::new(DeviceOutput::open_default()?), PlayerOptions::default())?;
+player.set_queue(vec![QueueItem::file(1, "a.flac"), QueueItem::file(2, "b.opus")], 0, 0);
+for event in player.events() { /* Started, NowPlaying, Ended, TrackError, Buffering, ... */ }
+```
+
+* `Player` (`player.rs`): `set_queue`, `append`, `jump`, `next`, `seek`,
+  `pause`, `resume`, `stop`, `set_fades`, `set_leveling`, `set_analysis`,
+  `position`, `stats`, and a channel of `PlayerEvent`s.
+* `QueueItem`: an id of the caller's, a way to open the track (`file`,
+  `bytes`, or any closure that returns a `PcmSource`), and optionally its
+  analysis, album tags and loudness facts.
+* `Analyzer` (`analyzer.rs`): `submit`, `cancel`, `hold_background`, and a
+  channel of results.
+* Errors (`error.rs`) carry a kind (`NotFound`, `Io`, `Unsupported`,
+  `Damaged`, `CannotSeek`, `Output`) for a program to act on and a message
+  for a person to read.
+
+All commands return at once; the engine thread carries them out and
+reports through events.
+
+## Processor-specific code
+
+The hot loops are written by hand for AVX2 (chosen when the program
+starts) and NEON, with plain code as the reference: the stretcher's phase
+arithmetic and windowing (`sweeter/render/simd.rs`), peak finding and
+sample conversion (`kernels.rs`). Every wide form gives the same bits as
+the plain one, and tests compare them, so which one runs never shows in
+the audio. ARM builds are tested under emulation (`tools/test-arm.sh`);
+they have not been timed on a real device.
+
+## Building
+
+| Feature | Default | What it adds |
+| --- | --- | --- |
+| `device` | on | Output to the system's audio device (cpal). Off for a build that only renders or is given its own output |
+| `opus` | on | Opus, with the reference C library built from source (needs a C compiler and cmake) |
+| `mp3`, `aac`, `alac`, `vorbis`, `matroska`, `more-formats` | on | Those formats. FLAC, Ogg and WAV are always there |
+| `fast-stretch` | off | The time stretcher in single precision: faster, a less close match to Plexamp's |
+| `dev-reference-vocal` | off | Development only: the vocal network with parameters read from a file that is not part of the project |
+
+`cargo build --release` is for everyday work. `cargo build --profile ship`
+optimises across the whole program: the same output to the last bit, the
+same speed, and about a fifth smaller (the player tool is 5.1 MB
+stripped; 4.1 MB with only FLAC, Opus and WAV). Two fifths of that is the
+FFT library.
+
+It is developed and tested on x86-64 Linux, tested for 64-bit ARM under
+emulation, and builds for Windows, for Android 8.0 and later on three
+processors, and (the engine's own code) for macOS and iOS; on those it
+has not been run. The licences of everything it is built from are in
+`THIRD-PARTY.md`.
+
+## Known gaps
+
+* HE-AAC plays at half its sample rate (no SBR in the decoder), and AAC
+  with more than two channels does not play.
+* Opus in WebM keeps the encoder's padding at the end, and seeks in it are
+  slow (the file does not say enough).
+* Fragmented MP4 without a stated duration has no known length up front.
+* Events such as `Started` and `Ended` are sent when the engine renders
+  the moment, up to a second before it is heard; `position` is exact.
+* Nothing has been judged by ear in a controlled way yet, and the device
+  output has been exercised on one machine only.
+* The time stretcher in single precision (`fast-stretch`) has not been
+  timed on real ARM hardware.
+* A file that is still arriving is not searched for tags at its end
+  (ID3v1, APE), so ReplayGain kept there is not seen for such a file; the
+  program that fetches it is expected to know the track's loudness.
+* Thread priorities are set on Linux, macOS and Windows; the code for the
+  last two compiles and has never run.
