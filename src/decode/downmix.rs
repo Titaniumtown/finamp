@@ -43,6 +43,7 @@ impl Place {
 
 /// The channels of Vorbis and Opus streams, which come in a fixed order
 /// for each channel count.
+#[cfg_attr(not(feature = "opus"), allow(dead_code))]
 pub fn vorbis_order(channels: usize) -> Option<&'static [Place]> {
     use Place::*;
     Some(match channels {

@@ -792,6 +792,7 @@ pub fn instruction_set() -> &'static str {
 /// Whether the wide instruction set may be used. `RUSTYAMP_NO_SIMD` in the
 /// environment turns it off, for comparing against the scalar path.
 #[allow(unreachable_code)]
+#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
 fn wide() -> bool {
     static ALLOWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ALLOWED.get_or_init(|| std::env::var_os("RUSTYAMP_NO_SIMD").is_none()) {
