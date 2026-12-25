@@ -1,7 +1,7 @@
 //! Converts interleaved stereo between sample rates.
 
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
-use rubato::{Fft, FixedSync, Resampler};
+use rubato::{Fft, FixedSync, Resampler, WindowFunction};
 
 use super::DecodeError;
 use crate::CHANNELS;
@@ -9,6 +9,25 @@ use crate::CHANNELS;
 /// Blocks a restarted converter runs before its output is the same as if
 /// it had run from the start of the track. Each block overlaps the next.
 const WARM_UP_BLOCKS: u64 = 2;
+
+/// The converter's block, at the lower of the two rates, is the shortest
+/// that is at least a `BLOCK_HZ`th of a second long.
+///
+/// Measured with tools/decode-check/resample.py: at 75, every change of
+/// rate passes tones up to 21 kHz unchanged (within 0.01 dB) and holds
+/// what the new rate cannot carry 138 dB down. At 150 the response is
+/// 5 dB down at 21 kHz, which is where SoX's best setting is; longer
+/// blocks than this change nothing measurable. The length of the block
+/// makes no difference to the time taken.
+const BLOCK_HZ: usize = 75;
+
+fn gcd(a: u32, b: u32) -> u32 {
+    if b == 0 {
+        a
+    } else {
+        gcd(b, a % b)
+    }
+}
 
 pub(super) struct RateConverter {
     inner: Fft<f32>,
@@ -37,8 +56,29 @@ pub(super) struct Restart {
 
 impl RateConverter {
     pub fn new(from: u32, to: u32) -> Result<Self, DecodeError> {
-        let inner = Fft::<f32>::new(from as usize, to as usize, 2048, CHANNELS, FixedSync::Input)
-            .map_err(|e| DecodeError::Unsupported(format!("resampler: {e}")))?;
+        // The converter works on blocks that hold a whole number of cycles
+        // of both rates: multiples of `unit` frames of input. How sharply
+        // it separates what the new rate can carry from what it cannot
+        // depends on the length of the block at the lower of the two
+        // rates, so that is what is fixed.
+        let gcd = gcd(from, to);
+        let unit = (from / gcd) as usize;
+        let low_unit = (from.min(to) / gcd) as usize;
+        let low_rate = from.min(to) as usize;
+        let blocks = low_rate.div_ceil(BLOCK_HZ).div_ceil(low_unit).max(1);
+        let block = blocks * unit;
+        // Several blocks at a time, about two thousand frames.
+        let at_once = (2048 / block).max(1);
+        let inner = Fft::<f32>::new_custom(
+            from as usize,
+            to as usize,
+            block * at_once,
+            at_once,
+            CHANNELS,
+            WindowFunction::BlackmanHarris2,
+            FixedSync::Input,
+        )
+        .map_err(|e| DecodeError::Unsupported(format!("resampler: {e}")))?;
         let delay = inner.output_delay() as u64;
         let chunk_in = inner.input_frames_next() as u64;
         let block_in = inner.fft_size_in() as u64;
