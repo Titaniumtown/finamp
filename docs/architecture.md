@@ -259,6 +259,10 @@ caps what may be used on the network in hand.
   that is within 12 s it prepares the best quality the link does carry,
   from the position where the fetched audio ends, lines the two up to
   the sample by correlation, and crosses over in 30 ms.
+* A change that is ready is made at the quietest moment of the next
+  3 s (the 40 ms with the least in them), where it is heard least; a
+  move down does not wait past what is fetched of the quality it
+  leaves.
 * It moves back up when the link has room (1.3 times the better bit
   rate) and 15 s of the better quality are fetched ahead of the
   listener, so a move up cannot stall.

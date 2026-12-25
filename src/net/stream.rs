@@ -133,6 +133,11 @@ pub struct StreamOptions {
     /// a connection paid for by the byte. `None` fetches the whole
     /// track as fast as it comes, which lets the radio sleep sooner.
     pub ahead: Option<f64>,
+    /// A move to another quality that is ready is made at the quietest
+    /// moment of the next so many seconds, where it is heard least;
+    /// sooner if what is fetched does not reach that far. 0 moves at
+    /// once.
+    pub quiet_window: f64,
     pub listener: Option<Listener>,
 }
 
@@ -147,6 +152,7 @@ impl Default for StreamOptions {
             up_again: Duration::from_secs(15),
             patience: crate::growing::PATIENCE,
             ahead: None,
+            quiet_window: 3.0,
             listener: None,
         }
     }
@@ -525,6 +531,14 @@ impl Leg {
         n
     }
 
+    /// Puts back audio that was read from it, to be read again.
+    fn unread(&mut self, mut audio: Vec<f32>) {
+        self.local -= (audio.len() / CHANNELS) as u64;
+        audio.extend_from_slice(&self.head[self.head_taken..]);
+        self.head = audio;
+        self.head_taken = 0;
+    }
+
     /// Reads its first audio and keeps it: so that the fetch is sent to
     /// where this leg starts, the wait for that is had here and not
     /// when it is played, and what is fetched ahead is counted from the
@@ -665,6 +679,9 @@ struct Pending {
     /// The frame of the track from which it may be played.
     from: u64,
     why: Why,
+    /// Whether `from` is the moment chosen for the move: see
+    /// `StreamSource::place`.
+    placed: bool,
     result: Receiver<Result<Leg, Error>>,
     leg: Option<Leg>,
     eye: Arc<Eye>,
@@ -817,7 +834,7 @@ impl StreamSource {
                 self.seconds(start),
             )
         });
-        self.pending = Some(Pending { variant, from, why, result, leg: None, eye, began: Instant::now() });
+        self.pending = Some(Pending { variant, from, why, placed: false, result, leg: None, eye, began: Instant::now() });
         if matches!(why, Why::Slow | Why::Limit) {
             // What the link has goes to the new one from here on; the
             // old plays out what it has.
@@ -962,6 +979,32 @@ impl StreamSource {
         });
     }
 
+    /// Chooses when the move that is ready is made: at the quietest
+    /// moment of what comes next, as far as both legs are fetched.
+    fn place(&mut self) {
+        let Some(pending) = self.pending.as_ref() else { return };
+        let Some(new) = pending.leg.as_ref() else { return };
+        let behind = (self.pos as i64 - new.at()).max(0) as f64 / f64::from(self.rate);
+        let new_reaches = new.ahead() - behind - REACH - 0.5;
+        // Moving up, what plays is safe. Moving down it is about to
+        // run out, and is not waited on.
+        let old_reaches = if pending.why == Why::Room { f64::INFINITY } else { self.leg.ahead() - 1.0 };
+        let window = self.shared.options.quiet_window.min(new_reaches).min(old_reaches).min(self.left() - 1.0);
+        let mut wait = 0;
+        if window >= 0.25 {
+            let mut audio = vec![0.0f32; self.frames(window) as usize * CHANNELS];
+            let n = self.leg.read(&mut audio);
+            audio.truncate(n * CHANNELS);
+            wait = quietest(&audio, self.rate);
+            self.leg.unread(audio);
+        }
+        trace(|| format!("the move is made in {:.2} s, of {window:.2} s looked at", wait as f64 / f64::from(self.rate)));
+        if let Some(pending) = self.pending.as_mut() {
+            pending.from = self.pos + wait as u64;
+            pending.placed = true;
+        }
+    }
+
     /// Makes `leg` the one that plays, and gives back the old one.
     fn adopt(&mut self, leg: Leg) -> Leg {
         *self.pending_ready.lock().unwrap_or_else(|p| p.into_inner()) = None;
@@ -1104,6 +1147,21 @@ impl StreamSource {
 
 /// Whether a leg stopped because waiting for it was given up as not
 /// worth it, and not because anything broke.
+/// The frame at which `audio` is quietest: the start of the 40 ms with
+/// the least in them, and of those within a decibel of that the first.
+fn quietest(audio: &[f32], rate: u32) -> usize {
+    const SPAN: usize = 4;
+    let hop = (rate as usize / 100).max(1);
+    let hops: Vec<f64> =
+        audio.chunks_exact(hop * CHANNELS).map(|c| c.iter().map(|&x| f64::from(x) * f64::from(x)).sum()).collect();
+    if hops.len() < SPAN {
+        return 0;
+    }
+    let spans: Vec<f64> = hops.windows(SPAN).map(|w| w.iter().sum()).collect();
+    let least = spans.iter().copied().fold(f64::INFINITY, f64::min);
+    spans.iter().position(|&power| power <= least * 1.26 + 1e-9).unwrap_or(0) * hop
+}
+
 fn left_for_slowness(error: &Error) -> bool {
     error.message == LEFT
 }
@@ -1205,6 +1263,10 @@ impl PcmSource for StreamSource {
             if self.can_join() {
                 let from = self.pending.as_ref().map_or(0, |p| p.from);
                 if self.pos >= from {
+                    if self.pending.as_ref().is_some_and(|p| !p.placed) {
+                        self.place();
+                        continue;
+                    }
                     self.join();
                     continue;
                 }
@@ -1294,6 +1356,24 @@ mod tests {
                 [y, y]
             })
             .collect()
+    }
+
+    #[test]
+    fn the_quietest_moment_is_found_and_the_first_of_equals_taken() {
+        let rate = 48_000;
+        let mut audio = noise(rate as usize * 2, 3);
+        // A dip at 0.3 s, and two silences of 80 ms at 0.7 s and 1.5 s.
+        for (at, gain) in [(0.3, 0.3), (0.7, 0.0), (1.5, 0.0)] {
+            let from = (at * f64::from(rate)) as usize;
+            for sample in &mut audio[from * CHANNELS..(from + rate as usize * 80 / 1000) * CHANNELS] {
+                *sample *= gain;
+            }
+        }
+        let found = quietest(&audio, rate) as f64 / f64::from(rate);
+        assert!((0.7..0.74).contains(&found), "{found}");
+        // All alike: at once.
+        assert_eq!(quietest(&vec![0.25; rate as usize * CHANNELS], rate), 0);
+        assert_eq!(quietest(&[], rate), 0);
     }
 
     #[test]

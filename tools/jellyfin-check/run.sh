@@ -24,4 +24,14 @@ if ! curl -s -m 2 -o /dev/null http://127.0.0.1:18096/System/Info/Public; then
   trap "kill $started 2>/dev/null" EXIT
 fi
 ~/venv-train/bin/python tools/jellyfin-check/setup.py http://127.0.0.1:18096 "$WORK/library" "$WORK/session.json"
+# A server that has sat idle takes most of a second over its first
+# answer, which is not what the start times below are about.
+~/venv-train/bin/python - "$WORK/session.json" <<WARM
+import json, sys, urllib.request
+session = json.load(open(sys.argv[1]))
+for track in session["tracks"][:2]:
+    ask = urllib.request.Request(session["server"] + "/Items/" + track["id"] + "/File",
+                                 headers={"Authorization": "MediaBrowser Token=\"" + session["token"] + "\"", "Range": "bytes=0-65535"})
+    urllib.request.urlopen(ask, timeout=20).read()
+WARM
 ~/venv-train/bin/python tools/jellyfin-check/check.py "$WORK/session.json" "$WORK/../jellyfin-tmp" '"${1:-quick}"
