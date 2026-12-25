@@ -67,6 +67,12 @@ files = {
     "aac": made("bench.m4a", flac, "-c:a", "aac", "-b:a", "192k"),
     "vorbis": made("bench.ogg", flac, "-c:a", "libvorbis", "-q:a", "6"),
 }
+# A machine coming out of idle takes several seconds to run at full speed:
+# keep it busy first, or the first timings come out a third slow.
+until = time.time() + 8
+while time.time() < until:
+    cpu([tool("rustyamp-decode"), flac, "--out", "/dev/null"])
+
 seconds_of = {}
 for codec, path in files.items():
     took, printed = best([tool("rustyamp-decode"), path, "--out", "/dev/null"])

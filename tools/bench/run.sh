@@ -6,8 +6,9 @@
 #
 #   tools/bench/run.sh [quick]
 #
-# `quick` leaves out the real-time playback cases (about two minutes) and
-# takes each timing once instead of the best of three.
+# `quick` leaves out the real-time playback cases (about two minutes).
+# Every timing is the best of three either way: a single go straight
+# after the machine was idle comes out as much as a third slow.
 #
 # Needs ffmpeg (to make the test files, once) and python3. Environment:
 # BENCH_ENGINE (folder holding the tools built with --release; default
@@ -24,5 +25,5 @@ tmp="${BENCH_TMP:-$root/music-work/bench-tmp}"
 out="${BENCH_OUT:-$root/music-work/bench}"
 goes=3
 play=20
-if [ "${1:-}" = quick ]; then goes=1; play=0; fi
+if [ "${1:-}" = quick ]; then play=0; fi
 exec "${PYTHON:-python3}" "$here/bench.py" "$engine" "$tracks" "$tmp" "$out" "$goes" "$play"
