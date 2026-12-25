@@ -30,6 +30,10 @@ opus="$tmp/0001.opus"
 
 play() { "$engine/rustyamp-play" --cache "$tmp/cache" --report 100000 --for "$secs" "$@" 2>/dev/null | tail -1; }
 
+# Analyse the two tracks beforehand, so that the transition case measures
+# playing and not analysis.
+"$engine/rustyamp-play" --cache "$tmp/cache" --for 1 --output null:44100 --fade sweeter "$a" "$b" >/dev/null 2>&1 || true
+
 {
   echo "flac_native $(play --output null:44100 --no-analysis --start 30 "$a")"
   echo "flac_resampled $(play --output null:48000 --no-analysis --start 30 "$a")"
