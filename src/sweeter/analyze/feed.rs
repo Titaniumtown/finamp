@@ -28,6 +28,11 @@ pub struct Downsampler {
     pos: f64,
     /// First half of a stereo frame split across two `push` calls.
     carry: Option<f32>,
+    /// The kernel as it falls on the input when an output sits exactly on
+    /// an input sample: one weight per input from `-half` to `half`. Set
+    /// when the step is a whole number (44.1, 88.2 and 22.05 kHz, the
+    /// usual case), where every output does. Empty otherwise.
+    whole: Vec<f32>,
 }
 
 impl Downsampler {
@@ -44,6 +49,7 @@ impl Downsampler {
                 base: 0,
                 pos: 0.0,
                 carry: None,
+                whole: Vec::new(),
             };
         }
         let in_rate = in_rate as f64;
@@ -74,15 +80,29 @@ impl Downsampler {
                 (window * sinc) as f32
             })
             .collect();
-        Self {
-            step: in_rate / out_rate,
-            half,
-            table,
-            pending: Vec::new(),
-            base: 0,
-            pos: 0.0,
-            carry: None,
+        let step = in_rate / out_rate;
+        let mut made = Self { step, half, table, pending: Vec::new(), base: 0, pos: 0.0, carry: None, whole: Vec::new() };
+        if step.fract() == 0.0 {
+            let half = half as i64;
+            made.whole = (-half..=half).map(|j| made.weight(0.0, j).unwrap_or(0.0)).collect();
         }
+        made
+    }
+
+    /// The same resampler, working every weight out afresh.
+    #[cfg(test)]
+    pub(super) fn the_long_way(mut self) -> Self {
+        self.whole.clear();
+        self
+    }
+
+    /// The kernel's weight for input `j` in an output at `pos`.
+    #[inline]
+    fn weight(&self, pos: f64, j: i64) -> Option<f32> {
+        let d = (pos - j as f64).abs() * TABLE_STEPS as f64;
+        let idx = d as usize;
+        (idx + 1 < self.table.len())
+            .then(|| self.table[idx] + (self.table[idx + 1] - self.table[idx]) * (d - idx as f64) as f32)
     }
 
     /// Feeds interleaved stereo samples and appends the mono 11025 Hz
@@ -135,13 +155,21 @@ impl Downsampler {
             let lo = ((self.pos - half).ceil() as i64).max(self.base);
             let hi = ((self.pos + half).floor() as i64).min(end - 1);
             let mut acc = 0.0f32;
-            for j in lo..=hi {
-                let d = (self.pos - j as f64).abs() * TABLE_STEPS as f64;
-                let idx = d as usize;
-                if idx + 1 < self.table.len() {
-                    let k = self.table[idx]
-                        + (self.table[idx + 1] - self.table[idx]) * (d - idx as f64) as f32;
-                    acc += self.pending[(j - self.base) as usize] * k;
+            if !self.whole.is_empty() && lo <= hi {
+                // The weights are the same for every output: no need to
+                // work them out again. Added up in the same order, so the
+                // result is the same to the last bit.
+                let first = self.pos as i64 - self.half as i64;
+                let inputs = &self.pending[(lo - self.base) as usize..=(hi - self.base) as usize];
+                let weights = &self.whole[(lo - first) as usize..=(hi - first) as usize];
+                for (x, k) in inputs.iter().zip(weights) {
+                    acc += x * k;
+                }
+            } else {
+                for j in lo..=hi {
+                    if let Some(k) = self.weight(self.pos, j) {
+                        acc += self.pending[(j - self.base) as usize] * k;
+                    }
                 }
             }
             out.push(acc);

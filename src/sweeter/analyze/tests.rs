@@ -330,6 +330,38 @@ fn downsample(rate: u32, freq: f32, seconds: f32) -> Vec<f32> {
 }
 
 #[test]
+fn the_downsampler_shortcut_changes_nothing() {
+    // Where the rate is a whole multiple of 11025 Hz the weights are
+    // reused. The output must be what working them out each time gives,
+    // to the last bit, however the input is cut into blocks.
+    let mut x = 99u32;
+    let mut noise = move || {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        x as f32 / u32::MAX as f32 - 0.5
+    };
+    for rate in [11025u32, 22050, 44100, 88200, 176400] {
+        let stereo: Vec<f32> = (0..rate as usize * 3).map(|_| noise()).collect();
+        let (mut quick, mut slow) = (Downsampler::new(rate), Downsampler::new(rate).the_long_way());
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for (i, block) in stereo.chunks(4097).enumerate() {
+            // Blocks of every size, down to a single sample.
+            let cut = (i * 131) % block.len();
+            for part in [&block[..cut], &block[cut..]] {
+                quick.push(part, &mut a);
+                slow.push(part, &mut b);
+            }
+        }
+        quick.flush(&mut a);
+        slow.flush(&mut b);
+        assert_eq!(a.len(), b.len(), "{rate} Hz");
+        assert!(a.len() > 16_000, "{} samples at {rate} Hz", a.len());
+        assert!(a.iter().zip(&b).all(|(p, q)| p.to_bits() == q.to_bits()), "{rate} Hz differs");
+    }
+}
+
+#[test]
 fn downsampler_passes_1k_and_rejects_7k() {
     let want = 0.5 / 2f32.sqrt();
     for rate in [44100u32, 48000, 96000, 22050, 11025, 8000] {

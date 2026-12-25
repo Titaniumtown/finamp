@@ -118,17 +118,20 @@ impl LevelFacts {
 /// interleaved stereo audio.
 pub struct LoudnessMeter {
     meter: Option<ebur128::EbuR128>,
+    /// The largest sample so far. Kept here, a block at a time, which is
+    /// several times quicker than having the meter look at each sample.
+    peak: f32,
 }
 
 impl LoudnessMeter {
     pub fn new(rate: u32) -> Self {
-        let mode = ebur128::Mode::I | ebur128::Mode::SAMPLE_PEAK;
-        Self { meter: ebur128::EbuR128::new(crate::CHANNELS as u32, rate, mode).ok() }
+        Self { meter: ebur128::EbuR128::new(crate::CHANNELS as u32, rate, ebur128::Mode::I).ok(), peak: 0.0 }
     }
 
     pub fn push(&mut self, stereo: &[f32]) {
         if let Some(meter) = self.meter.as_mut() {
             let _ = meter.add_frames_f32(stereo);
+            self.peak = self.peak.max(crate::kernels::peak(stereo));
         }
     }
 
@@ -137,10 +140,7 @@ impl LoudnessMeter {
     pub fn finish(&self) -> (Option<f32>, Option<f32>) {
         let Some(meter) = self.meter.as_ref() else { return (None, None) };
         let loudness = meter.loudness_global().ok().map(|l| l as f32).filter(|l| l.is_finite());
-        let peak = match (meter.sample_peak(0), meter.sample_peak(1)) {
-            (Ok(left), Ok(right)) => Some(left.max(right) as f32).filter(|p| p.is_finite()),
-            _ => None,
-        };
+        let peak = Some(self.peak).filter(|p| p.is_finite());
         (loudness, peak)
     }
 }
