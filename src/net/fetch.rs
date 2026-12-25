@@ -26,7 +26,7 @@ use tokio::time::{sleep, timeout};
 
 use super::{Net, Request};
 use crate::error::{Error, ErrorKind};
-use crate::growing::{grow_with, Filler, GrowingBytes, NEAR};
+use crate::growing::{grow_resumable, grow_with, Filler, GrowingBytes, NEAR};
 use crate::store::Namespace;
 
 /// What a fetch is told and what it tells, from other threads.
@@ -49,8 +49,9 @@ pub(crate) struct Control {
     /// When it was last read from, in milliseconds of the network's
     /// clock, and 0 for never: a track being played is read all the time.
     read_at: AtomicU64,
-    /// Called once, when all of it is here and in the cache.
-    kept: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Called once each, when all of it is here and in the cache; and
+    /// whether that has happened.
+    kept: std::sync::Mutex<(bool, Vec<Box<dyn FnOnce() + Send>>)>,
     wake: Notify,
     pub requests: AtomicU32,
     pub retries: AtomicU32,
@@ -72,7 +73,7 @@ impl Control {
             serial,
             wanting: AtomicBool::new(false),
             read_at: AtomicU64::new(0),
-            kept: std::sync::Mutex::new(None),
+            kept: std::sync::Mutex::new((false, Vec::new())),
             wake: Notify::new(),
             requests: AtomicU32::new(0),
             retries: AtomicU32::new(0),
@@ -88,7 +89,13 @@ impl Control {
     /// Has `told` called when the whole track is in the cache: on a
     /// thread of the network side's, so it must not take long.
     pub fn when_kept(&self, told: impl FnOnce() + Send + 'static) {
-        *self.kept.lock().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(told));
+        let mut kept = self.kept.lock().unwrap_or_else(|p| p.into_inner());
+        if kept.0 {
+            drop(kept);
+            told();
+        } else {
+            kept.1.push(Box::new(told));
+        }
     }
 
     /// Notes that a reader has just read from the track.
@@ -162,7 +169,7 @@ pub(crate) struct Feed {
 impl Feed {
     /// A file on the server, into `cache` under `key` if `keep`.
     pub fn ranged(net: &Net, cache: &Arc<Namespace>, key: &str, keep: bool, request: Request) -> Result<Self, Error> {
-        let feed = Self::new(net, cache, key, keep)?;
+        let feed = Self::new(net, cache, key, keep, true)?;
         net.turns().lock().unwrap_or_else(|p| p.into_inner()).push(Arc::downgrade(&feed.control));
         net.handle().spawn(ranged(net.clone(), request, feed.filler.clone(), feed.control.clone()));
         Ok(feed)
@@ -171,13 +178,15 @@ impl Feed {
     /// What the server makes for `request`, start to end. `keep`:
     /// whether it goes into the cache when it has all come.
     pub fn timed(net: &Net, cache: &Arc<Namespace>, key: &str, keep: bool, request: Request) -> Result<Self, Error> {
-        let feed = Self::new(net, cache, key, keep)?;
+        let feed = Self::new(net, cache, key, keep, false)?;
         net.handle().spawn(timed(net.clone(), request, feed.filler.clone(), feed.control.clone()));
         Ok(feed)
     }
 
-    fn new(net: &Net, cache: &Arc<Namespace>, key: &str, keep: bool) -> Result<Self, Error> {
-        let (filler, bytes) = grow_with(cache, key, None, keep)?;
+    /// `resumable`: what was fetched of it another time is taken up.
+    fn new(net: &Net, cache: &Arc<Namespace>, key: &str, keep: bool, resumable: bool) -> Result<Self, Error> {
+        let (filler, bytes) =
+            if keep && resumable { grow_resumable(cache, key)? } else { grow_with(cache, key, None, keep)? };
         let control = Arc::new(Control::new(net.next_serial()));
         let wake = control.clone();
         filler.on_wait(move || wake.wake());
@@ -374,9 +383,13 @@ async fn pause(net: &Net, control: &Control, wait: Duration) {
 /// reads the file through for its checksum and waits for the disk.
 async fn seal(filler: Arc<Filler>, control: &Control) {
     let done = tokio::task::spawn_blocking(move || filler.finish()).await;
-    let told = control.kept.lock().unwrap_or_else(|p| p.into_inner()).take();
-    if let (Ok(_), Some(told)) = (done, told) {
-        told();
+    if done.is_ok_and(|sealed| sealed) {
+        let told = {
+            let mut kept = control.kept.lock().unwrap_or_else(|p| p.into_inner());
+            kept.0 = true;
+            std::mem::take(&mut kept.1)
+        };
+        told.into_iter().for_each(|told| told());
     }
 }
 
@@ -395,7 +408,9 @@ async fn ranged(net: Net, request: Request, filler: Arc<Filler>, control: Arc<Co
     let mut body: Option<Body> = None;
     // Whether the server sends ranges: not known until it has, or has not.
     let mut takes_ranges: Option<bool> = None;
-    let mut validator: Option<HeaderValue> = None;
+    // Part of it may be here from another time: then the first answer
+    // has to show that the file is still the same.
+    let mut validator: Option<HeaderValue> = filler.validator().and_then(|v| HeaderValue::from_str(&v).ok());
     let mut failures = 0u32;
     let mut progress = Instant::now();
     loop {
@@ -450,6 +465,20 @@ async fn ranged(net: Net, request: Request, filler: Arc<Filler>, control: Arc<Co
             let end = filler.len().filter(|&len| gap.end < len).map(|_| gap.end);
             match begin(&net, &request, Some((gap.start, end)), validator.as_ref(), &control).await {
                 Ok(begun) => {
+                    if filler.unproven() {
+                        let same = begun.validator.is_some()
+                            && begun.validator == validator
+                            && begun.total.is_none_or(|total| filler.len() == Some(total))
+                            && (begun.ranged || gap.start == 0);
+                        if same {
+                            filler.prove();
+                        } else {
+                            // Another file now: begin again, from its start.
+                            filler.forget();
+                            validator = None;
+                            continue;
+                        }
+                    }
                     if !begun.ranged && gap.start > 0 && takes_ranges == Some(true) {
                         filler.fail(io("the file changed on the server while it was being fetched"));
                         return;
@@ -470,6 +499,9 @@ async fn ranged(net: Net, request: Request, filler: Arc<Filler>, control: Arc<Co
                         }
                     }
                     validator = begun.validator.or(validator);
+                    if let Some(said) = validator.as_ref().and_then(|v| v.to_str().ok()) {
+                        filler.set_validator(said);
+                    }
                     let end = if begun.ranged { end } else { None };
                     body = Some(Body::new(&net, begun.response, begun.start, end));
                 }
@@ -774,6 +806,60 @@ mod tests {
         assert_eq!(read_all(feed.reader(), 0).unwrap(), &data[..]);
         let usage = net.usage();
         assert_eq!((usage[0].id.as_str(), usage[0].bytes), ("home", 600_000), "{usage:?}");
+    }
+
+    /// How many downloads are set aside under `dir`.
+    fn parts(dir: &std::path::Path) -> usize {
+        let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+        entries
+            .flatten()
+            .map(|entry| match entry.path() {
+                path if path.is_dir() => parts(&path),
+                path => usize::from(path.extension().is_some_and(|e| e == "part")),
+            })
+            .sum()
+    }
+
+    /// Fetches some of "/a" and breaks off.
+    fn break_off(rig: &Rig, after: u64) {
+        rig.server.set_rate(1_000_000);
+        let feed = Feed::ranged(&rig.net, &rig.cache, "a", true, Request::get(rig.server.url("/a"))).unwrap();
+        until("some of it to be here", || feed.filler.have_bytes() > after);
+        drop(feed);
+        until("it to be set aside", || parts(rig.cache.dir()) == 1);
+        rig.server.set_rate(0);
+    }
+
+    #[test]
+    fn a_download_broken_off_is_taken_up_where_it_stopped() {
+        let rig = rig("resume");
+        let data = bytes(2_000_000);
+        rig.server.file("/a", data.clone());
+        break_off(&rig, 700_000);
+        let sent = rig.server.sent();
+        // Another time: only the rest is asked for.
+        let feed = Feed::ranged(&rig.net, &rig.cache, "a", true, Request::get(rig.server.url("/a"))).unwrap();
+        assert_eq!(read_all(feed.reader(), 0).unwrap(), &data[..]);
+        let more = rig.server.sent() - sent;
+        assert!(more < 1_300_000, "{more} more bytes were sent for a file of which 700,000 were here");
+        until("the cache to have it", || rig.cache.contains("a"));
+        assert_eq!(rig.cache.get("a").unwrap(), &data[..]);
+        assert_eq!(parts(rig.cache.dir()), 0);
+    }
+
+    #[test]
+    fn a_download_broken_off_is_begun_again_if_the_file_has_changed() {
+        let rig = rig("resume-changed");
+        rig.server.file("/a", bytes(2_000_000));
+        break_off(&rig, 700_000);
+        // The same length, and another file.
+        let other: Arc<[u8]> = bytes(2_000_000).iter().map(|b| b ^ 0x5a).collect::<Vec<u8>>().into();
+        let route = rig.server.file("/a", other.clone());
+        *route.etag.lock().unwrap() = Some("\"v2\"".into());
+        let feed = Feed::ranged(&rig.net, &rig.cache, "a", true, Request::get(rig.server.url("/a"))).unwrap();
+        assert_eq!(read_all(feed.reader(), 0).unwrap(), &other[..]);
+        until("the cache to have it", || rig.cache.contains("a"));
+        assert_eq!(rig.cache.get("a").unwrap(), &other[..]);
     }
 
     #[test]

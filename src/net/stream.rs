@@ -245,8 +245,13 @@ impl Shared {
             return Ok(feed);
         }
         let v = &self.spec.variants[variant];
-        let key = v.cache_key.clone().unwrap_or_else(scratch_key);
-        let feed = Arc::new(Feed::ranged(&self.net, &self.cache, &key, v.cache_key.is_some(), request.clone())?);
+        let feed = match v.cache_key.as_deref() {
+            // Another track in the queue may be the same file.
+            Some(key) => {
+                self.net.feed(&self.cache, key, || Feed::ranged(&self.net, &self.cache, key, true, request.clone()))?
+            }
+            None => Arc::new(Feed::ranged(&self.net, &self.cache, &scratch_key(), false, request.clone())?),
+        };
         if let (Some(listener), true) = (self.options.listener.clone(), v.cache_key.is_some()) {
             let name = v.name.clone();
             feed.control.when_kept(move || listener(StreamEvent::Kept { variant, name }));

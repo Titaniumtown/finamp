@@ -34,6 +34,11 @@ const MAGIC: &[u8; 4] = b"RAC2";
 const SEAL: usize = 16;
 const ENTRY_EXT: &str = "rac";
 const TMP_EXT: &str = "tmp";
+/// A download that was broken off, kept to be taken up again.
+const PART_EXT: &str = "part";
+const PART_MAGIC: &[u8; 4] = b"RAP1";
+/// One that is not taken up again within this long is removed.
+const PART_KEPT_FOR: u64 = 7 * 24 * 3600;
 
 /// Root of the cache.
 #[derive(Clone, Debug)]
@@ -189,6 +194,18 @@ pub(crate) struct Unsealed {
     pub path: PathBuf,
     /// Where the data begins in the file; the header goes before it.
     pub data_start: u64,
+}
+
+/// What there is of a download that was broken off.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Partial {
+    /// How long the whole is.
+    pub len: u64,
+    /// The byte ranges that are there: in order, apart, none empty.
+    pub have: Vec<std::ops::Range<u64>>,
+    /// What the server said of the file (its `ETag` or `Last-Modified`):
+    /// the rest is only fetched if it still says so.
+    pub validator: String,
 }
 
 /// The data of a whole entry, read from its file as wanted, for entries
@@ -369,6 +386,85 @@ impl Namespace {
         made
     }
 
+    fn part_path(&self, key: &str) -> PathBuf {
+        self.path(key).with_extension(PART_EXT)
+    }
+
+    /// Keeps an unfinished piece-at-a-time entry, with what is known of
+    /// it, for [`Namespace::resume`] to take up another time. Returns
+    /// false, and removes it, if that could not be done.
+    pub(crate) fn set_aside(&self, key: &str, entry: &Unsealed, partial: &Partial) -> bool {
+        let kept = (|| -> std::io::Result<()> {
+            let have: Vec<[u64; 2]> = partial.have.iter().map(|r| [r.start, r.end]).collect();
+            let note = serde_json::json!({"key": key, "len": partial.len, "have": have, "validator": partial.validator});
+            let mut tail = note.to_string().into_bytes();
+            let note_len = tail.len() as u64;
+            tail.extend_from_slice(&note_len.to_le_bytes());
+            tail.extend_from_slice(PART_MAGIC);
+            // The note goes after the data, where the whole would end.
+            let end = entry.data_start + partial.len;
+            entry.file.set_len(end)?;
+            write_at(&entry.file, end, &tail)?;
+            entry.file.sync_data()?;
+            fs::rename(&entry.path, self.part_path(key))
+        })();
+        if kept.is_err() {
+            let _ = fs::remove_file(&entry.path);
+        }
+        kept.is_ok()
+    }
+
+    /// Takes up a download of `key` that was set aside, if there is one:
+    /// the entry to go on writing, and what is in it. Only one caller
+    /// gets it.
+    pub(crate) fn resume(&self, key: &str) -> Option<(Unsealed, Partial)> {
+        let part = self.part_path(key);
+        // Out of the way first, so that nobody else takes it up as well.
+        let path =
+            part.with_extension(format!("{}-{}.{TMP_EXT}", std::process::id(), SERIAL.fetch_add(1, Ordering::Relaxed)));
+        fs::rename(&part, &path).ok()?;
+        let data_start = (header(self.version, key).len() + SEAL) as u64;
+        let taken = (|| -> Option<(File, Partial)> {
+            let file = File::options().read(true).write(true).open(&path).ok()?;
+            let size = file.metadata().ok()?.len();
+            let mut end = [0u8; 12];
+            if size < 12 || read_at(&file, size - 12, &mut end).ok()? != 12 || &end[8..] != PART_MAGIC {
+                return None;
+            }
+            let note_len = u64::from_le_bytes(end[..8].try_into().ok()?);
+            let note_at = size.checked_sub(12 + note_len)?;
+            let mut note = vec![0u8; usize::try_from(note_len).ok().filter(|&n| n < 1 << 20)?];
+            if read_at(&file, note_at, &mut note).ok()? != note.len() {
+                return None;
+            }
+            let note: serde_json::Value = serde_json::from_slice(&note).ok()?;
+            let len = note["len"].as_u64()?;
+            if note["key"].as_str()? != key || note_at != data_start + len {
+                return None;
+            }
+            let mut have = Vec::new();
+            for range in note["have"].as_array()? {
+                let (start, end) = (range[0].as_u64()?, range[1].as_u64()?);
+                // In order, apart, and within the file: or it is not ours.
+                if start >= end || end > len || have.last().is_some_and(|last: &std::ops::Range<u64>| start <= last.end) {
+                    return None;
+                }
+                have.push(start..end);
+            }
+            file.set_len(data_start + len).ok()?;
+            let _ = file.set_modified(SystemTime::now());
+            Some((file, Partial { len, have, validator: note["validator"].as_str()?.to_string() }))
+        })();
+        match taken {
+            Some((file, partial)) => Some((Unsealed { file, path, data_start }, partial)),
+            None => {
+                let _ = fs::remove_file(&path);
+                self.damaged.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+
     /// Puts a finished piece-at-a-time entry of `len` bytes of data into
     /// the cache under `key`. Returns false, and removes it, if that
     /// could not be done.
@@ -472,7 +568,7 @@ impl Namespace {
                 }
                 let path = f.path();
                 let is_entry = path.extension().is_some_and(|e| e == ENTRY_EXT);
-                if !is_entry && path.extension().is_none_or(|e| e != TMP_EXT) {
+                if !is_entry && path.extension().is_none_or(|e| e != TMP_EXT && e != PART_EXT) {
                     continue;
                 }
                 out.push((path, meta.len(), meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), is_entry));
@@ -504,6 +600,8 @@ impl Namespace {
                 let mut head = [0u8; 8];
                 let ok = File::open(&path).and_then(|mut f| f.read_exact(&mut head)).is_ok();
                 !(ok && &head[..4] == MAGIC && head[4..] == self.version.to_le_bytes())
+            } else if path.extension().is_some_and(|e| e == PART_EXT) {
+                now.duration_since(used).is_ok_and(|age| age.as_secs() > PART_KEPT_FOR)
             } else {
                 // A temporary file still being written is recent; leave it.
                 now.duration_since(used).is_ok_and(|age| age.as_secs() > 3600)
@@ -512,7 +610,9 @@ impl Namespace {
                 if fs::remove_file(&path).is_ok() {
                     freed += len;
                 }
-            } else if is_entry {
+            } else if is_entry || path.extension().is_some_and(|e| e == PART_EXT) {
+                // What was set aside counts against the budget and goes
+                // like anything else when it has not been used for longest.
                 live.push((path, len, used));
             }
         }

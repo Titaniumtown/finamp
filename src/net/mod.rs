@@ -136,6 +136,9 @@ struct Inner {
     nudge: Notify,
     /// The fetches of files, which take turns: see `fetch.rs`.
     turns: Mutex<Vec<std::sync::Weak<fetch::Control>>>,
+    /// The fetches of files that are kept, by where they are kept: a
+    /// file wanted twice at once is fetched once.
+    feeds: Mutex<std::collections::HashMap<String, std::sync::Weak<fetch::Feed>>>,
     networks: Mutex<Networks>,
     offline: AtomicBool,
     metered: AtomicBool,
@@ -187,6 +190,7 @@ impl Net {
             ceiling: AtomicU64::new(0),
             nudge: Notify::new(),
             turns: Mutex::new(Vec::new()),
+            feeds: Mutex::new(std::collections::HashMap::new()),
             networks: Mutex::new(remembered),
             offline: AtomicBool::new(false),
             metered: AtomicBool::new(false),
@@ -218,6 +222,25 @@ impl Net {
 
     pub(crate) fn turns(&self) -> &Mutex<Vec<std::sync::Weak<fetch::Control>>> {
         &self.0.turns
+    }
+
+    /// The fetch of the file kept under `key` in `cache`: the one going
+    /// on, or the one `start` makes.
+    pub(crate) fn feed(
+        &self,
+        cache: &crate::store::Namespace,
+        key: &str,
+        start: impl FnOnce() -> Result<fetch::Feed, Error>,
+    ) -> Result<Arc<fetch::Feed>, Error> {
+        let name = format!("{}\0{key}", cache.dir().display());
+        let mut feeds = self.0.feeds.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(feed) = feeds.get(&name).and_then(std::sync::Weak::upgrade).filter(|feed| !feed.failed()) {
+            return Ok(feed);
+        }
+        let feed = Arc::new(start()?);
+        feeds.retain(|_, feed| feed.strong_count() > 0);
+        feeds.insert(name, Arc::downgrade(&feed));
+        Ok(feed)
     }
 
     pub(crate) fn next_serial(&self) -> u64 {

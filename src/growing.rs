@@ -26,7 +26,10 @@ use std::time::{Duration, Instant};
 
 use crate::decode::ByteSource;
 use crate::error::{Error, ErrorKind};
-use crate::store::{read_at, write_at, Namespace, Unsealed};
+use crate::store::{read_at, write_at, Namespace, Partial, Unsealed};
+
+/// A download broken off with less than this is not worth keeping.
+const WORTH_KEEPING: u64 = 512 * 1024;
 
 /// How long a reader waits with nothing arriving before it gives up.
 pub const PATIENCE: Duration = Duration::from_secs(30);
@@ -57,11 +60,21 @@ struct State {
     cut: bool,
     /// Where the last read ended.
     read_end: u64,
+    /// What the server said of the file, for taking the download up
+    /// again another time.
+    validator: Option<String>,
+    /// What is there was taken up from another time, and the server has
+    /// not yet said that the file is still the same: nothing is read
+    /// until it has.
+    unproven: bool,
 }
 
 impl State {
     /// How many bytes from `offset` on are there.
     fn ready(&self, offset: u64) -> u64 {
+        if self.unproven {
+            return 0;
+        }
         self.have.iter().find(|r| r.start <= offset && offset < r.end).map_or(0, |r| r.end - offset)
     }
 
@@ -136,8 +149,25 @@ impl Shared {
 
 impl Drop for Shared {
     fn drop(&mut self) {
-        if !self.state().sealed {
-            let _ = std::fs::remove_file(&self.entry.path);
+        let state = self.state();
+        if state.sealed {
+            return;
+        }
+        // Broken off: what there is of it is kept, if it can be told
+        // another time whether the file is still the same.
+        let got: u64 = state.have.iter().map(|r| r.end - r.start).sum();
+        let partial = match (self.keep && !state.unproven && got >= WORTH_KEEPING, state.len, state.validator.clone()) {
+            (true, Some(len), Some(validator)) => Some(Partial { len, have: state.have.clone(), validator }),
+            _ => None,
+        };
+        drop(state);
+        match partial {
+            Some(partial) => {
+                self.cache.set_aside(&self.key, &self.entry, &partial);
+            }
+            None => {
+                let _ = std::fs::remove_file(&self.entry.path);
+            }
         }
     }
 }
@@ -158,10 +188,40 @@ pub fn grow_with(
     len: Option<u64>,
     keep: bool,
 ) -> Result<(Filler, GrowingBytes), Error> {
-    let entry = cache.begin(key)?;
+    start(cache, key, len, keep, None)
+}
+
+/// [`grow`], taking up a download of `key` that was broken off another
+/// time if there is one. For a fetcher that says what the server calls
+/// the file ([`Filler::set_validator`]): one that was taken up
+/// ([`Filler::unproven`]) is not read from until the fetcher has said
+/// whether the file is still the same, with [`Filler::prove`] or
+/// [`Filler::forget`].
+pub fn grow_resumable(cache: &Arc<Namespace>, key: &str) -> Result<(Filler, GrowingBytes), Error> {
+    start(cache, key, None, true, cache.resume(key))
+}
+
+fn start(
+    cache: &Arc<Namespace>,
+    key: &str,
+    len: Option<u64>,
+    keep: bool,
+    resumed: Option<(Unsealed, Partial)>,
+) -> Result<(Filler, GrowingBytes), Error> {
+    let (entry, partial) = match resumed {
+        Some((entry, partial)) => (entry, Some(partial)),
+        None => (cache.begin(key)?, None),
+    };
+    let unproven = partial.is_some();
+    let (have, len, validator) = match partial {
+        Some(partial) => (partial.have, Some(partial.len), Some(partial.validator)),
+        None => (Vec::new(), len, None),
+    };
     let shared = Arc::new(Shared {
         state: Mutex::new(State {
-            have: Vec::new(),
+            have,
+            validator,
+            unproven,
             len,
             done: false,
             failed: None,
@@ -194,6 +254,41 @@ impl Filler {
     /// Says how long the whole track is.
     pub fn set_len(&self, len: u64) {
         self.shared.state().len = Some(len);
+        self.shared.changed.notify_all();
+    }
+
+    /// What the server said of the file when part of it was fetched
+    /// another time.
+    pub fn validator(&self) -> Option<String> {
+        self.shared.state().validator.clone()
+    }
+
+    /// Notes what the server says of the file (its `ETag`, say), so that
+    /// a download broken off can be taken up again while it still says so.
+    pub fn set_validator(&self, validator: &str) {
+        self.shared.state().validator = Some(validator.to_string());
+    }
+
+    /// Whether what is there is from another time and not yet known to
+    /// be of the same file.
+    pub fn unproven(&self) -> bool {
+        self.shared.state().unproven
+    }
+
+    /// The file is still the one part of which was fetched another time.
+    pub fn prove(&self) {
+        self.shared.state().unproven = false;
+        self.shared.changed.notify_all();
+    }
+
+    /// The file is another one now: what was fetched of it is dropped.
+    pub fn forget(&self) {
+        let mut state = self.shared.state();
+        state.have.clear();
+        state.len = None;
+        state.validator = None;
+        state.unproven = false;
+        drop(state);
         self.shared.changed.notify_all();
     }
 
@@ -546,6 +641,8 @@ mod tests {
             readers: 0,
             cut: false,
             read_end: 0,
+            validator: None,
+            unproven: false,
         };
         assert_eq!(state.gap(0), Some(0..100));
         state.add(10..20);
