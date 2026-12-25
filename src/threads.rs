@@ -32,6 +32,35 @@ pub fn work_in_background() {
     }
 }
 
+/// Marks the calling thread as one that feeds audio: when it wants the
+/// processor it should get it ahead of ordinary work. It asks for little
+/// of it. Without effect where the system refuses, as Linux does for a
+/// program without the right to raise its priority.
+pub fn work_promptly() {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // SAFETY: plain system calls on the calling thread's own id.
+    unsafe {
+        // The priority Android gives its own audio threads.
+        libc::setpriority(libc::PRIO_PROCESS as _, libc::gettid() as libc::id_t, -16);
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    // SAFETY: changes the calling thread's own class only.
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+    #[cfg(windows)]
+    // SAFETY: the pseudo-handle of the calling thread is always valid.
+    unsafe {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentThread() -> *mut core::ffi::c_void;
+            fn SetThreadPriority(thread: *mut core::ffi::c_void, priority: i32) -> i32;
+        }
+        const THREAD_PRIORITY_HIGHEST: i32 = 2;
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
+}
+
 /// The calling thread's nice value, where there is such a thing.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn niceness() -> Option<i32> {

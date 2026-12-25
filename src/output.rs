@@ -60,6 +60,8 @@ pub struct Drain {
     seen_flush: u64,
     drop_until: u64,
     dropping: bool,
+    /// The buffer is running out and what is left is being faded away.
+    drying: bool,
     taken: u64,
 }
 
@@ -99,6 +101,7 @@ pub fn buffer(rate: u32, buffer_secs: f32, wake_below_secs: f32, engine: Thread)
         seen_flush: 0,
         drop_until: 0,
         dropping: false,
+        drying: false,
         taken: 0,
     };
     (feed, drain)
@@ -233,6 +236,13 @@ impl Drain {
         self.rx.slots() / CHANNELS
     }
 
+    /// The length of the fades this side makes by itself, in frames. With
+    /// fewer than a call's worth and this many more waiting, and more to
+    /// come, the level starts to fall.
+    pub fn fade_frames(&self) -> usize {
+        self.steps as usize
+    }
+
     /// Whether the engine has said it has nothing more to play.
     pub fn finished(&self) -> bool {
         self.shared.finished.load(Ordering::Acquire)
@@ -252,7 +262,11 @@ impl Drain {
         }
         let silent = shared.paused.load(Ordering::Acquire) || shared.hold.load(Ordering::Acquire);
 
-        if self.level == self.steps && !silent && !self.dropping {
+        // Enough for this call and a fade after it? If not, and more audio
+        // is meant to come, the engine has fallen behind: what is left is
+        // faded away, so that running dry is a dip and not a click.
+        let enough = self.rx.slots() >= out.len() + self.fade_frames() * CHANNELS || shared.silence_expected();
+        if self.level == self.steps && !silent && !self.dropping && enough {
             // The usual case: a plain copy, nothing touched.
             let (got, _) = self.rx.pop_partial_slice(out);
             let n = got.len();
@@ -315,18 +329,36 @@ impl Drain {
             self.dropping = false;
             self.engine.unpark();
         }
+        if silent || self.dropping {
+            self.drying = false;
+        }
         // Fade back in with what follows.
         if !silent && !self.dropping && at < out.len() {
-            let (got, _) = self.rx.pop_partial_slice(&mut out[at..]);
+            // What is there now; anything added while this runs waits for
+            // the next call.
+            let there = self.rx.slots() / CHANNELS;
+            let want = (out.len() - at) / CHANNELS;
+            // With too little left, and more meant to come, the level
+            // goes down with it: it reaches silence on the last frame. A
+            // fade-in under way from silence is left to finish.
+            let short = there < want + self.steps as usize && !self.shared.silence_expected();
+            let guard = short && (self.drying || self.level == self.steps);
+            let (got, _) = self.rx.pop_partial_slice(&mut out[at..at + want.min(there) * CHANNELS]);
             let n = got.len();
             self.taken += n as u64;
-            for frame in out[at..at + n].chunks_exact_mut(CHANNELS) {
-                if self.level < self.steps {
+            for (i, frame) in out[at..at + n].chunks_exact_mut(CHANNELS).enumerate() {
+                let left = if guard { (there - i - 1).min(self.steps as usize) as u32 } else { self.steps };
+                if self.level > left {
+                    self.level = left;
+                } else if self.level < left {
                     self.level += 1;
+                }
+                if self.level < self.steps {
                     let gain = self.level as f32 * scale;
                     frame.iter_mut().for_each(|s| *s *= gain);
                 }
             }
+            self.drying = guard && self.level < self.steps;
             if n < out.len() - at && !self.shared.silence_expected() {
                 self.shared.underrun_frames.fetch_add(((out.len() - at - n) / CHANNELS) as u64, Ordering::Relaxed);
             }
@@ -486,7 +518,8 @@ impl ManualPull {
         let state = || -> Option<(usize, bool)> {
             let slot = self.drain.lock().ok()?;
             let drain = slot.as_ref()?.lock().ok()?;
-            Some((drain.available(), drain.finished()))
+            // Enough for the audio to pass untouched.
+            Some((drain.available().saturating_sub(drain.fade_frames()), drain.finished()))
         };
         let mut ready = 0;
         loop {
@@ -565,13 +598,81 @@ mod tests {
         feed.set_finished(false);
         feed.push(&ramp(0, 100));
         drain.fill(&mut out);
-        assert_eq!(&out[..200], &ramp(0, 100)[..]);
         assert!(out[200..].iter().all(|&s| s == 0.0));
         assert_eq!(feed.stats().underrun_frames, 200);
         // Not counted once the engine says it is done.
         feed.set_finished(true);
         drain.fill(&mut out);
         assert_eq!(feed.stats().underrun_frames, 200);
+    }
+
+    #[test]
+    fn running_dry_is_a_dip_not_a_click() {
+        // The engine has fallen behind: the buffer empties in the middle
+        // of a call. What is left fades away, to silence on its last
+        // frame; when audio comes again it fades back in.
+        let (mut feed, mut drain) = pair();
+        let fade = drain.fade_frames();
+        assert_eq!(fade, 576, "12 ms");
+        feed.set_finished(false);
+        let steady = vec![1.0f32; 4000 * CHANNELS];
+        feed.push(&steady);
+        let mut out = vec![9.0f32; 3000 * CHANNELS];
+        drain.fill(&mut out);
+        assert!(out.iter().all(|&s| s == 1.0), "plenty left: untouched");
+        // A thousand frames left for a call of three thousand.
+        drain.fill(&mut out);
+        let left: Vec<f32> = out.chunks(CHANNELS).map(|f| f[0]).collect();
+        assert!(left[..1000 - fade].iter().all(|&s| s == 1.0), "untouched until the fade");
+        let step = 1.0 / fade as f32;
+        for (i, pair) in left[1000 - fade - 1..1000].windows(2).enumerate() {
+            assert!((pair[0] - pair[1] - step).abs() < 1e-6, "step {i}: {} to {}", pair[0], pair[1]);
+        }
+        assert_eq!(left[999], 0.0, "silent on the last frame there was");
+        assert!(left[1000..].iter().all(|&s| s == 0.0));
+        assert_eq!(feed.stats().underrun_frames, 2000);
+        // Audio again: in from silence, then untouched.
+        feed.push(&steady);
+        drain.fill(&mut out);
+        let left: Vec<f32> = out.chunks(CHANNELS).map(|f| f[0]).collect();
+        assert!((left[0] - step).abs() < 1e-6 && left[fade - 2] < 1.0);
+        assert!(left.windows(2).all(|p| p[1] >= p[0]), "rises without a step back");
+        assert!(left[fade - 1..].iter().all(|&s| s == 1.0));
+    }
+
+    #[test]
+    fn a_buffer_that_gets_low_and_is_topped_up_recovers_without_reaching_silence() {
+        let (mut feed, mut drain) = pair();
+        let fade = drain.fade_frames();
+        feed.set_finished(false);
+        feed.push(&vec![1.0f32; (480 + 300) * CHANNELS]);
+        let mut out = vec![0.0f32; 480 * CHANNELS];
+        // After this call 300 frames are left: the level is down to match.
+        drain.fill(&mut out);
+        let low = out[out.len() - 1];
+        assert!((low - 300.0 / fade as f32).abs() < 1e-6, "level {low}");
+        // More arrives in time.
+        feed.push(&vec![1.0f32; 4000 * CHANNELS]);
+        drain.fill(&mut out);
+        let left: Vec<f32> = out.chunks(CHANNELS).map(|f| f[0]).collect();
+        assert!(left[0] > low && left.windows(2).all(|p| p[1] >= p[0]));
+        assert_eq!(left[fade - 300], 1.0);
+        assert_eq!(feed.stats().underrun_frames, 0);
+    }
+
+    #[test]
+    fn the_end_of_the_music_is_not_faded() {
+        // Running out is what should happen when the engine has said
+        // there is no more.
+        let (mut feed, mut drain) = pair();
+        feed.set_finished(false);
+        feed.push(&ramp(1, 1000));
+        feed.set_finished(true);
+        let mut out = vec![9.0f32; 3000 * CHANNELS];
+        drain.fill(&mut out);
+        assert_eq!(&out[..2000], &ramp(1, 1000)[..]);
+        assert!(out[2000..].iter().all(|&s| s == 0.0));
+        assert_eq!(feed.stats().underrun_frames, 0);
     }
 
     #[test]

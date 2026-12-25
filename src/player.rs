@@ -234,6 +234,9 @@ impl Player {
             .spawn(move || match Engine::new(output, options, for_engine, tx) {
                 Ok(mut engine) => {
                     let _ = ready_tx.send(Ok(()));
+                    // Under load this thread must still get its turn in
+                    // time to keep the output fed.
+                    crate::threads::work_promptly();
                     engine.run();
                 }
                 Err(e) => {
