@@ -239,6 +239,33 @@ took. With `RUSTYAMP_DOWNLOAD_TRACE` set it prints every request. Use it
 after changing how files are opened: every extra request at the start is
 time before the first note.
 
+### 9a. Streaming
+
+`cargo test` covers the fetcher and the adaptive streams against a
+stand-in HTTP server (`tests/common/server.rs`: ranges, tags, a shared
+link rate, faults). The stream tests (`tests/net_stream.rs`) run in real
+time, about 25 s.
+
+```
+tools/jellyfin-check/run.sh quick          # from the host
+```
+
+Plays through a real Jellyfin (installed in the build container, set up
+with a throwaway user, no metadata providers, and its way out to the
+internet shut) behind a relay that throttles the link to a timetable.
+Ten scenarios: a fast link, a slow one, a link that falls and comes
+back, a limit, a seek in a transcode, an outage, the cache with the
+server gone. Run it on an idle machine: start times are part of what is
+checked.
+
+```
+python3 tools/capi-check/check.py LIBRUSTYAMP.SO FILE1 FILE2 FILE3 [SESSION.json]
+```
+
+Drives the shared library as a program would, playing to nowhere: the
+queue, seeking, fades, analysis, and with the session file of the
+Jellyfin check, streaming, the network's state and fetching ahead.
+
 ### 10. Other systems
 
 ```
@@ -279,6 +306,9 @@ and compare the results with `cmp`. They have to be identical.
   for that are written by `research/parity/listen.py`.
 * Real devices. Device loss and rate changes are tested with a stand-in;
   only one machine's sound hardware has played the output.
-* Real networks. Streaming is tested against a stand-in download.
+* Real networks. Streaming is tested against a stand-in server and a
+  Jellyfin on the same machine behind a throttling relay; never over
+  Wi-Fi or a mobile network, and nobody has listened to a change of
+  quality.
 * ARM speed, and anything on Android, Apple systems or Windows beyond
   building.

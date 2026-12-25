@@ -57,6 +57,8 @@ stage has a quick path for that case and there is a test that proves it
 | Device | `rustyamp-device` | Owns the system's audio stream | Asleep unless asked to start, stop or look at the device |
 | The system's audio callback | (the system's) | Copies from the buffer to the device, applying pause and seek fades | Every few milliseconds |
 | Analysis | `rustyamp-analysis` | Analyses tracks that are coming up | Lowest priority, one track at a time, can be paused |
+| Network | `rustyamp-net` | Every transfer, and the HTTP client | Asleep unless bytes arrive or a retry is due |
+| Stream | `rustyamp-stream` | Opens another quality of a playing track for a change | Only for the second or so a change takes to prepare |
 
 The rule the cut follows: **the audio callback never waits**. It does not
 allocate, lock anything another thread can hold for long, read a file or
@@ -181,8 +183,9 @@ at every change of rate with stop-band rejection around -138 dB.
 
 ## Streaming
 
-The engine does not fetch. It is built so that something else can, while
-the track plays (`growing.rs`):
+A track can play while it is still arriving. Underneath is `growing.rs`,
+which anything can write into; on top of it the engine has a fetcher of
+its own (`net/`, the `net` feature), described further down.
 
 * `grow()` starts a cache entry and returns two ends. The `Filler` is
   written to by the fetcher as bytes arrive, in any order and from any
@@ -214,8 +217,76 @@ Tags at the very end of a file (ID3v1, APE) are among what is left alone;
 `TrackDecoder::tags_of` reads them when a program wants them enough to
 spend a request on it.
 
-Not done yet: the fetcher itself (HTTP, retries, bandwidth), and streams
-whose format changes on the way (adaptive bit rate).
+### The fetcher
+
+One thread, `rustyamp-net`, runs every transfer: an async runtime with
+one HTTP client (HTTP/1.1 and 2 over rustls, certificates checked by the
+system, connections kept for the next track). It sleeps unless bytes
+arrive. A program makes one `Net` and hands it to its tracks.
+
+* `fetch.rs`: one track's bytes into a `growing` entry. A file on the
+  server is asked for by range, wherever a reader waits; a request that
+  fails or goes quiet is made again from where it stopped, with a
+  growing pause, for 45 s before the track is given up. Something the
+  server makes on request (a transcode) comes once, start to end.
+* Fetches of files take turns: the track being played (the one being
+  read from) has the link until it is whole, then the one lined up
+  next, then what nobody plays any more, then what is fetched for
+  later. Twenty seconds past each reader are fetched whoever's turn it
+  is. Two tracks that are the same file share one fetch.
+* A fetch that is broken off (a skip, the program closing) is set aside
+  in the cache with a note of which bytes it has and what the server
+  called the file. The next fetch of that file takes it up, and reads
+  nothing from it until the server has shown the file is the same.
+* `meter.rs`: the link's speed, from everything that arrives; time only
+  counts while something is being received. The lower of a 2 s and an
+  8 s average is believed.
+* `Net::set_network` says what the device is connected through. Without
+  a connection nothing is asked and nothing given up: fetches wait on a
+  notification. Each named network's speed is remembered between runs,
+  and bytes fetched are counted per network (`Net::usage`).
+
+### Changing quality while playing
+
+`net/stream.rs`. A `StreamTrack` is given the same track in several
+qualities, best first: files (cached whole, taken up again if broken
+off) and qualities made on request from any position. `Net::set_ceiling`
+caps what may be used on the network in hand.
+
+* It starts in the best quality the link is known to carry; with the
+  link unknown, in the best allowed.
+* While it plays it works out when what is fetched would run out. If
+  that is within 12 s it prepares the best quality the link does carry,
+  from the position where the fetched audio ends, lines the two up to
+  the sample by correlation, and crosses over in 30 ms.
+* It moves back up when the link has room (1.3 times the better bit
+  rate) and 15 s of the better quality are fetched ahead of the
+  listener, so a move up cannot stall.
+* A seek or a failure in a made quality asks for a new one from there.
+* What it does is reported as `StreamEvent`s: `Playing` with the reason,
+  `Waiting`, and `Kept` when a file is whole in the cache.
+
+`StreamTrack::stock` fetches a track into the cache for later, behind
+everything else and not on a network paid for by the byte.
+`StreamTrack::analysis` gives the analyzer the track from the cache
+only: analysing never fetches.
+
+`net/jellyfin.rs` builds the qualities for a Jellyfin server: the file
+itself (`/Items/{id}/File`) and Opus at 192, 128, 96 and 64 kbit/s
+(`/Audio/{id}/stream.opus` with a start time). Every transcode request
+carries a `playSessionId` of its own: Jellyfin otherwise hands back the
+transcode it is already making for the session, whatever position or
+bit rate was asked for.
+
+On Android the system's certificate checking is reached through Java:
+the application calls `rustls_platform_verifier::android::init_with_env`
+once and has the `org.rustls:rustls-platform-verifier` component in its
+Gradle build. Certificates the user installed then count wherever the
+application's network security configuration trusts `user`. This has
+not been run on a device.
+
+Not done: HTTP/3 (the `http3` feature builds and is not used yet), and
+qualities made on request are not kept in the cache.
 
 ## The cache
 
@@ -283,6 +354,8 @@ they have not been timed on a real device.
 | Feature | Default | What it adds |
 | --- | --- | --- |
 | `device` | on | Output to the system's audio device (cpal). Off for a build that only renders or is given its own output |
+| `net` | on | The fetcher and adaptive streams (reqwest, tokio, rustls with aws-lc: needs a C compiler and cmake) |
+| `http3` | off | Builds the HTTP client with HTTP/3; not used yet. Needs `--cfg reqwest_unstable` (see `.cargo/config.toml`) |
 | `opus` | on | Opus, with the reference C library built from source (needs a C compiler and cmake) |
 | `mp3`, `aac`, `alac`, `vorbis`, `matroska`, `more-formats` | on | Those formats. FLAC, Ogg and WAV are always there |
 | `fdk-aac` | off | HE-AAC (v1 and v2) and AAC in 6.1 and 7.1, with Fraunhofer's FDK library built from the source in `vendor/` (needs a C++ compiler). Its licence is its own and grants no patent rights: read the top of `THIRD-PARTY.md` before shipping a build with it |
@@ -303,6 +376,16 @@ has not been run. The licences of everything it is built from are in
 `vendor/README.md`): the Rust AAC decoder, with one change, and the
 decoder half of FDK, unchanged. They are ordinary path dependencies, so
 a project that builds the engine as its own dependency gets them too.
+
+### The shared library
+
+`capi/` builds the engine as `librustyamp.so` with a C interface, for
+programs not written in Rust: commands and events as JSON, plain calls
+for position and volume. Its documentation is at the top of
+`capi/src/lib.rs`. It analyses the tracks it is handed by itself, so
+fades work without the program doing anything. `tools/build-portable.sh`
+builds it against glibc 2.31 so that it loads on systems older than the
+build machine.
 
 ## Known gaps
 
