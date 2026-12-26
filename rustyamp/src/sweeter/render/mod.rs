@@ -111,6 +111,10 @@ impl PcmSource for StretchedSource {
         self.inner.buffered()
     }
 
+    fn lacks(&self, frames: u64) -> bool {
+        self.inner.lacks(frames)
+    }
+
     fn trouble(&self) -> crate::error::Trouble {
         self.inner.trouble()
     }

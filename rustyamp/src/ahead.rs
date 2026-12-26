@@ -20,6 +20,8 @@ use crate::CHANNELS;
 
 /// Frames decoded at a time within a burst.
 const CHUNK_FRAMES: usize = 8192;
+/// See [`Shared::announce`].
+const ENOUGH: u64 = u64::MAX;
 /// How long the fade is that ends a source that was cut short.
 const CUT_FADE_MS: usize = 12;
 
@@ -67,10 +69,11 @@ struct Shared {
     bursts: AtomicU64,
     /// The worker is asleep.
     parked: AtomicBool,
-    /// The thread the source was started on, which reads it, and whether it
-    /// was last told that little is ready: it is woken when there is more.
+    /// The thread the source was started on, which reads it, and how many
+    /// frames it waits for, if it was last told that there are too few: it
+    /// is woken when they are there. 0 when it does not wait.
     reader: Thread,
-    awaited: AtomicBool,
+    awaited: AtomicU64,
     error: Mutex<Option<Error>>,
     /// Stretches of damage the source has played as silence.
     gaps: AtomicU64,
@@ -84,7 +87,9 @@ impl Shared {
         self.error.lock().ok().and_then(|e| e.clone())
     }
 
-    fn announce(&self) {
+    /// Says that something has changed. `ready`: the frames there are now,
+    /// or [`ENOUGH`] when waiting for more is no use.
+    fn announce(&self, ready: u64) {
         {
             let _held = self.gate.lock();
             self.more.notify_all();
@@ -92,7 +97,10 @@ impl Shared {
         // Either this sees that more is awaited, or the reader sees what
         // has just been added.
         fence(Ordering::SeqCst);
-        if self.awaited.swap(false, Ordering::Relaxed) {
+        let awaited = self.awaited.load(Ordering::Relaxed);
+        if awaited > 0 && ready >= awaited {
+            // Unless it has come to wait for something else meanwhile.
+            let _ = self.awaited.compare_exchange(awaited, 0, Ordering::Relaxed, Ordering::Relaxed);
             self.reader.unpark();
         }
     }
@@ -147,7 +155,7 @@ impl DecodeAhead {
             bursts: AtomicU64::new(0),
             parked: AtomicBool::new(false),
             reader: thread::current(),
-            awaited: AtomicBool::new(false),
+            awaited: AtomicU64::new(0),
             error: Mutex::new(None),
             gaps: AtomicU64::new(0),
         });
@@ -319,19 +327,6 @@ impl PcmSource for DecodeAhead {
     }
 
     fn buffered(&self) -> Option<u64> {
-        self.shared.awaited.store(true, Ordering::Relaxed);
-        fence(Ordering::SeqCst);
-        let ready = self.ready();
-        if ready.is_none_or(|frames| frames as usize * CHANNELS >= self.refill_below) {
-            self.shared.awaited.store(false, Ordering::Relaxed);
-        }
-        ready
-    }
-}
-
-impl DecodeAhead {
-    /// See [`PcmSource::buffered`].
-    fn ready(&self) -> Option<u64> {
         // After a seek, what is in the buffer from before does not count.
         let stale_until = if self.settled {
             self.stale_until
@@ -349,6 +344,21 @@ impl DecodeAhead {
             return None;
         }
         Some((fresh / CHANNELS) as u64)
+    }
+
+    fn lacks(&self, frames: u64) -> bool {
+        let short = || self.buffered().is_some_and(|ready| ready < frames);
+        if !short() {
+            return false;
+        }
+        // Look once more after asking: more may have come in between.
+        self.shared.awaited.store(frames, Ordering::Relaxed);
+        fence(Ordering::SeqCst);
+        let still = short();
+        if !still {
+            self.shared.awaited.store(0, Ordering::Relaxed);
+        }
+        still
     }
 }
 
@@ -370,7 +380,7 @@ where
         }
         shared.failed.store(true, Ordering::Release);
         shared.ended.store(true, Ordering::Release);
-        shared.announce();
+        shared.announce(ENOUGH);
     };
     let mut source = match open() {
         Ok(source) => source,
@@ -379,7 +389,7 @@ where
             // Keep acknowledging seeks until the reader goes away.
             while !shared.stop.load(Ordering::Acquire) {
                 shared.ack_gen.store(shared.seek_gen.load(Ordering::Acquire), Ordering::Release);
-                shared.announce();
+                shared.announce(ENOUGH);
                 thread::park();
             }
             return;
@@ -393,7 +403,10 @@ where
     // Frames kept back, at the start of `scratch`.
     let mut held = 0usize;
     let mut seen_gen = 0u64;
+    let capacity = tx.slots();
     let mut pushed = 0u64;
+    // What `pushed` was at the last seek.
+    let mut boundary = 0u64;
     let mut at_end = false;
     let mut filling = true;
     shared.bursts.fetch_add(1, Ordering::Relaxed);
@@ -409,10 +422,11 @@ where
             shared.cut_short.store(false, Ordering::Release);
             at_end = !source.seek(to);
             shared.ended.store(false, Ordering::Release);
-            shared.boundary.store(pushed, Ordering::Release);
+            boundary = pushed;
+            shared.boundary.store(boundary, Ordering::Release);
             shared.ack_gen.store(gen, Ordering::Release);
             filling = true;
-            shared.announce();
+            shared.announce(0);
             if at_end {
                 fail(Error::new(ErrorKind::CannotSeek, "the track cannot be moved about in"));
             }
@@ -466,7 +480,10 @@ where
             }
             shared.ended.store(true, Ordering::Release);
         }
-        shared.announce();
+        // What was there before a seek does not count.
+        let there = ((capacity - tx.slots()) as u64).min(pushed - boundary) / CHANNELS as u64;
+        let no_more = ending || tx.slots() < CHUNK_FRAMES * CHANNELS;
+        shared.announce(if no_more { ENOUGH } else { there });
     }
 }
 
@@ -561,10 +578,12 @@ mod tests {
         }
         let source = DecodeAhead::wrap(48_000, AheadOptions::default(), Box::new(Slow));
         let begun = std::time::Instant::now();
-        while source.buffered() == Some(0) {
+        while source.lacks(1) {
             thread::park_timeout(Duration::from_secs(5));
         }
         assert!(begun.elapsed() < Duration::from_secs(2), "{:?}", begun.elapsed());
+        assert!(!source.lacks(1), "there is enough");
+        assert!(source.shared.awaited.load(Ordering::Relaxed) == 0, "so it is not waited for");
     }
 
     fn read_frames(source: &mut DecodeAhead, frames: usize) -> Vec<f32> {

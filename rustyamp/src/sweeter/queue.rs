@@ -401,7 +401,7 @@ impl QueueMixer {
     /// Whether a track being mixed has fewer than `frames` ready to read,
     /// so that rendering now would have to wait for it.
     pub fn starved(&self, frames: u64) -> bool {
-        let short = |deck: &Deck| !deck.done && deck.src.buffered().is_some_and(|b| b < frames);
+        let short = |deck: &Deck| !deck.done && deck.src.lacks(frames);
         // The next track counts once it is audible, or about to be.
         let next_soon = match (self.current.as_ref(), self.exit.as_ref()) {
             (Some(c), Some((tr, _))) => c.pos + frames >= tr.incoming_start_frame(),

@@ -214,6 +214,10 @@ impl PcmSource for Speeded {
         Some(if self.speed == 1.0 { inner } else { (inner as f64 / self.speed) as u64 })
     }
 
+    fn lacks(&self, frames: u64) -> bool {
+        self.inner.lacks(if self.speed == 1.0 { frames } else { (frames as f64 * self.speed).ceil() as u64 })
+    }
+
     fn trouble(&self) -> Trouble {
         self.inner.trouble()
     }

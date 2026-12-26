@@ -133,6 +133,7 @@ struct Shared {
     /// Called when a reader starts to wait.
     on_wait: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     /// Goes after everything else has, what `drop` does included.
+    #[cfg_attr(not(feature = "net"), allow(dead_code))]
     here: Arc<()>,
 }
 
@@ -259,6 +260,7 @@ pub struct Filler {
 
 impl Filler {
     /// Is gone when the track is, and what there was of it put away.
+    #[cfg_attr(not(feature = "net"), allow(dead_code))]
     pub(crate) fn here(&self) -> std::sync::Weak<()> {
         Arc::downgrade(&self.shared.here)
     }

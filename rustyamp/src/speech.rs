@@ -270,6 +270,10 @@ impl PcmSource for Spoken {
         self.inner.buffered()
     }
 
+    fn lacks(&self, frames: u64) -> bool {
+        self.inner.lacks(frames)
+    }
+
     fn trouble(&self) -> Trouble {
         self.inner.trouble()
     }

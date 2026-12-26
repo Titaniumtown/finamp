@@ -32,6 +32,13 @@ pub trait PcmSource: Send {
         None
     }
 
+    /// Whether fewer than `frames` can be read without waiting. One that
+    /// decodes on a thread of its own then wakes the thread it was started
+    /// on when there is more.
+    fn lacks(&self, frames: u64) -> bool {
+        self.buffered().is_some_and(|ready| ready < frames)
+    }
+
     /// What has gone wrong while reading, so far: damage played as
     /// silence, and why the source ended early if it did. A source that
     /// wraps another passes on what that one says.
@@ -123,6 +130,10 @@ impl PcmSource for Leveled {
 
     fn buffered(&self) -> Option<u64> {
         self.inner.buffered()
+    }
+
+    fn lacks(&self, frames: u64) -> bool {
+        self.inner.lacks(frames)
     }
 
     fn trouble(&self) -> Trouble {
