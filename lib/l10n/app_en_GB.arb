@@ -2856,7 +2856,7 @@
     "@duckOnAudioInterruptionSubtitle": {
         "description": "Subtitle for the setting that controls ducking."
     },
-    "forceAudioOffloadingOnAndroidTitle": "Force Audio Offloading",
+    "forceAudioOffloadingOnAndroidTitle": "Offload Audio to Hardware",
     "@forceAudioOffloadingOnAndroidTitle": {
         "description": "Title for the setting that controls audio offloading on Android."
     },
