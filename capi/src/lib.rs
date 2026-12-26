@@ -45,6 +45,15 @@
 //! `{"op": "equalizer", "enabled": true, "preamp_db": -3, "gains": [ten,
 //! from 31 Hz to 16 kHz]}` and/or `"bands": [{"hz": 105, "gain_db": 4.5,
 //! "q": 0.7, "kind": "peak"|"low_shelf"|"high_shelf"}]`,
+//! `{"op": "output", "device": "pipewire:…", "rate": 96000,
+//! "period_frames": 4096}` (which output to play through, at what rate
+//! and in pieces of what size; each left out means the system's own;
+//! playback carries on; the configuration takes the same three),
+//! `{"op": "rate_matching", "mode": "off" | "start" | "track"}` (whether
+//! the output is asked to run at the rate of what is played, so that
+//! nothing converts it: where playback begins, or as well wherever one
+//! track follows another without overlapping it; an item says its rate
+//! with `"rate": 44100`; the configuration takes `"rate_matching"` too),
 //! `{"op": "headroom", "db": -3}` (everything down by that, ahead of the
 //! equalizer), `{"op": "limiter", "on": true}`,
 //! `{"op": "speed", "speed": 1.25}` (0.5 to 2, at the track's own pitch;
@@ -59,7 +68,13 @@
 //! "max_fade_secs": 8, "crossfade_secs": 4}`, `{"op": "configure", …}`
 //! with the fields of the configuration that have to do with the server.
 //!
-//! Questions: `{"q": "usage"}` gives `{"networks": [{"id": "wifi:home",
+//! Questions: `{"q": "output"}` gives the `current`, `chosen` and
+//! `engine_rate` of the next, at once; `{"q": "outputs"}`, which looks
+//! for what there is and so takes a moment, gives `{"outputs": [{"id", "name",
+//! "system": "PipeWire", "kind": "headphones", "connection":
+//! "bluetooth", "default", "rate", "lowest_rate", "highest_rate",
+//! "exclusive"}], "current": {…}, "chosen": {…}, "engine_rate": 48000}`;
+//! `{"q": "usage"}` gives `{"networks": [{"id": "wifi:home",
 //! "bytes": 123, "bits_per_second": 4.1e6}], "link_bits_per_second":
 //! 4.1e6, "cache_bytes": 456}`.
 //!
@@ -108,7 +123,7 @@ use rustyamp::net::jellyfin::{Jellyfin, JellyfinTrack, LADDER};
 use rustyamp::net::stream::{Delivery, Stocked, StreamEvent, StreamOptions, StreamSpec, StreamTrack, Variant, Why};
 use rustyamp::net::{Budget, Net, NetOptions, Network, Request};
 use rustyamp::output::{ManualOutput, Output};
-use rustyamp::player::{Player, PlayerEvent, PlayerOptions, QueueItem};
+use rustyamp::player::{Player, PlayerEvent, PlayerOptions, QueueItem, RateMatching};
 use rustyamp::store::{Namespace, Store};
 use serde_json::{json, Value};
 
@@ -270,6 +285,8 @@ fn file_key(path: &str) -> Option<String> {
 
 pub struct Handle {
     player: Player,
+    /// For choosing what to play through, when it is a device.
+    device: Option<rustyamp::device::DeviceControl>,
     study: Arc<Study>,
     studied: Option<JoinHandle<()>>,
     cache: Arc<Namespace>,
@@ -366,8 +383,13 @@ fn why(why: Why) -> &'static str {
 impl Handle {
     fn new(config: &Value) -> Result<Self, String> {
         let stopped = Arc::new(AtomicBool::new(false));
+        let mut device = None;
         let output: Box<dyn Output> = match config["output"].as_str().unwrap_or("device") {
-            "device" => Box::new(rustyamp::device::DeviceOutput::open_default()?),
+            "device" => {
+                let output = rustyamp::device::DeviceOutput::open(output_choice(config))?;
+                device = Some(output.control());
+                Box::new(output)
+            }
             // Plays to nowhere at the pace of time: for tests, and for
             // machines without a sound device.
             "null" => {
@@ -390,7 +412,8 @@ impl Handle {
         let cache_dir = text(&config["cache_dir"]).map_or_else(|| std::env::temp_dir().join("rustyamp"), PathBuf::from);
         let store = Store::new(cache_dir);
         let cache = Arc::new(store.namespace("audio", 1, config["cache_bytes"].as_u64()));
-        let mut player = Player::new(output, PlayerOptions::default()).map_err(|e| e.to_string())?;
+        let options = PlayerOptions { rate_matching: rate_matching(&config["rate_matching"])?, ..PlayerOptions::default() };
+        let mut player = Player::new(output, options).map_err(|e| e.to_string())?;
         let ears = Arc::new(Ears::default());
         let analyses = Arc::new(rustyamp::cache::analysis_namespace(&store, None));
         let mut analyzer = Analyzer::new(player.rate(), Some(analyses));
@@ -442,6 +465,7 @@ impl Handle {
         };
         Ok(Self {
             player,
+            device,
             study,
             studied: Some(studied),
             cache,
@@ -515,6 +539,8 @@ impl Handle {
                 ..made.level
             };
         }
+        // The rate it is stored at, for an output that follows it.
+        made.rate = item["rate"].as_u64().map(|rate| rate as u32).filter(|rate| (8_000..=768_000).contains(rate));
         Ok(made)
     }
 
@@ -597,7 +623,37 @@ impl Handle {
 
     /// Answers a question about the engine, as JSON.
     fn query(&mut self, question: &Value) -> Result<Value, String> {
+        let told = |info: &rustyamp::device::OutputInfo| {
+            json!({
+                "id": info.id, "name": info.name, "system": info.system, "kind": info.kind,
+                "connection": info.connection, "default": info.is_default, "rate": info.rate,
+                "lowest_rate": info.rates.0, "highest_rate": info.rates.1, "exclusive": info.exclusive,
+            })
+        };
         match question["q"].as_str().ok_or("a question without a q")? {
+            // "outputs" looks for what there is, which takes a moment:
+            // "output" says only what is in use.
+            which @ ("outputs" | "output") => {
+                let mut outputs = if which == "outputs" { rustyamp::device::outputs() } else { Vec::new() };
+                let current = self.device.as_ref().and_then(|device| device.current());
+                let choice = self.device.as_ref().map(|device| device.choice()).unwrap_or_default();
+                // A card played through directly cannot be seen by a
+                // look meanwhile: it is there all the same.
+                if let Some(current) = current.as_ref().filter(|_| which == "outputs") {
+                    if !current.is_default && !outputs.iter().any(|output| output.id == current.id) {
+                        outputs.push(current.clone());
+                    }
+                }
+                let mut answer = json!({
+                    "current": current.as_ref().map(told),
+                    "chosen": {"device": choice.device, "rate": choice.rate, "period_frames": choice.period_frames},
+                    "engine_rate": self.player.rate(),
+                });
+                if which == "outputs" {
+                    answer["outputs"] = outputs.iter().map(told).collect();
+                }
+                Ok(answer)
+            }
             "usage" => {
                 let (networks, link) = match self.server.as_ref() {
                     Some(server) => (server.net.usage(), server.net.meter().speed()),
@@ -764,8 +820,13 @@ impl Handle {
                 let enabled = command["enabled"].as_bool().unwrap_or(true) && !flat;
                 self.player.set_equalizer(EqSettings { enabled, preamp_db, bands });
             }
+            "output" => {
+                let device = self.device.as_ref().ok_or("the output is not a device")?;
+                device.choose(output_choice(command));
+            }
             "headroom" => self.player.set_headroom(command["db"].as_f64().ok_or("headroom: how many dB?")? as f32),
             "limiter" => self.player.set_limiter(command["on"].as_bool().ok_or("limiter: on or off?")?),
+            "rate_matching" => self.player.set_rate_matching(rate_matching(&command["mode"])?),
             "speed" => {
                 let speed = command["speed"].as_f64().ok_or("no speed")?;
                 if !(speed.is_finite() && speed > 0.0) {
@@ -811,6 +872,26 @@ impl Handle {
             other => return Err(format!("no command called {other}")),
         }
         Ok(())
+    }
+}
+
+/// "off", "start" or "track": see [`RateMatching`].
+fn rate_matching(mode: &Value) -> Result<RateMatching, String> {
+    match mode.as_str() {
+        None | Some("off") => Ok(RateMatching::Off),
+        Some("start") => Ok(RateMatching::OnStart),
+        Some("track") => Ok(RateMatching::EachTrack),
+        Some(other) => Err(format!("no way of matching rates called {other}")),
+    }
+}
+
+/// Which device to play through and how, as a configuration or an
+/// "output" command says it.
+fn output_choice(from: &Value) -> rustyamp::device::OutputChoice {
+    rustyamp::device::OutputChoice {
+        device: text(&from["device"]),
+        rate: from["rate"].as_u64().map(|rate| rate as u32).filter(|rate| *rate >= 8000),
+        period_frames: from["period_frames"].as_u64().map(|frames| frames as u32).filter(|frames| *frames > 0),
     }
 }
 

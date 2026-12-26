@@ -61,6 +61,7 @@ fn track(id: u64, frames: u32, mark: i16) -> QueueItem {
         analysis: Some(Arc::new(TrackAnalysis { profile, edges: Default::default() })),
         tag: Default::default(),
         level: Default::default(),
+        rate: None,
     }
 }
 
@@ -283,5 +284,32 @@ fn a_change_of_device_in_the_middle_of_a_crossfade_loses_no_track() {
         assert_eq!(count(&seen, |e| matches!(e, PlayerEvent::Ended { id: 2, .. })), 1);
         assert_eq!(count(&seen, |e| *e == PlayerEvent::QueueEnded), 1);
         assert!(!seen.iter().any(|e| matches!(e, PlayerEvent::TrackError { .. })));
+    }
+}
+
+#[test]
+fn another_device_chosen_while_playing_carries_on_from_the_same_moment() {
+    for new_rate in [RATE, 44_100] {
+        let (player, out) = player(FadeMode::Off);
+        player.set_queue(vec![track(1, 480_000, 1000)], 0, 0);
+        pull(&out, 96_000);
+        let mut seen = Vec::new();
+        let was = player.position().expect("playing").seconds();
+        out.choose_device_at(new_rate);
+        player.resume();
+        if new_rate != RATE {
+            wait_for(&player, &mut seen, "change of rate", |e| matches!(e, PlayerEvent::RateChanged { .. }));
+        } else {
+            // Nothing says so when the rate stays: it has happened once
+            // the engine has been round again.
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let now = player.position().expect("playing").seconds();
+        assert!((now - was).abs() < 0.03, "was at {was} s, now at {now} s");
+        let sounded = play_out(&player, &out, &mut seen);
+        let seconds = sounded as f64 / f64::from(new_rate);
+        assert!((seconds - 8.0).abs() < 0.05, "{seconds} s played after the change to {new_rate}");
+        assert!(!seen.iter().any(|e| matches!(e, PlayerEvent::OutputLost { .. } | PlayerEvent::OutputRestored { .. })));
+        assert_eq!(count(&seen, |e| *e == PlayerEvent::QueueEnded), 1);
     }
 }

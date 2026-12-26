@@ -29,6 +29,11 @@ symphonia = { version = "0.6.1", default-features = false, features = [
 # Thread priorities.
 libc = "0.2"
 
+# Linux: PipeWire itself where it runs, which gives each stream its own
+# rate and period and names the outputs; ALSA otherwise, found when run.
+[target.'cfg(target_os = "linux")'.dependencies]
+cpal = { version = "0.18.2", optional = true, features = ["pipewire"] }
+
 [features]
 default = ["device", "net", "http3", "opus", "mp3", "aac", "alac", "vorbis", "matroska", "more-formats"]
 # Formats beyond FLAC, Opus and WAV, which are always there. Leaving them

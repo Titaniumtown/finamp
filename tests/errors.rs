@@ -48,6 +48,7 @@ fn troubled(id: u64, frames: u64, says: Trouble) -> QueueItem {
         analysis: None,
         tag: Default::default(),
         level: Default::default(),
+        rate: None,
     }
 }
 

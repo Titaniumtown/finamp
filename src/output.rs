@@ -456,6 +456,18 @@ pub trait Output: Send {
     fn poll(&mut self) -> Option<OutputChange> {
         None
     }
+
+    /// The rate the output would run at if asked for `wanted`, a track's
+    /// own rate: that rate where it can be had, the output's own where
+    /// not. `None` asks what it runs at when nothing is asked of it.
+    /// Nothing changes by asking this.
+    fn rate_if_asked(&mut self, _wanted: Option<u32>) -> u32 {
+        self.rate()
+    }
+
+    /// Asks for `wanted` from the next [`Output::start`] on;
+    /// [`Output::rate`] says at once what that will give.
+    fn ask_rate(&mut self, _wanted: Option<u32>) {}
 }
 
 /// Something that happened to an output.
@@ -463,6 +475,10 @@ pub trait Output: Send {
 pub enum OutputChange {
     /// The output now runs at this rate and must be started again.
     Rate(u32),
+    /// Another output was chosen, which runs at this rate. The one
+    /// before still plays, so what is sounding can be faded out before
+    /// the output is started again.
+    Chosen(u32),
     /// The output stopped working and could not be brought back yet.
     Lost(String),
 }
@@ -533,6 +549,10 @@ impl Drop for NullOutput {
 /// for rendering to a file.
 pub struct ManualOutput {
     rate: u32,
+    /// The rate it runs at when nothing is asked of it.
+    own: u32,
+    /// The other rates it can be asked for.
+    rates: Vec<u32>,
     realtime: bool,
     drain: Arc<Mutex<Option<SharedDrain>>>,
     happenings: Arc<Mutex<std::collections::VecDeque<Happening>>>,
@@ -545,6 +565,8 @@ enum Happening {
     Lost(String),
     /// A device is there (again), running at this rate.
     Device(u32),
+    /// The listener chose another device, running at this rate.
+    Chosen(u32),
 }
 
 /// The pulling end of a [`ManualOutput`].
@@ -559,9 +581,24 @@ impl ManualOutput {
         let drain = Arc::new(Mutex::new(None));
         let happenings = Arc::new(Mutex::new(std::collections::VecDeque::new()));
         (
-            Self { rate, realtime: false, drain: drain.clone(), happenings: happenings.clone(), lost: false },
+            Self {
+                rate,
+                own: rate,
+                rates: Vec::new(),
+                realtime: false,
+                drain: drain.clone(),
+                happenings: happenings.clone(),
+                lost: false,
+            },
             ManualPull { drain, happenings },
         )
+    }
+
+    /// Makes it an output that can be asked for these rates, as a device
+    /// that takes more than one is.
+    pub fn with_rates(mut self, rates: &[u32]) -> Self {
+        self.rates = rates.to_vec();
+        self
     }
 
     /// Makes the engine treat this output as one that plays in real time.
@@ -586,6 +623,14 @@ impl ManualPull {
     pub fn device_at(&self, rate: u32) {
         if let Ok(mut h) = self.happenings.lock() {
             h.push_back(Happening::Device(rate));
+        }
+    }
+
+    /// Stands in for the listener choosing another device, one that
+    /// runs at `rate`, while this one still plays.
+    pub fn choose_device_at(&self, rate: u32) {
+        if let Ok(mut h) = self.happenings.lock() {
+            h.push_back(Happening::Chosen(rate));
         }
     }
 
@@ -676,9 +721,23 @@ impl Output for ManualOutput {
             Happening::Device(rate) => {
                 self.lost = false;
                 self.rate = rate;
+                self.own = rate;
                 Some(OutputChange::Rate(rate))
             }
+            Happening::Chosen(rate) => {
+                self.rate = rate;
+                self.own = rate;
+                Some(OutputChange::Chosen(rate))
+            }
         }
+    }
+
+    fn rate_if_asked(&mut self, wanted: Option<u32>) -> u32 {
+        wanted.filter(|rate| self.rates.contains(rate)).unwrap_or(self.own)
+    }
+
+    fn ask_rate(&mut self, wanted: Option<u32>) {
+        self.rate = self.rate_if_asked(wanted);
     }
 }
 

@@ -183,6 +183,7 @@ fn track(id: u64, frames: u32, mark: i16) -> QueueItem {
         analysis: Some(Arc::new(TrackAnalysis { profile, edges: Default::default() })),
         tag: Default::default(),
         level: Default::default(),
+        rate: None,
     }
 }
 

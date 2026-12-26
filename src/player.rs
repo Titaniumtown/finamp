@@ -60,6 +60,10 @@ pub struct QueueItem {
     /// The engine's own measurement is taken from `analysis` when there
     /// is none here.
     pub level: LevelFacts,
+    /// The sample rate of the track as it is stored, when that is known:
+    /// the rate the output is asked for when it is to match what plays
+    /// (see [`RateMatching`]).
+    pub rate: Option<u32>,
 }
 
 impl QueueItem {
@@ -70,7 +74,7 @@ impl QueueItem {
             let source = FileSource::open(&path, rate).map_err(|e| Error::from(e).about(path.display()))?;
             Ok(Box::new(source) as Box<dyn PcmSource>)
         });
-        Self { id, open, analysis: None, tag: TrackTag::default(), level: LevelFacts::default() }
+        Self { id, open, analysis: None, tag: TrackTag::default(), level: LevelFacts::default(), rate: None }
     }
 
     /// A track whose bytes come from wherever `open` gets them: memory,
@@ -84,12 +88,12 @@ impl QueueItem {
             let track = TrackDecoder::open(open()?, extension.as_deref())?;
             Ok(Box::new(FileSource::new(track, rate)?) as Box<dyn PcmSource>)
         });
-        Self { id, open, analysis: None, tag: TrackTag::default(), level: LevelFacts::default() }
+        Self { id, open, analysis: None, tag: TrackTag::default(), level: LevelFacts::default(), rate: None }
     }
 
     /// A track that `open` makes a source for, however it does that.
     pub fn source(id: u64, open: Opener) -> Self {
-        Self { id, open, analysis: None, tag: TrackTag::default(), level: LevelFacts::default() }
+        Self { id, open, analysis: None, tag: TrackTag::default(), level: LevelFacts::default(), rate: None }
     }
 
     pub fn with_analysis(mut self, analysis: Arc<TrackAnalysis>) -> Self {
@@ -120,6 +124,26 @@ pub struct PlayerOptions {
     pub output_buffer_secs: f32,
     pub output_refill_secs: f32,
     pub limiter: bool,
+    pub rate_matching: RateMatching,
+}
+
+/// Whether the output is asked to run at the rate of what is played, so
+/// that nothing has to convert it. It is only ever asked where a track
+/// begins by itself: one that comes in under the track before it plays
+/// at the rate that one has, converted if need be.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RateMatching {
+    /// The output stays at its own rate.
+    #[default]
+    Off,
+    /// Asked when playback begins somewhere (a track is chosen, or the
+    /// queue starts), and kept from there on.
+    OnStart,
+    /// Asked as well wherever one track follows another without
+    /// overlapping it. The change takes a moment of silence between the
+    /// two; tracks of one rate, as an album's are, still join without
+    /// any.
+    EachTrack,
 }
 
 impl Default for PlayerOptions {
@@ -131,6 +155,7 @@ impl Default for PlayerOptions {
             output_buffer_secs: 1.0,
             output_refill_secs: 0.5,
             limiter: true,
+            rate_matching: RateMatching::Off,
         }
     }
 }
@@ -239,6 +264,7 @@ enum Command {
     SetEqualizer(EqSettings),
     SetLimiter(bool),
     SetHeadroom(f32),
+    SetRateMatching(RateMatching),
     SetAnalysis(u64, Arc<TrackAnalysis>),
     SetUpcoming(Vec<QueueItem>),
     Shutdown,
@@ -446,6 +472,14 @@ impl Player {
         self.send(Command::SetLimiter(on));
     }
 
+    /// Whether the output follows the rate of what is played: see
+    /// [`RateMatching`]. A change is taken up where the next track
+    /// begins by itself; turned off, the output goes back to its own
+    /// rate at once.
+    pub fn set_rate_matching(&self, matching: RateMatching) {
+        self.send(Command::SetRateMatching(matching));
+    }
+
     /// What has happened since the last look.
     /// A handle for giving the player what analysis has found from
     /// another thread, as [`Player::set_analysis`] does from this one.
@@ -526,6 +560,9 @@ struct DeckNote {
 
 /// Something to report once the listener has got to it.
 struct Timed {
+    /// The track to start at another rate once this has been reached,
+    /// instead of reporting anything.
+    switch: Option<usize>,
     /// The output frame it belongs to.
     due: u64,
     /// The deck it is about, for the events that are about one.
@@ -606,6 +643,13 @@ struct Engine {
     /// What had been heard at the last look, to tell an output that has
     /// stopped taking audio.
     last_heard: u64,
+    /// The rate last asked of the output, to match a track.
+    asked: Option<u32>,
+    /// The track that is not lined up behind the current one because the
+    /// output is to change rate between the two.
+    switch_after: Option<usize>,
+    /// The track to start now, the one before it having been heard out.
+    switch_now: Option<usize>,
 }
 
 impl Engine {
@@ -666,6 +710,9 @@ impl Engine {
             partial: 0,
             expected: None,
             last_heard: 0,
+            asked: None,
+            switch_after: None,
+            switch_now: None,
         };
         engine.output.start(engine.drain.clone())?;
         Ok(engine)
@@ -691,7 +738,7 @@ impl Engine {
     /// the listener gets there.
     fn emit_heard(&mut self, deck: Option<u64>, age: u64, event: PlayerEvent) {
         let due = self.output_frame(age);
-        self.timed.push_back(Timed { due, deck, event });
+        self.timed.push_back(Timed { switch: None, due, deck, event });
     }
 
     /// What the output has taken, and what of that has been heard.
@@ -737,7 +784,12 @@ impl Engine {
                 break;
             }
             if let Some(timed) = self.timed.pop_front() {
-                let _ = self.events.send(timed.event);
+                match timed.switch {
+                    Some(index) => self.switch_now = Some(index),
+                    None => {
+                        let _ = self.events.send(timed.event);
+                    }
+                }
             }
         }
     }
@@ -894,14 +946,56 @@ impl Engine {
             self.handle_mixer_events();
             return;
         }
+        let (ask, rate) = self.rate_for(index);
+        if rate != self.rate {
+            // The output is to run at this track's rate. `frame` counts
+            // at the rate there is now.
+            let begun = self.restart_at(ask, rate, Some((index, frame)), true);
+            self.settle(begun, rate);
+            return;
+        }
+        self.asked = ask;
+        self.output.ask_rate(ask);
         self.start(index, frame);
         self.cut();
+    }
+
+    /// What to ask the output for when the track at `index` begins by
+    /// itself, and the rate that gives.
+    fn rate_for(&mut self, index: usize) -> (Option<u32>, u32) {
+        let ask = match self.options.rate_matching {
+            RateMatching::Off => None,
+            // A track that does not say stays at what there is.
+            _ => self.queue.get(index).and_then(|item| item.rate).or(self.asked),
+        };
+        if ask == self.asked {
+            return (ask, self.rate);
+        }
+        (ask, self.output.rate_if_asked(ask))
+    }
+
+    /// Whether the queue is between two tracks, waiting for the first to
+    /// be heard out before the output changes rate for the second.
+    fn switch_pending(&self) -> bool {
+        self.switch_now.is_some() || self.timed.iter().any(|t| t.switch.is_some())
+    }
+
+    /// Reports how a restart of the output went.
+    fn settle(&mut self, begun: Result<(), String>, rate: u32) {
+        match begun {
+            Ok(()) if std::mem::take(&mut self.output_lost) => self.emit(PlayerEvent::OutputRestored { rate }),
+            Ok(()) => {}
+            Err(message) => self.lost(message),
+        }
     }
 
     /// Puts the track at `index` on the mixer as the current one.
     fn start(&mut self, index: usize, frame: u64) {
         self.retire_counts();
         self.halted = false;
+        self.switch_after = None;
+        self.switch_now = None;
+        self.timed.retain(|t| t.switch.is_none());
         let (source, lined) = self.open(index);
         let total = self.frames_of(&self.queue[index]);
         self.mixer.play_now(lined.deck, source, total);
@@ -920,7 +1014,7 @@ impl Engine {
     fn line_up(&mut self) {
         let Some(current) = self.current.as_ref().map(|c| c.index) else { return };
         let index = current + 1;
-        if self.next.is_some() || index >= self.queue.len() {
+        if self.next.is_some() || index >= self.queue.len() || self.switch_after == Some(index) {
             return;
         }
         let (gain_from, gain_to) = (self.gain_db(current), self.gain_db(index));
@@ -934,6 +1028,14 @@ impl Engine {
             ),
             _ => Plan::default(),
         };
+        if self.options.rate_matching == RateMatching::EachTrack && plan.overlap <= 0.0 {
+            // It begins by itself: at its own rate, if the output has
+            // it. It is started when the current one has been heard out.
+            if self.rate_for(index).1 != self.rate {
+                self.switch_after = Some(index);
+                return;
+            }
+        }
         let (source, lined) = self.open(index);
         let total = self.frames_of(&self.queue[index]);
         let planned = Box::new(plan.clone());
@@ -963,6 +1065,9 @@ impl Engine {
     }
 
     fn apply(&mut self, command: Command) -> bool {
+        // Whether the next track is to wait for a change of rate is
+        // worked out again with what the command leaves.
+        self.switch_after = None;
         match command {
             Command::SetQueue { items, index, frame } => {
                 self.queue = items;
@@ -976,7 +1081,7 @@ impl Engine {
                 // Carry on if the queue had run out; otherwise the new
                 // tracks may include the one to line up next.
                 let after = self.last_ended.map_or(0, |i| i + 1);
-                if self.idle && !self.halted && after < self.queue.len() {
+                if self.idle && !self.halted && after < self.queue.len() && !self.switch_pending() {
                     self.play(after, 0);
                 } else {
                     self.line_up();
@@ -1060,7 +1165,13 @@ impl Engine {
                 self.queue.truncate(keep);
                 self.queue.extend(items);
                 self.judge_queue();
-                if self.idle && !self.halted && self.current.is_none() && keep < self.queue.len() && keep == was {
+                if self.idle
+                    && !self.halted
+                    && self.current.is_none()
+                    && keep < self.queue.len()
+                    && keep == was
+                    && !self.switch_pending()
+                {
                     self.play(keep, 0);
                 } else {
                     self.line_up();
@@ -1088,6 +1199,25 @@ impl Engine {
             Command::SetHeadroom(db) => {
                 let db = if db.is_finite() { db.clamp(-60.0, 0.0) } else { 0.0 };
                 self.headroom.set(10f32.powf(db / 20.0), self.rate / 4);
+            }
+            Command::SetRateMatching(matching) => {
+                self.options.rate_matching = matching;
+                self.switch_after = None;
+                if matching == RateMatching::Off && self.asked.is_some() {
+                    // Back to the output's own rate, from where the
+                    // listener is.
+                    let rate = self.output.rate_if_asked(None);
+                    if rate != self.rate {
+                        let shown = self.heard().map(|(index, frame, _)| (index, frame));
+                        let begun = self.restart_at(None, rate, shown, true);
+                        self.settle(begun, rate);
+                    } else {
+                        self.asked = None;
+                        self.output.ask_rate(None);
+                    }
+                } else {
+                    self.line_up();
+                }
             }
             Command::SetLimiter(on) => {
                 // The look-ahead stays in the path either way, so that
@@ -1249,7 +1379,7 @@ impl Engine {
                     // one, say) leaves the mixer empty before the one
                     // after it could be lined up. Carry on with that one.
                     let after = self.last_ended.map_or(usize::MAX, |i| i + 1);
-                    if after < self.queue.len() && !self.halted {
+                    if after < self.queue.len() && !self.halted && self.switch_after != Some(after) {
                         self.start(after, 0);
                         continue;
                     }
@@ -1285,7 +1415,10 @@ impl Engine {
         }
         // Said where the audio ends, not where the silence after it does.
         let due = self.end_due.min(fed);
-        self.timed.push_back(Timed { due, deck: None, event: PlayerEvent::QueueEnded });
+        // The queue goes on at another rate once the listener has heard
+        // this track out.
+        let switch = self.switch_after.take();
+        self.timed.push_back(Timed { switch, due, deck: None, event: PlayerEvent::QueueEnded });
     }
 
     /// Renders until the output buffer is full, the queue runs out, or a
@@ -1389,12 +1522,30 @@ impl Engine {
         Duration::from_secs(2)
     }
 
+    /// The output has come to run at `rate` by itself: carries on at
+    /// that rate from where the listener was.
     fn rebuild_for_rate(&mut self, rate: u32) -> Result<(), String> {
-        // Where the listener is, to carry on from there: not where the
-        // engine has got to, which is up to a second further on.
+        // Not where the engine has got to, which is up to a second
+        // further on.
         let shown = self.heard().map(|(index, frame, _)| (index, frame));
+        self.restart_at(self.asked, rate, shown, false)
+    }
+
+    /// Starts the output again at `rate`, having asked it for `ask`, and
+    /// plays on from `at`: a track and a frame in it counted at the rate
+    /// there was. `gentle`: what is playing is faded out first, as it
+    /// can be when the change is the engine's own doing.
+    fn restart_at(&mut self, ask: Option<u32>, rate: u32, at: Option<(usize, u64)>, gentle: bool) -> Result<(), String> {
         let old_rate = self.rate;
+        if gentle && self.realtime && !self.paused && !self.output_lost && !self.idle {
+            // The output fades out by itself over a few milliseconds
+            // when what it holds is dropped; it is given the time to.
+            self.feed.flush();
+            thread::sleep(Duration::from_millis(60));
+        }
         self.output.stop();
+        self.asked = ask;
+        self.output.ask_rate(ask);
         self.rate = rate;
         self.equalizer = Equalizer::new(rate);
         self.equalizer.apply(&self.eq);
@@ -1415,7 +1566,9 @@ impl Engine {
         self.mixer = QueueMixer::new(rate);
         self.current = None;
         self.next = None;
-        if let Some((index, frame)) = shown {
+        self.switch_after = None;
+        self.switch_now = None;
+        if let Some((index, frame)) = at {
             let frame = (u128::from(frame) * u128::from(rate) / u128::from(old_rate.max(1))) as u64;
             self.play(index, frame);
         } else {
@@ -1446,11 +1599,37 @@ impl Engine {
                             self.output.stop();
                             return;
                         }
+                        if !self.idle {
+                            self.line_up();
+                        }
                     }
                     None => break,
                 }
             }
             match self.output.poll() {
+                Some(OutputChange::Chosen(rate)) => {
+                    // The output before still plays: what sounds is
+                    // faded out on it, and comes in on the new one from
+                    // the same moment.
+                    let sounding = self.realtime && !self.paused && !self.idle;
+                    if sounding {
+                        self.feed.set_hold(true);
+                        thread::sleep(Duration::from_millis(60));
+                    }
+                    let started = if rate != self.rate {
+                        self.rebuild_for_rate(rate)
+                    } else {
+                        self.output.stop();
+                        if let Ok(mut drain) = self.drain.lock() {
+                            drain.start_from_silence();
+                        }
+                        self.output.start(self.drain.clone())
+                    };
+                    if sounding && self.held_since.is_none() {
+                        self.feed.set_hold(false);
+                    }
+                    self.settle(started, rate);
+                }
                 Some(OutputChange::Rate(rate)) => {
                     let started = if rate != self.rate {
                         self.rebuild_for_rate(rate)
@@ -1475,6 +1654,14 @@ impl Engine {
             }
             let sleep = self.render();
             self.release();
+            if let Some(index) = self.switch_now.take() {
+                // The track before has been heard out: this one begins
+                // at its own rate.
+                if index < self.queue.len() && !self.halted {
+                    self.play(index, 0);
+                    continue;
+                }
+            }
             let sleep = self.next_report().map_or(sleep, |until| sleep.min(until));
             // A command that arrived meanwhile has already unparked us.
             thread::park_timeout(sleep);

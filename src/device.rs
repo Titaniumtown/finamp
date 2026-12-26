@@ -4,11 +4,16 @@
 //! sleeps unless asked to do something; audio is taken by the system's
 //! real-time callback straight from the engine's buffer.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{ErrorKind, OutputCallbackInfo, SampleFormat, SizedSample, Stream, StreamConfig};
+use cpal::{
+    BufferSize, ErrorKind, OutputCallbackInfo, SampleFormat, SizedSample, Stream, StreamConfig, SupportedBufferSize,
+    SupportedStreamConfig, SupportedStreamConfigRange,
+};
 
 use crate::output::{Output, OutputChange, SharedDrain};
 use crate::CHANNELS;
@@ -25,10 +30,83 @@ pub struct DeviceFormat {
     pub sample: &'static str,
 }
 
+/// Which output to play through, and how.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OutputChoice {
+    /// An output's `id` from [`outputs`]; `None` to follow the system's
+    /// choice. One that is not there (unplugged, say) is passed over
+    /// for the system's, and taken up when it is back.
+    pub device: Option<String>,
+    /// The rate to ask the output for: a track's own, so that nothing
+    /// converts it. `None` for the rate the output runs at by itself.
+    /// An output that cannot be had at this rate is opened at its own.
+    pub rate: Option<u32>,
+    /// How many frames the device takes at a time. More lets the
+    /// processor sleep longer; fewer makes changes heard sooner. `None`
+    /// for what the system gives.
+    pub period_frames: Option<u32>,
+}
+
+/// An output there is to play through.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutputInfo {
+    /// What [`OutputChoice::device`] takes. It names the system it
+    /// belongs to as well ("pipewire:…", "alsa:…").
+    pub id: String,
+    pub name: String,
+    /// Which sound system it is reached through: "PipeWire", "ALSA",
+    /// "AAudio", "WASAPI", "CoreAudio".
+    pub system: String,
+    /// "speaker", "headphones", "headset", …, or "unknown".
+    pub kind: String,
+    /// How it is connected: "builtin", "usb", "bluetooth", "hdmi", …,
+    /// or "unknown".
+    pub connection: String,
+    /// The one the system would choose.
+    pub is_default: bool,
+    /// The rate it runs at when nothing is asked of it.
+    pub rate: u32,
+    /// The rates it can be asked for, as lowest and highest.
+    pub rates: (u32, u32),
+    /// Reached past the system's mixer: nothing else can play while
+    /// this does, and nothing is done to the audio on its way.
+    pub exclusive: bool,
+}
+
+/// A way to change what a [`DeviceOutput`] plays through while it plays.
+#[derive(Clone)]
+pub struct DeviceControl {
+    choice: Arc<Mutex<OutputChoice>>,
+    changed: Arc<AtomicBool>,
+    now: Arc<Mutex<Option<OutputInfo>>>,
+}
+
+impl DeviceControl {
+    /// Takes effect at the engine's next look at its output: playback
+    /// carries on from where the listener was.
+    pub fn choose(&self, choice: OutputChoice) {
+        let mut now = self.choice.lock().unwrap_or_else(|p| p.into_inner());
+        if *now != choice {
+            *now = choice;
+            self.changed.store(true, Ordering::Release);
+        }
+    }
+
+    /// The output in use, at the rate it was opened at.
+    pub fn current(&self) -> Option<OutputInfo> {
+        self.now.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    pub fn choice(&self) -> OutputChoice {
+        self.choice.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+}
+
 enum Request {
-    /// Look the default device up again.
-    Probe(Sender<Result<DeviceFormat, String>>),
-    Start(SharedDrain, Sender<Result<(), String>>),
+    /// Look up again which device it is to be, and what it gives when
+    /// asked for this rate.
+    Probe(Option<u32>, Sender<Result<(DeviceFormat, OutputInfo), String>>),
+    Start(SharedDrain, Option<u32>, Sender<Result<(), String>>),
     Stop(Sender<()>),
     Quit,
 }
@@ -36,6 +114,11 @@ enum Request {
 /// Plays through the system's default output device.
 pub struct DeviceOutput {
     format: DeviceFormat,
+    /// The rate the engine asks for, to match what it plays.
+    asked: Option<u32>,
+    /// What the device in use gives for each rate asked of it so far.
+    gives: Vec<(Option<u32>, u32)>,
+    control: DeviceControl,
     requests: Sender<Request>,
     /// Trouble reported by the running stream.
     trouble: Receiver<(ErrorKind, String)>,
@@ -45,14 +128,32 @@ pub struct DeviceOutput {
 
 impl DeviceOutput {
     pub fn open_default() -> Result<Self, String> {
+        Self::open(OutputChoice::default())
+    }
+
+    pub fn open(choice: OutputChoice) -> Result<Self, String> {
         let (requests, inbox) = channel::<Request>();
         let (trouble_tx, trouble) = channel();
+        let control = DeviceControl {
+            choice: Arc::new(Mutex::new(choice)),
+            changed: Arc::new(AtomicBool::new(false)),
+            now: Arc::default(),
+        };
+        let for_thread = control.clone();
         let thread = thread::Builder::new()
             .name("rustyamp-device".into())
-            .spawn(move || device_thread(inbox, trouble_tx))
+            .spawn(move || device_thread(inbox, trouble_tx, for_thread))
             .map_err(|e| e.to_string())?;
-        let mut output =
-            Self { format: DeviceFormat { rate: 0, channels: 0, sample: "" }, requests, trouble, lost: false, thread: Some(thread) };
+        let mut output = Self {
+            format: DeviceFormat { rate: 0, channels: 0, sample: "" },
+            asked: None,
+            gives: Vec::new(),
+            control,
+            requests,
+            trouble,
+            lost: false,
+            thread: Some(thread),
+        };
         output.format = output.probe()?;
         Ok(output)
     }
@@ -61,14 +162,31 @@ impl DeviceOutput {
         self.format
     }
 
+    /// The output in use.
+    pub fn current(&self) -> Option<OutputInfo> {
+        self.control.current()
+    }
+
+    /// For changing the output while it plays.
+    pub fn control(&self) -> DeviceControl {
+        self.control.clone()
+    }
+
     fn ask<T>(&self, make: impl FnOnce(Sender<T>) -> Request) -> Result<T, String> {
         let (tx, rx) = channel();
         self.requests.send(make(tx)).map_err(|_| "the device thread has ended".to_string())?;
         rx.recv().map_err(|_| "the device thread has ended".to_string())
     }
 
-    fn probe(&self) -> Result<DeviceFormat, String> {
-        self.ask(Request::Probe)?
+    /// Looks the device up again; what was known of the one before no
+    /// longer holds.
+    fn probe(&mut self) -> Result<DeviceFormat, String> {
+        let asked = self.asked;
+        let (format, info) = self.ask(|tx| Request::Probe(asked, tx))??;
+        *self.control.now.lock().unwrap_or_else(|p| p.into_inner()) = Some(info);
+        self.gives.clear();
+        self.gives.push((asked, format.rate));
+        Ok(format)
     }
 }
 
@@ -78,7 +196,34 @@ impl Output for DeviceOutput {
     }
 
     fn start(&mut self, drain: SharedDrain) -> Result<(), String> {
-        self.ask(|tx| Request::Start(drain, tx))?
+        let asked = self.asked;
+        self.ask(|tx| Request::Start(drain, asked, tx))?
+    }
+
+    fn rate_if_asked(&mut self, wanted: Option<u32>) -> u32 {
+        if let Some((_, rate)) = self.gives.iter().find(|(asked, _)| *asked == wanted) {
+            return *rate;
+        }
+        match self.ask(|tx| Request::Probe(wanted, tx)) {
+            Ok(Ok((format, _))) => {
+                self.gives.push((wanted, format.rate));
+                format.rate
+            }
+            _ => self.format.rate,
+        }
+    }
+
+    fn ask_rate(&mut self, wanted: Option<u32>) {
+        if wanted == self.asked {
+            return;
+        }
+        self.format.rate = self.rate_if_asked(wanted);
+        self.asked = wanted;
+        if let Ok(mut now) = self.control.now.lock() {
+            if let Some(info) = now.as_mut() {
+                info.rate = self.format.rate;
+            }
+        }
     }
 
     fn stop(&mut self) {
@@ -95,6 +240,14 @@ impl Output for DeviceOutput {
                 // A buffer came late: playback carries on.
                 ErrorKind::Xrun => {}
                 _ => broken = Some(message),
+            }
+        }
+        if self.control.changed.swap(false, Ordering::AcqRel) && broken.is_none() && !self.lost {
+            // Another output was chosen, or another way of playing
+            // through this one: the engine starts anew on it.
+            if let Ok(format) = self.probe() {
+                self.format = format;
+                return Some(OutputChange::Chosen(format.rate));
             }
         }
         if broken.is_none() && !self.lost {
@@ -148,36 +301,205 @@ fn sample_name(format: SampleFormat) -> Option<&'static str> {
     }
 }
 
-fn default_device() -> Result<(cpal::Device, StreamConfig, SampleFormat), String> {
-    let device = cpal::default_host().default_output_device().ok_or("no audio output device")?;
-    let supported = device.default_output_config().map_err(|e| e.to_string())?;
+fn lower(debug: impl std::fmt::Debug) -> String {
+    format!("{debug:?}").to_lowercase()
+}
+
+/// Whether the device is the sound card itself and not a system's
+/// mixer in front of it.
+fn is_exclusive(id: &str) -> bool {
+    id.starts_with("alsa:hw:") || id.starts_with("alsa:plughw:")
+}
+
+/// What a device said of itself when last it could be asked. A sound
+/// card opened directly cannot be asked while it is open, by anyone.
+#[derive(Clone)]
+struct Seen {
+    id: String,
+    default: SupportedStreamConfig,
+    ranges: Vec<SupportedStreamConfigRange>,
+}
+
+fn look(device: &cpal::Device, seen: Option<&Seen>) -> Option<Seen> {
+    let id = device.id().ok()?.to_string();
+    let seen = seen.filter(|seen| seen.id == id);
+    let ranges: Vec<SupportedStreamConfigRange> =
+        device.supported_output_configs().map(Iterator::collect).unwrap_or_default();
+    match device.default_output_config() {
+        Ok(default) if !ranges.is_empty() => Some(Seen { id, default, ranges }),
+        Ok(default) => Some(Seen { id, default, ranges: seen.map(|seen| seen.ranges.clone()).unwrap_or_default() }),
+        Err(_) => seen.cloned(),
+    }
+}
+
+/// Whether the device is somewhere to play to. PipeWire lists what other
+/// programs are playing among its outputs, and its default twice.
+fn is_output(device: &cpal::Device) -> bool {
+    let Ok(id) = device.id() else { return false };
+    if id.host().name() != "PipeWire" {
+        return true;
+    }
+    let text = id.to_string();
+    if text == "pipewire:output_default" {
+        return true;
+    }
+    // Its sinks are the ones that can be listened to as well.
+    text != "pipewire:sink_default"
+        && device.description().is_ok_and(|d| d.direction() == cpal::DeviceDirection::Duplex)
+}
+
+fn describe(device: &cpal::Device, is_default: bool, seen: &Seen) -> Option<OutputInfo> {
+    let id = device.id().ok()?;
+    let description = device.description().ok();
+    let own = seen.default.sample_rate();
+    let mut rates = (own, own);
+    for range in &seen.ranges {
+        rates = (rates.0.min(range.min_sample_rate()), rates.1.max(range.max_sample_rate()));
+    }
+    let text = id.to_string();
+    Some(OutputInfo {
+        exclusive: is_exclusive(&text),
+        id: text,
+        name: description.as_ref().map_or_else(String::new, |d| d.name().to_string()),
+        system: id.host().name().to_string(),
+        kind: description.as_ref().map_or_else(|| "unknown".into(), |d| lower(d.device_type())),
+        connection: description.as_ref().map_or_else(|| "unknown".into(), |d| lower(d.interface_type())),
+        is_default,
+        rate: own,
+        rates,
+    })
+}
+
+/// The outputs there are, the system's own choice first. On Linux
+/// those of PipeWire (or of ALSA where there is no PipeWire) and, marked
+/// `exclusive`, the sound cards themselves.
+pub fn outputs() -> Vec<OutputInfo> {
+    let mut found = Vec::new();
+    let host = cpal::default_host();
+    let default = host.default_output_device().and_then(|device| device.id().ok());
+    for device in host.output_devices().into_iter().flatten() {
+        if !is_output(&device) {
+            continue;
+        }
+        let is_default = device.id().ok() == default;
+        if let Some(info) = look(&device, None).and_then(|seen| describe(&device, is_default, &seen)) {
+            if is_default {
+                found.insert(0, info);
+            } else {
+                found.push(info);
+            }
+        }
+    }
+    // The cards themselves, where the system in front of them is not ALSA.
+    #[cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "netbsd"))]
+    if host.id() != cpal::HostId::Alsa {
+        if let Ok(alsa) = cpal::host_from_id(cpal::HostId::Alsa) {
+            for device in alsa.output_devices().into_iter().flatten() {
+                let info = look(&device, None).and_then(|seen| describe(&device, false, &seen));
+                if let Some(info) = info.filter(|info| info.id.starts_with("alsa:hw:")) {
+                    found.push(info);
+                }
+            }
+        }
+    }
+    found
+}
+
+fn rank(format: SampleFormat) -> u8 {
+    match format {
+        SampleFormat::F32 => 3,
+        SampleFormat::I32 => 2,
+        SampleFormat::I16 => 1,
+        _ => 0,
+    }
+}
+
+/// The device `choice` means, and how to open it.
+fn pick(
+    choice: &OutputChoice,
+    asked: Option<u32>,
+    seen: &mut Option<Seen>,
+) -> Result<(cpal::Device, StreamConfig, SampleFormat, OutputInfo), String> {
+    let chosen = choice.device.as_ref().and_then(|id| {
+        let id: cpal::DeviceId = id.parse().ok()?;
+        cpal::host_from_id(id.host()).ok()?.device_by_id(&id)
+    });
+    let follows = chosen.is_none();
+    let device = match chosen {
+        Some(device) => device,
+        None => cpal::default_host().default_output_device().ok_or("no audio output device")?,
+    };
+    *seen = look(&device, seen.as_ref());
+    let known = seen.as_ref().ok_or("the output does not say what it takes")?;
+    let mut supported = known.default;
+    let exclusive = device.id().is_ok_and(|id| is_exclusive(&id.to_string()));
+    // A rate the listener fixed comes before one asked for to match a
+    // track.
+    let wanted = choice.rate.or(asked).filter(|rate| *rate != supported.sample_rate());
+    if wanted.is_some() || exclusive || sample_name(supported.sample_format()).is_none() {
+        // The way of opening it that gives the rate asked for, in
+        // stereo if it can be, and in the best samples it takes. A card
+        // opened directly gives its default in whatever comes first.
+        let rate = wanted.unwrap_or(supported.sample_rate());
+        let best = known
+            .ranges
+            .iter()
+            .copied()
+            .filter(|range| sample_name(range.sample_format()).is_some())
+            .filter_map(|range| range.try_with_sample_rate(rate))
+            .max_by_key(|config| (config.channels() as usize == CHANNELS, rank(config.sample_format()), config.channels()));
+        if let Some(best) = best {
+            supported = best;
+        }
+    }
     let format = supported.sample_format();
     if sample_name(format).is_none() {
         return Err(format!("output sample format {format:?} is not supported"));
     }
-    Ok((device, supported.config(), format))
+    let mut config = supported.config();
+    if let Some(frames) = choice.period_frames {
+        let frames = match *supported.buffer_size() {
+            SupportedBufferSize::Range { min, max } => frames.clamp(min, max.max(min)),
+            SupportedBufferSize::Unknown => frames,
+        };
+        config.buffer_size = BufferSize::Fixed(frames);
+    }
+    let mut info = describe(&device, follows, known).ok_or("the output does not say what it is")?;
+    info.rate = config.sample_rate;
+    Ok((device, config, format, info))
 }
 
-fn device_thread(inbox: Receiver<Request>, trouble: Sender<(ErrorKind, String)>) {
+fn device_thread(inbox: Receiver<Request>, trouble: Sender<(ErrorKind, String)>, control: DeviceControl) {
     let mut stream: Option<Stream> = None;
+    let mut seen: Option<Seen> = None;
     while let Ok(request) = inbox.recv() {
         match request {
-            Request::Probe(reply) => {
-                let found = default_device().map(|(_, config, format)| DeviceFormat {
-                    rate: config.sample_rate,
-                    channels: config.channels as usize,
-                    sample: sample_name(format).unwrap_or(""),
+            Request::Probe(asked, reply) => {
+                let found = pick(&control.choice(), asked, &mut seen).map(|(_, config, format, info)| {
+                    let format = DeviceFormat {
+                        rate: config.sample_rate,
+                        channels: config.channels as usize,
+                        sample: sample_name(format).unwrap_or(""),
+                    };
+                    (format, info)
                 });
                 let _ = reply.send(found);
             }
-            Request::Start(drain, reply) => {
+            Request::Start(drain, asked, reply) => {
                 drop(stream.take());
-                let started = default_device().and_then(|(device, config, format)| {
-                    let stream = match format {
-                        SampleFormat::F32 => build::<f32>(&device, config, drain, trouble.clone()),
-                        SampleFormat::I16 => build::<i16>(&device, config, drain, trouble.clone()),
-                        _ => build::<i32>(&device, config, drain, trouble.clone()),
-                    }?;
+                let started = pick(&control.choice(), asked, &mut seen).and_then(|(device, config, format, _)| {
+                    let open = |config: StreamConfig| match format {
+                        SampleFormat::F32 => build::<f32>(&device, config, drain.clone(), trouble.clone()),
+                        SampleFormat::I16 => build::<i16>(&device, config, drain.clone(), trouble.clone()),
+                        _ => build::<i32>(&device, config, drain.clone(), trouble.clone()),
+                    };
+                    let stream = open(config).or_else(|e| {
+                        // Not every device takes the size asked for.
+                        if config.buffer_size == BufferSize::Default {
+                            return Err(e);
+                        }
+                        open(StreamConfig { buffer_size: BufferSize::Default, ..config })
+                    })?;
                     stream.play().map_err(|e| e.to_string())?;
                     Ok(stream)
                 });

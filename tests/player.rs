@@ -55,6 +55,7 @@ fn item(id: u64, bytes: Arc<[u8]>) -> QueueItem {
         analysis: None,
         tag: TrackTag::default(),
         level: Default::default(),
+        rate: None,
     }
 }
 
@@ -207,6 +208,7 @@ fn a_track_that_cannot_be_opened_is_reported_and_skipped() {
         analysis: None,
         tag: TrackTag::default(),
         level: Default::default(),
+        rate: None,
     };
     player.set_queue(vec![item(1, wav(20_000, 0, 100)), broken, item(3, wav(20_000, 0, 300))], 0, 0);
     let audio = pull(&out, 45_000);
@@ -251,6 +253,7 @@ fn a_slow_track_makes_playback_wait_not_glitch() {
         analysis: None,
         tag: TrackTag::default(),
         level: Default::default(),
+        rate: None,
     };
     player.set_queue(vec![slow], 0, 0);
     pull(&out, 10_000);

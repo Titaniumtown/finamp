@@ -49,6 +49,7 @@ fn item(id: u64, bytes: Arc<[u8]>) -> QueueItem {
         analysis: None,
         tag: TrackTag::default(),
         level: Default::default(),
+        rate: None,
     }
 }
 

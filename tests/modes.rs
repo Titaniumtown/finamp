@@ -62,6 +62,7 @@ fn track(id: u64, bytes: Arc<[u8]>, frames: u64, fade_out: f32, fade_in: f32) ->
         analysis: Some(Arc::new(TrackAnalysis { profile, edges: Default::default() })),
         tag: Default::default(),
         level: Default::default(),
+        rate: None,
     }
 }
 

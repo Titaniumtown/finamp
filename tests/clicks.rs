@@ -69,6 +69,7 @@ fn tone_from(id: u64, freq: f32, frames_48k: u64, offset: u64, gate: Option<Arc<
         analysis: Some(Arc::new(TrackAnalysis { profile, edges: Default::default() })),
         tag: Default::default(),
         level: Default::default(),
+        rate: None,
     }
 }
 
