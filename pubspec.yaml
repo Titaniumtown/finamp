@@ -72,11 +72,10 @@ dependencies:
   # Bluetooth reconnects.
   # Also added https://github.com/ryanheise/audio_service/pull/1177
   # - Attempts to fix media controls becooming unressponsive on Android 17
+  # A copy of https://github.com/finamp-app/audio_service at cb680333867d7885602af41cbfe53ba12bf00f07, with a switch
+  # for the wake lock it holds while playing (search it for "Finamp:").
   audio_service:
-    git:
-      url: https://github.com/finamp-app/audio_service.git
-      ref: cb680333867d7885602af41cbfe53ba12bf00f07
-      path: audio_service
+    path: packages/audio_service
   audio_service_mpris: ^0.2.0
   audio_service_platform_interface: ^0.1.3
   audio_session: ^0.2.2

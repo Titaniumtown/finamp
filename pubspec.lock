@@ -92,11 +92,9 @@ packages:
   audio_service:
     dependency: "direct main"
     description:
-      path: audio_service
-      ref: cb680333867d7885602af41cbfe53ba12bf00f07
-      resolved-ref: cb680333867d7885602af41cbfe53ba12bf00f07
-      url: "https://github.com/finamp-app/audio_service.git"
-    source: git
+      path: "packages/audio_service"
+      relative: true
+    source: path
     version: "0.18.19"
   audio_service_mpris:
     dependency: "direct main"
