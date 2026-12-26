@@ -121,7 +121,7 @@ fn get(calls: &Calls, call: Call) -> Answer {
     rx.recv_timeout(Duration::from_secs(10)).expect("an answer").expect("a good one")
 }
 
-fn until(what: &str, test: impl Fn() -> bool) {
+fn until(what: &str, mut test: impl FnMut() -> bool) {
     let begun = Instant::now();
     while !test() {
         assert!(begun.elapsed() < Duration::from_secs(10), "{what}: did not happen");
@@ -237,17 +237,25 @@ fn an_answer_is_remembered_and_put_right_behind_the_scenes() {
     assert_eq!(server.paths().len(), 1);
     // The token is not written anywhere.
     fn files(dir: &std::path::Path, out: &mut Vec<Vec<u8>>) {
-        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             if entry.path().is_dir() {
                 files(&entry.path(), out);
             } else {
-                out.push(std::fs::read(entry.path()).unwrap());
+                // One that is being written is renamed when it is whole.
+                match std::fs::read(entry.path()) {
+                    Ok(data) => out.push(data),
+                    Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}"),
+                }
             }
         }
     }
     let mut all = Vec::new();
-    files(&dir, &mut all);
-    assert!(!all.is_empty() && all.iter().all(|f| !f.windows(11).any(|w| w == b"very-secret")));
+    until("it to be written down", || {
+        all.clear();
+        files(&dir, &mut all);
+        !all.is_empty()
+    });
+    assert!(all.iter().all(|f| !f.windows(11).any(|w| w == b"very-secret")));
 
     version.store(2, Ordering::Release);
     assert_eq!(ask(&calls, true), ("2".into(), false), "asked to be fresh, it is");
@@ -256,7 +264,9 @@ fn an_answer_is_remembered_and_put_right_behind_the_scenes() {
     thread::sleep(Duration::from_millis(5));
     get(&calls, Call { method: "POST".into(), url: server.url("/change"), ..Call::default() });
     assert_eq!(ask(&calls, false), ("3".into(), false));
-    // And it is remembered from one start of the application to the next.
+    // And it is remembered from one start of the application to the next,
+    // once it is written down.
+    thread::sleep(Duration::from_millis(100));
     drop(calls);
     let calls = open();
     assert_eq!(ask(&calls, false), ("3".into(), true));
