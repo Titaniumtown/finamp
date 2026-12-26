@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:finamp/components/EqualizerSettingsScreen/parametric_equalizer.dart';
 import 'package:finamp/components/finamp_app_bar_back_button.dart';
 import 'package:finamp/l10n/app_localizations.dart';
 import 'package:finamp/models/finamp_models.dart';
@@ -35,6 +36,7 @@ class EqualizerSettingsScreen extends ConsumerWidget {
     final enabled = ref.watch(finampSettingsProvider.rustyAmpEqualizerEnabled);
     final perOutput = ref.watch(finampSettingsProvider.rustyAmpEqualizerPerOutput);
     final preamp = ref.watch(finampSettingsProvider.rustyAmpEqualizerPreamp);
+    final parametric = ref.watch(finampSettingsProvider.rustyAmpEqualizerParametric);
     ref.watch(finampSettingsProvider.rustyAmpEqualizerGains);
     final gains = gainsOf(FinampSettingsHelper.finampSettings);
 
@@ -53,6 +55,8 @@ class EqualizerSettingsScreen extends ConsumerWidget {
             FinampSetters.setRustyAmpEqualizerEnabled(DefaultSettings.rustyAmpEqualizerEnabled);
             FinampSetters.setRustyAmpEqualizerPreamp(DefaultSettings.rustyAmpEqualizerPreamp);
             FinampSetters.setRustyAmpEqualizerGains(List<double>.filled(bandLabels.length, 0.0));
+            FinampSetters.setRustyAmpEqualizerBands(DefaultSettings.rustyAmpEqualizerBands);
+            FinampSetters.setRustyAmpEqualizerParametric(DefaultSettings.rustyAmpEqualizerParametric);
           }),
         ],
       ),
@@ -86,48 +90,62 @@ class EqualizerSettingsScreen extends ConsumerWidget {
             onTap: () => Navigator.of(context).pushNamed(EqualizerPresetsScreen.routeName),
           ),
           Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 8.0, vertical: 16.0),
-            child: SizedBox(
-              height: 300,
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  for (var band = 0; band < bandLabels.length; band++)
-                    Expanded(
-                      child: Column(
-                        children: [
-                          Text(
-                            gains[band] == 0 ? "0" : gains[band].toStringAsFixed(1),
-                            style: Theme.of(context).textTheme.labelSmall,
-                          ),
-                          Expanded(
-                            child: RotatedBox(
-                              quarterTurns: 3,
-                              child: Slider(
-                                min: -range,
-                                max: range,
-                                value: gains[band],
-                                semanticFormatterCallback: (value) =>
-                                    l10n.equalizerBandSemantics(bandLabels[band], value.toStringAsFixed(1)),
-                                onChanged: enabled ? (value) => setBand(band, value) : null,
-                              ),
-                            ),
-                          ),
-                          // Tapping a band's name puts it back to nothing.
-                          InkWell(
-                            onTap: enabled ? () => setBand(band, 0.0) : null,
-                            child: Padding(
-                              padding: const EdgeInsets.all(4.0),
-                              child: Text(bandLabels[band], style: Theme.of(context).textTheme.labelMedium),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                ],
-              ),
+            padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 8.0),
+            child: SegmentedButton<bool>(
+              segments: [
+                ButtonSegment(value: false, label: Text(l10n.equalizerModeGraphic)),
+                ButtonSegment(value: true, label: Text(l10n.equalizerModeParametric)),
+              ],
+              selected: {parametric},
+              onSelectionChanged: (chosen) => FinampSetters.setRustyAmpEqualizerParametric(chosen.first),
             ),
           ),
+          if (parametric)
+            ParametricEqualizer(enabled: enabled)
+          else
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8.0, vertical: 16.0),
+              child: SizedBox(
+                height: 300,
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    for (var band = 0; band < bandLabels.length; band++)
+                      Expanded(
+                        child: Column(
+                          children: [
+                            Text(
+                              gains[band] == 0 ? "0" : gains[band].toStringAsFixed(1),
+                              style: Theme.of(context).textTheme.labelSmall,
+                            ),
+                            Expanded(
+                              child: RotatedBox(
+                                quarterTurns: 3,
+                                child: Slider(
+                                  min: -range,
+                                  max: range,
+                                  value: gains[band],
+                                  semanticFormatterCallback: (value) =>
+                                      l10n.equalizerBandSemantics(bandLabels[band], value.toStringAsFixed(1)),
+                                  onChanged: enabled ? (value) => setBand(band, value) : null,
+                                ),
+                              ),
+                            ),
+                            // Tapping a band's name puts it back to nothing.
+                            InkWell(
+                              onTap: enabled ? () => setBand(band, 0.0) : null,
+                              child: Padding(
+                                padding: const EdgeInsets.all(4.0),
+                                child: Text(bandLabels[band], style: Theme.of(context).textTheme.labelMedium),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
           ListTile(
             title: Text(l10n.equalizerPreampTitle),
             subtitle: Column(
@@ -209,6 +227,7 @@ class _EqualizerPresetsScreenState extends State<EqualizerPresetsScreen> {
   void _choose(HeadphonePreset preset) {
     FinampSetters.setRustyAmpEqualizerGains(List<double>.of(preset.gains));
     FinampSetters.setRustyAmpEqualizerPreamp(preset.preamp);
+    FinampSetters.setRustyAmpEqualizerParametric(false);
     FinampSetters.setRustyAmpEqualizerEnabled(true);
     Navigator.of(context).pop();
   }

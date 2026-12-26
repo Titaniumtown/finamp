@@ -212,11 +212,13 @@ fn sweet_fades_lay_the_tracks_over_each_other_unchanged() {
 #[test]
 fn changing_the_mode_before_a_join_plans_it_again() {
     let (player, out) = player(FadeMode::Crossfade, 1.0);
-    player.set_queue(vec![steady(1, 96_000, 6_000), steady(2, 96_000, 6_000), steady(3, 96_000, 6_000)], 0, 0);
+    player.set_queue(vec![steady(1, 144_000, 6_000), steady(2, 144_000, 6_000), steady(3, 144_000, 6_000)], 0, 0);
     // Off before the first join is reached, back to a crossfade for the
     // second.
     player.set_fades(FadeSettings { mode: FadeMode::Off, crossfade_secs: 1.0, max_fade_secs: 8.0, ..Default::default() });
-    let mut first = vec![0.0f32; 120_000 * CHANNELS];
+    // The engine is up to a second ahead of what is pulled: past the first
+    // join here, and well short of the second.
+    let mut first = vec![0.0f32; 170_000 * CHANNELS];
     for piece in first.chunks_mut(480 * CHANNELS) {
         out.pull(piece, Duration::from_secs(5));
     }
@@ -224,10 +226,10 @@ fn changing_the_mode_before_a_join_plans_it_again() {
     let (rest, _) = play_out_from(&player, &out, 0);
     let audio: Vec<f32> = first.chunks(CHANNELS).map(|f| f[0]).chain(rest).skip(DELAY).collect();
     let audio = &audio[..];
-    // Three two-second tracks, one join end to end, one one-second fade.
-    assert_eq!(sounding(audio), 3 * 96_000 - 48_000);
-    assert!(audio[..2 * 96_000 - 48_000].iter().all(|&s| s == as_float(6_000)), "nothing changes at the first join");
-    let middle = audio[2 * 96_000 - 24_000];
+    // Three three-second tracks, one join end to end, one one-second fade.
+    assert_eq!(sounding(audio), 3 * 144_000 - 48_000);
+    assert!(audio[..2 * 144_000 - 48_000].iter().all(|&s| s == as_float(6_000)), "nothing changes at the first join");
+    let middle = audio[2 * 144_000 - 24_000];
     assert!((middle - as_float(6_000) * std::f32::consts::SQRT_2).abs() < 1e-4, "half way through the fade: {middle}");
 }
 

@@ -501,6 +501,22 @@ class FinampSettingsAdapter extends TypeAdapter<FinampSettings> {
         rustyAmpEqualizerByOutput: fields[179] == null
             ? {}
             : (fields[179] as Map).cast<String, String>(),
+        rustyAmpSoftPause: fields[180] == null ? true : fields[180] as bool,
+        rustyAmpSleepFadeSeconds: fields[181] == null
+            ? 10
+            : (fields[181] as num).toInt(),
+        rustyAmpSmartSpeed: fields[182] == null ? false : fields[182] as bool,
+        rustyAmpVoiceBoost: fields[183] == null ? false : fields[183] as bool,
+        rustyAmpEqualizerParametric: fields[184] == null
+            ? false
+            : fields[184] as bool,
+        rustyAmpEqualizerBands: fields[185] == null
+            ? '[]'
+            : fields[185] as String,
+        rustyAmpSparkle: fields[186] == null ? false : fields[186] as bool,
+        rustyAmpSparkleAmounts: fields[187] == null
+            ? [51, 17, 26, 68, 0]
+            : (fields[187] as List).cast<int>(),
       )
       ..sortBy = fields[7] as SortBy?
       ..sortOrder = fields[8] as SortOrder?
@@ -525,7 +541,7 @@ class FinampSettingsAdapter extends TypeAdapter<FinampSettings> {
   @override
   void write(BinaryWriter writer, FinampSettings obj) {
     writer
-      ..writeByte(168)
+      ..writeByte(176)
       ..writeByte(0)
       ..write(obj.isOffline)
       ..writeByte(1)
@@ -861,7 +877,23 @@ class FinampSettingsAdapter extends TypeAdapter<FinampSettings> {
       ..writeByte(178)
       ..write(obj.rustyAmpEqualizerPerOutput)
       ..writeByte(179)
-      ..write(obj.rustyAmpEqualizerByOutput);
+      ..write(obj.rustyAmpEqualizerByOutput)
+      ..writeByte(180)
+      ..write(obj.rustyAmpSoftPause)
+      ..writeByte(181)
+      ..write(obj.rustyAmpSleepFadeSeconds)
+      ..writeByte(182)
+      ..write(obj.rustyAmpSmartSpeed)
+      ..writeByte(183)
+      ..write(obj.rustyAmpVoiceBoost)
+      ..writeByte(184)
+      ..write(obj.rustyAmpEqualizerParametric)
+      ..writeByte(185)
+      ..write(obj.rustyAmpEqualizerBands)
+      ..writeByte(186)
+      ..write(obj.rustyAmpSparkle)
+      ..writeByte(187)
+      ..write(obj.rustyAmpSparkleAmounts);
   }
 
   @override

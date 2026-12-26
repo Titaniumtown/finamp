@@ -3018,6 +3018,327 @@
     "@rustyAmpLimiterSubtitle": {
         "description": "Subtitle for the switch that turns the limiter of the RustyAmp audio engine on."
     },
+    "rustyAmpSparkleTitle": "Sonic Sparkle",
+    "@rustyAmpSparkleTitle": {
+        "description": "Name of the sound enhancer of the RustyAmp audio engine."
+    },
+    "rustyAmpSparkleSubtitle": "Adds brightness, space, width and bass to the sound. Changes the music on purpose, so leave it off to hear it as it was made.",
+    "@rustyAmpSparkleSubtitle": {
+        "description": "Subtitle for the switch that turns the sound enhancer on."
+    },
+    "rustyAmpSparklePart": "{part, select, shimmer{Shimmer} room{Room} stage{Stage} depth{Depth} energy{Energy} other{{part}}}",
+    "@rustyAmpSparklePart": {
+        "description": "Name of one part of the sound enhancer: brightness, reverb, stereo width, bass, loudness.",
+        "placeholders": {
+            "part": {
+                "type": "String"
+            }
+        }
+    },
+    "rustyAmpSmartSpeedTitle": "Smart Speed",
+    "@rustyAmpSmartSpeedTitle": {
+        "description": "Title for the switch that cuts pauses short in spoken tracks."
+    },
+    "rustyAmpSmartSpeedSubtitle": "Cuts pauses short in audiobooks and podcasts, without speeding up the voice. Music is left alone.",
+    "@rustyAmpSmartSpeedSubtitle": {
+        "description": "Subtitle for the switch that cuts pauses short in spoken tracks."
+    },
+    "rustyAmpVoiceBoostTitle": "Voice Boost",
+    "@rustyAmpVoiceBoostTitle": {
+        "description": "Title for the switch that lifts quiet voices in spoken tracks."
+    },
+    "rustyAmpVoiceBoostSubtitle": "Evens out loud and quiet voices in audiobooks and podcasts. Music is left alone.",
+    "@rustyAmpVoiceBoostSubtitle": {
+        "description": "Subtitle for the switch that lifts quiet voices in spoken tracks."
+    },
+    "rustyAmpSoftPauseTitle": "Soft Pause",
+    "@rustyAmpSoftPauseTitle": {
+        "description": "Title for the switch that fades briefly when pausing and resuming."
+    },
+    "rustyAmpSoftPauseSubtitle": "Fades briefly when you pause and resume. The fade durations below, if set, are used instead.",
+    "@rustyAmpSoftPauseSubtitle": {
+        "description": "Subtitle for the switch that fades briefly when pausing and resuming."
+    },
+    "rustyAmpSleepFadeTitle": "Sleep Timer Fade",
+    "@rustyAmpSleepFadeTitle": {
+        "description": "Title for the setting of how long the sleep timer fades out."
+    },
+    "rustyAmpSleepFadeSubtitle": "How long the music takes to fade away before the sleep timer pauses it.",
+    "@rustyAmpSleepFadeSubtitle": {
+        "description": "Subtitle for the setting of how long the sleep timer fades out."
+    },
+    "rustyAmpSeconds": "{seconds} s",
+    "@rustyAmpSeconds": {
+        "description": "A number of seconds, short.",
+        "placeholders": {
+            "seconds": {
+                "type": "int"
+            }
+        }
+    },
+    "equalizerModeGraphic": "Ten Bands",
+    "@equalizerModeGraphic": {
+        "description": "Choice of the equalizer with ten fixed bands."
+    },
+    "equalizerModeParametric": "Parametric",
+    "@equalizerModeParametric": {
+        "description": "Choice of the equalizer whose bands can be placed freely."
+    },
+    "equalizerBandKind": "{kind, select, peak{Peak} lowShelf{Low Shelf} highShelf{High Shelf} other{Peak}}",
+    "@equalizerBandKind": {
+        "description": "What a band of the parametric equalizer does.",
+        "placeholders": {
+            "kind": {
+                "type": "String"
+            }
+        }
+    },
+    "equalizerBandSummary": "{frequency} · {gain} dB · Q {q}",
+    "@equalizerBandSummary": {
+        "description": "One band of the parametric equalizer.",
+        "placeholders": {
+            "frequency": {
+                "type": "String"
+            },
+            "gain": {
+                "type": "String"
+            },
+            "q": {
+                "type": "String"
+            }
+        }
+    },
+    "equalizerBandTitle": "Equalizer Band",
+    "@equalizerBandTitle": {
+        "description": "Title of the dialog for editing a band of the parametric equalizer."
+    },
+    "equalizerBandFrequency": "Frequency (Hz)",
+    "@equalizerBandFrequency": {
+        "description": "Label for a band's frequency."
+    },
+    "equalizerBandGain": "Gain (dB)",
+    "@equalizerBandGain": {
+        "description": "Label for a band's gain."
+    },
+    "equalizerBandWidth": "Q (higher is narrower)",
+    "@equalizerBandWidth": {
+        "description": "Label for how narrow a band is."
+    },
+    "equalizerBandRange": "From {lowest} to {highest}",
+    "@equalizerBandRange": {
+        "description": "Shown when a number is out of range.",
+        "placeholders": {
+            "lowest": {
+                "type": "String"
+            },
+            "highest": {
+                "type": "String"
+            }
+        }
+    },
+    "equalizerBandAdd": "Add Band",
+    "@equalizerBandAdd": {
+        "description": "Adds a band to the parametric equalizer."
+    },
+    "equalizerBandRemove": "Remove Band",
+    "@equalizerBandRemove": {
+        "description": "Removes a band from the parametric equalizer."
+    },
+    "equalizerBandsNone": "No bands yet. Add one, or import a file.",
+    "@equalizerBandsNone": {
+        "description": "Shown when the parametric equalizer has no bands."
+    },
+    "equalizerImportTitle": "Import Equalizer File",
+    "@equalizerImportTitle": {
+        "description": "Title for importing an equalizer setting."
+    },
+    "equalizerImportSubtitle": "Reads the ParametricEQ.txt files of AutoEq and Equalizer APO. Replaces the bands above.",
+    "@equalizerImportSubtitle": {
+        "description": "Subtitle for importing an equalizer setting."
+    },
+    "equalizerImportFile": "Choose File",
+    "@equalizerImportFile": {
+        "description": "Button that picks an equalizer file."
+    },
+    "equalizerImportUse": "Import",
+    "@equalizerImportUse": {
+        "description": "Button that imports the equalizer setting."
+    },
+    "equalizerImportNothing": "No equalizer filters found in that text.",
+    "@equalizerImportNothing": {
+        "description": "Shown when an equalizer file has nothing usable."
+    },
+    "equalizerImported": "{count, plural, one{Imported 1 band} other{Imported {count} bands}}{skipped, plural, =0{} one{, 1 filter skipped} other{, {skipped} filters skipped}}",
+    "@equalizerImported": {
+        "description": "Shown after importing an equalizer file.",
+        "placeholders": {
+            "count": {
+                "type": "int"
+            },
+            "skipped": {
+                "type": "int"
+            }
+        }
+    },
+    "signalPathNothing": "Nothing is playing.",
+    "@signalPathNothing": {
+        "description": "Shown when there is no signal path."
+    },
+    "signalPathBitPerfect": "Bit-Perfect",
+    "@signalPathBitPerfect": {
+        "description": "Headline when no sample is changed on the way to the sound card."
+    },
+    "signalPathBitPerfectDetail": "The sound card gets exactly what is in the file.",
+    "@signalPathBitPerfectDetail": {
+        "description": "Explains bit-perfect."
+    },
+    "signalPathUntouched": "Unchanged by Finamp",
+    "@signalPathUntouched": {
+        "description": "Headline when Finamp changes nothing."
+    },
+    "signalPathUntouchedDetail": "Finamp passes the audio on as it was decoded. The system's mixer may still change it.",
+    "@signalPathUntouchedDetail": {
+        "description": "Explains unchanged audio."
+    },
+    "signalPathProcessed": "Processed",
+    "@signalPathProcessed": {
+        "description": "Headline when Finamp changes the audio."
+    },
+    "signalPathProcessedDetail": "These steps change the audio on its way.",
+    "@signalPathProcessedDetail": {
+        "description": "Explains processed audio."
+    },
+    "signalPathSource": "File",
+    "@signalPathSource": {
+        "description": "The step for the stored audio."
+    },
+    "signalPathLossless": "Lossless",
+    "@signalPathLossless": {
+        "description": "The audio is stored without loss."
+    },
+    "signalPathLossy": "Lossy",
+    "@signalPathLossy": {
+        "description": "The audio is stored with loss."
+    },
+    "signalPathKilohertz": "{rate} kHz",
+    "@signalPathKilohertz": {
+        "description": "A sample rate.",
+        "placeholders": {
+            "rate": {
+                "type": "String"
+            }
+        }
+    },
+    "signalPathChannels": "{count} channels",
+    "@signalPathChannels": {
+        "description": "A number of channels.",
+        "placeholders": {
+            "count": {
+                "type": "int"
+            }
+        }
+    },
+    "signalPathStream": "Stream",
+    "@signalPathStream": {
+        "description": "The step for how the audio is streamed."
+    },
+    "signalPathStreamOriginal": "Original quality",
+    "@signalPathStreamOriginal": {
+        "description": "The file itself is streamed."
+    },
+    "signalPathStreamCached": "On this device",
+    "@signalPathStreamCached": {
+        "description": "The stream was already fetched."
+    },
+    "signalPathMixedDown": "Mixed Down",
+    "@signalPathMixedDown": {
+        "description": "Surround audio is mixed to stereo."
+    },
+    "signalPathStereo": "To stereo",
+    "@signalPathStereo": {
+        "description": "What surround audio is mixed to."
+    },
+    "signalPathConverted": "Sample Rate Conversion",
+    "@signalPathConverted": {
+        "description": "The step that changes the sample rate."
+    },
+    "signalPathSpeech": "Speech",
+    "@signalPathSpeech": {
+        "description": "The step for effects on spoken tracks."
+    },
+    "signalPathSpeed": "Playback Speed",
+    "@signalPathSpeed": {
+        "description": "The step for playback speed."
+    },
+    "signalPathNormalization": "Volume Normalization",
+    "@signalPathNormalization": {
+        "description": "The step for the normalization gain."
+    },
+    "signalPathBands": "{count, plural, one{1 band} other{{count} bands}}",
+    "@signalPathBands": {
+        "description": "How many equalizer bands act.",
+        "placeholders": {
+            "count": {
+                "type": "int"
+            }
+        }
+    },
+    "signalPathPreamp": "Preamp {gain}",
+    "@signalPathPreamp": {
+        "description": "The equalizer's preamp gain.",
+        "placeholders": {
+            "gain": {
+                "type": "String"
+            }
+        }
+    },
+    "signalPathLimiterIdle": "Ready, not acting",
+    "@signalPathLimiterIdle": {
+        "description": "The limiter has nothing to do."
+    },
+    "signalPathLimiterActing": "Holding down peaks by {gain}",
+    "@signalPathLimiterActing": {
+        "description": "The limiter is acting.",
+        "placeholders": {
+            "gain": {
+                "type": "String"
+            }
+        }
+    },
+    "signalPathVolume": "Volume in Finamp",
+    "@signalPathVolume": {
+        "description": "The step for the app's volume."
+    },
+    "signalPathPercent": "{percent}%",
+    "@signalPathPercent": {
+        "description": "A percentage.",
+        "placeholders": {
+            "percent": {
+                "type": "int"
+            }
+        }
+    },
+    "signalPathOutput": "Output",
+    "@signalPathOutput": {
+        "description": "The step for the audio output, when it has no name."
+    },
+    "signalPathExclusive": "Exclusive",
+    "@signalPathExclusive": {
+        "description": "The output bypasses the system's mixer."
+    },
+    "signalPathNext": "Into the Next Track",
+    "@signalPathNext": {
+        "description": "The planned transition."
+    },
+    "signalPathFade": "{seconds} s fade",
+    "@signalPathFade": {
+        "description": "How long the planned fade is.",
+        "placeholders": {
+            "seconds": {
+                "type": "String"
+            }
+        }
+    },
     "rustyAmpRateMatchingTitle": "Match Sample Rate",
     "@rustyAmpRateMatchingTitle": {
         "description": "Title for the setting that makes the RustyAmp audio engine ask the audio output to run at the sample rate of the music."

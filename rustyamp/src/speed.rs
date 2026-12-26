@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::error::Trouble;
-use crate::source::PcmSource;
+use crate::source::{PcmSource, SourceFormat};
+use crate::speech::Cuts;
 use crate::sweeter::render::TimeStretcher;
 use crate::CHANNELS;
 
@@ -51,13 +52,26 @@ impl SpeedControl {
 
 /// Where a [`Speeded`] is in its track.
 #[derive(Clone)]
-pub struct Place(Arc<Mutex<(u64, u64, f64)>>);
+pub struct Place {
+    /// A frame given out, the frame of what it was made from, and the
+    /// speed there.
+    at: Arc<Mutex<(u64, u64, f64)>>,
+    /// Where pauses have been cut out before that, if they are.
+    cuts: Option<Cuts>,
+    format: Arc<Mutex<Option<SourceFormat>>>,
+}
 
 impl Place {
     /// The frame of the track as it was made that frame `played` of
     /// what the source gives out is.
     pub fn track_frame(&self, played: u64) -> u64 {
-        let (out, track, speed) = *self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let frame = self.uncut_frame(played);
+        self.cuts.as_ref().map_or(frame, |cuts| cuts.track_frame(frame))
+    }
+
+    /// The same before what was cut is put back.
+    fn uncut_frame(&self, played: u64) -> u64 {
+        let (out, track, speed) = *self.at.lock().unwrap_or_else(|p| p.into_inner());
         if played >= out {
             track + ((played - out) as f64 * speed).round() as u64
         } else {
@@ -65,8 +79,13 @@ impl Place {
         }
     }
 
+    /// What the track is stored as, once some of it has been read.
+    pub fn format(&self) -> Option<SourceFormat> {
+        self.format.lock().ok()?.clone()
+    }
+
     fn set(&self, out: u64, track: u64, speed: f64) {
-        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = (out, track, speed);
+        *self.at.lock().unwrap_or_else(|p| p.into_inner()) = (out, track, speed);
     }
 }
 
@@ -87,8 +106,19 @@ pub struct Speeded {
 impl Speeded {
     /// `rate` is the rate `inner` gives its audio at.
     pub fn new(inner: Box<dyn PcmSource>, rate: u32, control: SpeedControl) -> (Self, Place) {
+        Self::with_cuts(inner, rate, control, None)
+    }
+
+    /// `cuts`: those `inner` makes, when it is a [`Spoken`](crate::speech::Spoken).
+    pub fn with_cuts(
+        inner: Box<dyn PcmSource>,
+        rate: u32,
+        control: SpeedControl,
+        cuts: Option<Cuts>,
+    ) -> (Self, Place) {
         let speed = control.get();
-        let place = Place(Arc::new(Mutex::new((0, 0, speed))));
+        let format = Arc::new(Mutex::new(inner.format()));
+        let place = Place { at: Arc::new(Mutex::new((0, 0, speed))), cuts, format };
         let mut source = Self {
             inner,
             control,
@@ -115,12 +145,16 @@ impl Speeded {
 
 impl PcmSource for Speeded {
     fn read(&mut self, out: &mut [f32]) -> usize {
+        // A stream may have changed quality since the last time.
+        if let Ok(mut format) = self.place.format.lock() {
+            *format = self.inner.format();
+        }
         let speed = self.control.get();
         if speed != self.speed {
             // From here on at the new speed. What the stretcher held is
             // let go: a seek to where the listener is follows, if the
             // change is to be clean.
-            self.place.set(self.out_pos, self.place.track_frame(self.out_pos), speed);
+            self.place.set(self.out_pos, self.place.uncut_frame(self.out_pos), speed);
             self.speed = speed;
             self.stretcher = self.fresh(speed);
         }
@@ -181,6 +215,10 @@ impl PcmSource for Speeded {
 
     fn trouble(&self) -> Trouble {
         self.inner.trouble()
+    }
+
+    fn format(&self) -> Option<SourceFormat> {
+        self.inner.format()
     }
 }
 

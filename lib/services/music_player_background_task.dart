@@ -17,6 +17,7 @@ import 'package:finamp/services/playback_history_service.dart';
 import 'package:finamp/services/queue_service.dart';
 import 'package:finamp/services/radio_service_helper.dart' as radio_service_helper;
 import 'package:finamp/screens/equalizer_settings_screen.dart';
+import 'package:finamp/services/rustyamp/equalizer_band.dart';
 import 'package:finamp/services/rustyamp/output_profiles.dart';
 import 'package:finamp/services/rustyamp/rustyamp_just_audio.dart';
 import 'package:flutter/foundation.dart';
@@ -332,11 +333,32 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
             "equalizer": {
               "enabled": settings.rustyAmpEqualizerEnabled,
               "preamp_db": settings.rustyAmpEqualizerPreamp,
-              "gains": EqualizerSettingsScreen.gainsOf(settings),
+              if (settings.rustyAmpEqualizerParametric)
+                "bands": [
+                  for (final band in EqualizerBand.decode(settings.rustyAmpEqualizerBands)) band.forEngine(),
+                ]
+              else
+                "gains": EqualizerSettingsScreen.gainsOf(settings),
             },
             // Room for loud tracks when nothing levels them; leveling makes its own.
             "headroom": {"db": settings.volumeNormalizationActive ? 0.0 : settings.rustyAmpHeadroom},
             "limiter": {"on": settings.rustyAmpLimiter},
+            "sparkle": {
+              "on": settings.rustyAmpSparkle,
+              for (final (index, part) in const ["shimmer", "room", "stage", "depth", "energy"].indexed)
+                part: settings.rustyAmpSparkleAmounts.elementAtOrNull(index) ?? 0,
+            },
+            // Only spoken tracks are touched by these.
+            "speech": {"smart_speed": settings.rustyAmpSmartSpeed, "voice_boost": settings.rustyAmpVoiceBoost},
+            // The engine fades a pause itself, on the sample. Where no longer fade is set it is a brief one.
+            "pause_fades": {
+              "out_ms": settings.audioFadeOutDuration > Duration.zero
+                  ? settings.audioFadeOutDuration.inMilliseconds
+                  : (settings.rustyAmpSoftPause ? 300 : 0),
+              "in_ms": settings.audioFadeInDuration > Duration.zero
+                  ? settings.audioFadeInDuration.inMilliseconds
+                  : (settings.rustyAmpSoftPause ? 200 : 0),
+            },
             "rate_matching": {"mode": settings.rustyAmpRateMatching},
             // Which output, and how much audio it takes at a time; null for the system's own.
             "output": {
@@ -364,6 +386,7 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
       // The equalizer keeps its settings apart for each output, if asked to.
       RustyAmpOutputProfiles.start();
       RustyAmpJustAudio.levelOf = _rustyAmpLevelOf;
+      RustyAmpJustAudio.isSpeech = (tag) => tag is FinampQueueItem && _isSpeech(tag.baseItem);
       if (GetIt.instance.isRegistered<ProviderContainer>()) {
         GetIt.instance<ProviderContainer>().listen(networkConnectivityProvider, (_, connectivity) {
           final state = connectivity.value;
@@ -609,12 +632,12 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
               // even if fade out is disabled, we stop a bit early to avoid advancing to the next track
               max(
                 Duration(milliseconds: 500).inMilliseconds,
-                FinampSettingsHelper.finampSettings.audioFadeOutDuration.inMilliseconds,
+                SleepTimer.fadeDuration.inMilliseconds,
               )) {
         _audioServiceBackgroundTaskLogger.info(
           "Sleep timer: triggering early end of final track "
           "(remaining position: ${((mediaItem.value?.duration ?? Duration.zero) - position).inMilliseconds}ms, "
-          "threshold: ${max(Duration(milliseconds: 500).inMilliseconds, FinampSettingsHelper.finampSettings.audioFadeOutDuration.inMilliseconds)}ms)",
+          "threshold: ${max(Duration(milliseconds: 500).inMilliseconds, SleepTimer.fadeDuration.inMilliseconds)}ms)",
         );
         sleepTimer?.onTrackCompleted(trackEndedNormally: true, track: mediaItem.value);
       }
@@ -731,6 +754,16 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
     if (_shouldIgnorePlayPauseAfterRecentSkip) {
       return;
     }
+    if (RustyAmpJustAudio.isActive) {
+      // The engine fades in by itself.
+      if (_sleepFade != null) {
+        _sleepFade?.cancel();
+        _sleepFade = null;
+        // Playing on, the music comes back; from a pause it comes in with that.
+        RustyAmpJustAudio.fade(1.0, _player.playing ? const Duration(milliseconds: 500) : Duration.zero);
+      }
+      return _player.play();
+    }
     if (!disableFade && FinampSettingsHelper.finampSettings.audioFadeInDuration > Duration.zero) {
       return fadeInAndPlay();
     } else {
@@ -761,6 +794,11 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
     );
     if (_shouldIgnorePlayPauseAfterRecentSkip) {
       return;
+    }
+    if (RustyAmpJustAudio.isActive) {
+      // And out. If it was fading for the sleep timer it stays where it got to until it plays again.
+      _sleepFade?.cancel();
+      return _player.pause();
     }
     if (!disableFade && FinampSettingsHelper.finampSettings.audioFadeOutDuration > Duration.zero) {
       return fadeOutAndPause();
@@ -1276,6 +1314,13 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
     return skipToIndex(index);
   }
 
+  /// Whether an item is spoken word, by what it is or its genres. Its length says nothing: a long mix is music.
+  static bool _isSpeech(jellyfin_models.BaseItemDto item) =>
+      item.type == "AudioBook" ||
+      (item.genres ?? const <String>[]).any(
+        (genre) => MetadataProvider.speedControlGenres.any(genre.toLowerCase().contains),
+      );
+
   /// Tracks whose album's gain the server has been asked for, for the RustyAmp engine.
   static final Set<jellyfin_models.BaseItemId> _albumGainsAskedFor = {};
 
@@ -1362,12 +1407,22 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
   /// Handles a sleep timer triggering, pausing play and clearing the timer
   void completeSleepTimer() {
     _audioServiceBackgroundTaskLogger.info("Sleep timer completed, pausing playback");
-    pause();
+    final fade = SleepTimer.fadeDuration;
+    if (RustyAmpJustAudio.isActive && _player.playing && fade > Duration.zero) {
+      // Fades while it plays on, and pauses in silence. Playing or pausing meanwhile calls it off.
+      RustyAmpJustAudio.fade(0.0, fade);
+      _sleepFade = Timer(fade, pause);
+    } else {
+      pause();
+    }
     _timer.value?.cancel();
     _timer.value = null;
     // stop playback reporting, since the playback is not expected to resume in the near future
     GetIt.instance<PlaybackHistoryService>().reportPlaybackStopped();
   }
+
+  /// Runs while the RustyAmp engine fades out for the sleep timer, and is kept until playback goes on.
+  Timer? _sleepFade;
 
   /// Starts the new sleep timer
   void startSleepTimer(SleepTimer newSleepTimer) {

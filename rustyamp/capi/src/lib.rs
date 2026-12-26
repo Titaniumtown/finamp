@@ -58,9 +58,21 @@
 //! track follows another without overlapping it; an item says its rate
 //! with `"rate": 44100`; the configuration takes `"rate_matching"` too),
 //! `{"op": "headroom", "db": -3}` (everything down by that, ahead of the
-//! equalizer), `{"op": "limiter", "on": true}`,
+//! equalizer), `{"op": "sparkle", "on": true, "shimmer": 51, "room": 17,
+//! "stage": 26, "depth": 68, "energy": 0}` (the enhancer: each knob 0 to
+//! 127, those shown when left out), `{"op": "limiter", "on": true}`,
 //! `{"op": "speed", "speed": 1.25}` (0.5 to 2, at the track's own pitch;
-//! positions stay those of the track; no fades while it is not 1),
+//! positions stay those of the track, and fades fall in the same places
+//! in the music),
+//! `{"op": "speech", "smart_speed": true, "voice_boost": true}` (pauses
+//! cut short, and quiet voices lifted, in items that say `"speech":
+//! true`; those are never faded),
+//! `{"op": "pause_fades", "out_ms": 300, "in_ms": 200}` (how long a
+//! pause takes to fade out and playing on to fade in),
+//! `{"op": "fade", "to": 0, "ms": 30000}` (everything to silence, or
+//! back with 1, while playback goes on: for going to sleep),
+//! `{"op": "albums", "on": true}` (the application's whole queue is
+//! albums in order, which play without fades; false that it is not),
 //! `{"op": "seek", "position_ms":
 //! 0}`, `{"op": "next"}`, `{"op": "stop"}`, `{"op": "ceiling", "bits":
 //! 128000}` (or null), `{"op": "network", "id": "wifi:home", "online":
@@ -71,7 +83,15 @@
 //! "max_fade_secs": 8, "crossfade_secs": 4}`, `{"op": "configure", …}`
 //! with the fields of the configuration that have to do with the server.
 //!
-//! Questions: `{"q": "stats"}` gives counts of how often the engine has
+//! Questions: `{"q": "signal"}` gives what is done to the audio between
+//! the track heard and the output, or `{}` when nothing plays:
+//! `{"id", "source": {"codec", "rate", "channels", "bits", "lossless"},
+//! "stream": {"name", "cached"}, "engine_rate", "converted",
+//! "mixed_down", "speed", "smart_speed", "voice_boost", "gain_db",
+//! "gain_from", "headroom_db", "equalizer": {"bands", "preamp_db"}, "sparkle",
+//! "limiter", "limited_db", "join": {"kind", "seconds"}, "volume",
+//! "untouched", "output": {…}}` (`untouched`: no sample is changed
+//! before the output has it); `{"q": "stats"}` gives counts of how often the engine has
 //! woken and the output has taken audio (`engine_wakes`,
 //! `output_pulls`), `underrun_frames` and the output's `latency_ms`;
 //! `{"q": "output"}` gives the `current`, `chosen` and
@@ -127,11 +147,13 @@ use rustyamp::analyzer::{AnalysisJob, Analyzer, AnalyzerEvent, Urgency};
 use rustyamp::dsp::{Band, BandKind, EqSettings, GRAPHIC_FREQS, GRAPHIC_Q};
 use rustyamp::fades::{FadeMode, FadeSettings};
 use rustyamp::leveling::{LevelFacts, LevelMode, Leveling};
+use rustyamp::speech::{SpeechControl, Spoken};
 use rustyamp::speed::{Place, SpeedControl, Speeded};
 use rustyamp::net::jellyfin::{Jellyfin, JellyfinTrack, LADDER};
 use rustyamp::net::stream::{Delivery, Stocked, StreamEvent, StreamOptions, StreamSpec, StreamTrack, Variant, Why};
 use rustyamp::net::{Budget, Net, NetOptions, Network, Request};
 use rustyamp::output::{ManualOutput, Output};
+use rustyamp::sparkle::SparkleSettings;
 use rustyamp::player::{Player, PlayerEvent, PlayerOptions, QueueItem, RateMatching};
 use rustyamp::store::{Namespace, Store};
 use serde_json::{json, Value};
@@ -308,8 +330,12 @@ pub struct Handle {
     /// been opened is in itself.
     speed: SpeedControl,
     places: Arc<Mutex<HashMap<u64, Place>>>,
-    /// The fades asked for: at another speed than 1 there are none.
-    fades: FadeSettings,
+    /// What is done to tracks that are spoken word.
+    speech: SpeechControl,
+    /// Those among the tracks opened, by id.
+    spoken: Arc<Mutex<std::collections::BTreeSet<u64>>>,
+    /// The quality each streamed track last played in.
+    qualities: Arc<Mutex<HashMap<u64, Value>>>,
     lasting: Value,
     server: Option<Server>,
     ears: Arc<Ears>,
@@ -485,7 +511,9 @@ impl Handle {
             stocked: Vec::new(),
             speed: SpeedControl::new(),
             places: Arc::default(),
-            fades: FadeSettings::default(),
+            speech: SpeechControl::default(),
+            spoken: Arc::default(),
+            qualities: Arc::default(),
             server,
             lasting: lasting(config),
             ears,
@@ -505,8 +533,16 @@ impl Handle {
     /// as it was made, and is asked for before this.
     fn speeded(&self, mut item: QueueItem) -> QueueItem {
         let (open, control, places, id) = (item.open.clone(), self.speed.clone(), self.places.clone(), item.id);
+        let speech = item.tag.long_form.then(|| self.speech.clone());
         item.open = Arc::new(move |rate| {
-            let (source, place) = Speeded::new(open(rate)?, rate, control.clone());
+            let source = open(rate)?;
+            let (source, place) = match speech.as_ref() {
+                Some(speech) => {
+                    let (source, cuts) = Spoken::new(source, rate, speech.clone());
+                    Speeded::with_cuts(Box::new(source), rate, control.clone(), Some(cuts))
+                }
+                None => Speeded::new(source, rate, control.clone()),
+            };
             if let Ok(mut places) = places.lock() {
                 if places.len() > 256 {
                     let newest = places.keys().copied().max().unwrap_or(0);
@@ -525,18 +561,29 @@ impl Handle {
         place.map_or(frame, |place| place.track_frame(frame))
     }
 
-    /// The fades asked for, or none while the speed is not 1: the joins
-    /// are planned from the tracks as they were made.
-    fn apply_fades(&self) {
-        let mut fades = self.fades;
-        if self.speed.get() != 1.0 {
-            fades.mode = FadeMode::Off;
-        }
-        self.player.set_fades(fades.sanitized());
+    /// Has what changed about how the tracks are read heard at once, and
+    /// not when all that was read ahead has been played.
+    fn reread(&self, change: impl FnOnce()) {
+        // Where the listener is, found before the change and gone to
+        // after it.
+        let at = self.player.position().map(|p| self.track_frame(p.id, p.frame));
+        change();
+        let speed = self.speed.get();
+        self.player.set_speed(speed, at.map(|at| (at as f64 / speed) as u64));
     }
 
     fn item(&mut self, item: &Value) -> Result<QueueItem, String> {
         let mut made = self.item_unleveled(item)?;
+        made.tag.long_form = item["speech"].as_bool().unwrap_or(false);
+        if let Ok(mut spoken) = self.spoken.lock() {
+            if made.tag.long_form {
+                spoken.insert(made.id);
+            }
+            while spoken.len() > 256 {
+                spoken.pop_first();
+            }
+        }
+        let mut made = self.speeded(made);
         // What the caller knows of its loudness, for leveling.
         if let Some(level) = level_facts(&item["level"]) {
             made.level = level;
@@ -551,10 +598,11 @@ impl Handle {
         if let Some(path) = item["path"].as_str() {
             let item = QueueItem::file(id, path);
             self.study.submit(AnalysisJob { id, open: item.open.clone(), key: file_key(path), ends: None });
-            return Ok(self.speeded(item));
+            return Ok(item);
         }
         let ears = self.ears.clone();
         let study = Arc::downgrade(&self.study);
+        let qualities = self.qualities.clone();
         let options = StreamOptions {
             listener: Some(Arc::new(move |event| {
                 ears.tell(match event {
@@ -563,6 +611,12 @@ impl Handle {
                             if let Some(study) = study.upgrade() {
                                 study.want_better(id);
                             }
+                        }
+                        if let Ok(mut qualities) = qualities.lock() {
+                            if qualities.len() > 256 {
+                                qualities.retain(|old, _| old + 128 > id);
+                            }
+                            qualities.insert(id, json!({"name": name, "cached": cached}));
                         }
                         json!({
                             "event": "quality", "id": id, "name": name, "why": why(reason), "seconds": seconds, "cached": cached,
@@ -620,7 +674,7 @@ impl Handle {
         if let Ok(mut streams) = self.study.streams.lock() {
             streams.insert(id, track);
         }
-        Ok(self.speeded(item))
+        Ok(item)
     }
 
     /// Answers a question about the engine, as JSON.
@@ -643,6 +697,37 @@ impl Handle {
                     "decode_bursts": stats.decode_bursts, "output_pulls": stats.output.pulls,
                     "underrun_frames": stats.output.underrun_frames,
                     "latency_ms": stats.output.latency_frames * 1000 / u64::from(self.player.rate().max(1)),
+                }))
+            }
+            // What is done to the audio between the track and the output.
+            "signal" => {
+                let Some(signal) = self.player.signal() else { return Ok(json!({})) };
+                let format = self.places.lock().ok().and_then(|places| places.get(&signal.id)?.format());
+                let quality = self.qualities.lock().ok().and_then(|q| q.get(&signal.id).cloned());
+                let spoken = self.spoken.lock().is_ok_and(|spoken| spoken.contains(&signal.id));
+                let (cut, boost) = (spoken && self.speech.smart_speed(), spoken && self.speech.voice_boost());
+                let speed = self.speed.get();
+                let converted = format.as_ref().is_some_and(|f| f.rate != signal.rate);
+                let mixed_down = format.as_ref().is_some_and(|f| f.channels > 2);
+                let volume = self.player.volume();
+                let untouched = signal.untouched && !converted && !mixed_down && !cut && !boost && speed == 1.0 && volume == 1.0;
+                Ok(json!({
+                    "id": signal.id,
+                    "source": format.as_ref().map(|f| json!({
+                        "codec": f.codec, "rate": f.rate, "channels": f.channels, "bits": f.bits,
+                        "lossless": f.codec.starts_with("pcm") || matches!(f.codec.as_str(), "flac" | "alac" | "wavpack"),
+                    })),
+                    "stream": quality,
+                    "engine_rate": signal.rate, "converted": converted, "mixed_down": mixed_down,
+                    "speed": speed, "smart_speed": cut, "voice_boost": boost,
+                    "gain_db": signal.gain_db, "gain_from": format!("{:?}", signal.gain_from).to_lowercase(),
+                    "headroom_db": signal.headroom_db,
+                    "equalizer": signal.equalizer.map(|(bands, preamp)| json!({"bands": bands, "preamp_db": preamp})),
+                    "sparkle": signal.sparkle,
+                    "limiter": signal.limiter, "limited_db": signal.limited_db,
+                    "join": signal.join.map(|(kind, seconds)| json!({"kind": kind, "seconds": seconds})),
+                    "volume": volume, "untouched": untouched,
+                    "output": self.device.as_ref().and_then(|d| d.current()).as_ref().map(told),
                 }))
             }
             // "outputs" looks for what there is, which takes a moment:
@@ -773,8 +858,7 @@ impl Handle {
                 if let Some(secs) = command["crossfade_secs"].as_f64() {
                     fades.crossfade_secs = secs as f32;
                 }
-                self.fades = fades;
-                self.apply_fades();
+                self.player.set_fades(fades.sanitized());
             }
             "leveling" => {
                 let mut leveling = Leveling::default();
@@ -839,6 +923,19 @@ impl Handle {
                 let enabled = command["enabled"].as_bool().unwrap_or(true) && !flat;
                 self.player.set_equalizer(EqSettings { enabled, preamp_db, bands });
             }
+            "sparkle" => {
+                let on = command["on"].as_bool().ok_or("sparkle: on or off?")?;
+                let first = SparkleSettings::default();
+                let knob = |name: &str, otherwise: u8| command[name].as_u64().map_or(otherwise, |v| v.min(127) as u8);
+                self.player.set_sparkle(SparkleSettings {
+                    on,
+                    shimmer: knob("shimmer", first.shimmer),
+                    room: knob("room", first.room),
+                    stage: knob("stage", first.stage),
+                    depth: knob("depth", first.depth),
+                    energy: knob("energy", first.energy),
+                });
+            }
             "output" => {
                 let device = self.device.as_ref().ok_or("the output is not a device")?;
                 device.choose(output_choice(command));
@@ -852,16 +949,30 @@ impl Handle {
                 if !(speed.is_finite() && speed > 0.0) {
                     return Err(format!("a speed of {speed}"));
                 }
-                // Where the listener is, found before the change and
-                // gone to after it: what was read ahead at the old
-                // speed is let go, and the new one is heard at once.
-                let at = self.player.position().map(|p| self.track_frame(p.id, p.frame));
-                self.speed.set(speed);
-                self.apply_fades();
-                if let Some(at) = at {
-                    self.player.seek((at as f64 / self.speed.get()) as u64);
+                self.reread(|| self.speed.set(speed));
+            }
+            // For tracks that say they are speech.
+            "speech" => {
+                let on = |name: &str| command[name].as_bool().unwrap_or(false);
+                let (cut, boost) = (on("smart_speed"), on("voice_boost"));
+                let changed = (cut, boost) != (self.speech.smart_speed(), self.speech.voice_boost());
+                let heard = self.player.position().map(|p| p.id);
+                let playing = self.spoken.lock().is_ok_and(|spoken| heard.is_some_and(|id| spoken.contains(&id)));
+                if changed && playing {
+                    self.reread(|| self.speech.set(cut, boost));
+                } else {
+                    self.speech.set(cut, boost);
                 }
             }
+            "pause_fades" => {
+                let secs = |name: &str| command[name].as_f64().unwrap_or(0.0) as f32 / 1000.0;
+                self.player.set_pause_fades(secs("out_ms"), secs("in_ms"));
+            }
+            "fade" => {
+                let to = command["to"].as_f64().ok_or("a fade to where?")? as f32;
+                self.player.fade(to, command["ms"].as_f64().unwrap_or(0.0) as f32 / 1000.0);
+            }
+            "albums" => self.player.set_albums(command["on"].as_bool()),
             "configure" => {
                 // What the old one counted is written down for the new.
                 if let Some(old) = self.server.as_ref() {

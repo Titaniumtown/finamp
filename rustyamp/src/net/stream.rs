@@ -42,7 +42,7 @@ use crate::decode::{ByteSource, FileSource, TrackDecoder};
 use crate::error::{Error, ErrorKind, Trouble};
 use crate::growing::GrowingBytes;
 use crate::player::{Opener, QueueItem};
-use crate::source::PcmSource;
+use crate::source::{PcmSource, SourceFormat};
 use crate::store::Namespace;
 use crate::CHANNELS;
 
@@ -1426,6 +1426,10 @@ fn line_up(old: &[f32], fresh: &[f32], back: usize, reach: usize) -> isize {
 }
 
 impl PcmSource for StreamSource {
+    fn format(&self) -> Option<SourceFormat> {
+        self.leg.source.format()
+    }
+
     fn read(&mut self, out: &mut [f32]) -> usize {
         let want = out.len() / CHANNELS;
         let mut done = 0;

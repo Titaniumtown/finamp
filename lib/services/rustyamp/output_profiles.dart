@@ -55,6 +55,8 @@ class RustyAmpOutputProfiles {
     "enabled": settings.rustyAmpEqualizerEnabled,
     "preamp": settings.rustyAmpEqualizerPreamp,
     "gains": settings.rustyAmpEqualizerGains,
+    "parametric": settings.rustyAmpEqualizerParametric,
+    "bands": settings.rustyAmpEqualizerBands,
     "label": label,
   });
 
@@ -117,6 +119,10 @@ class RustyAmpOutputProfiles {
       if (gains is List) {
         FinampSetters.setRustyAmpEqualizerGains([for (final gain in gains) (gain as num).toDouble()]);
       }
+      // Profiles from before there were such bands do not have them.
+      final bands = profile["bands"];
+      if (bands is String) FinampSetters.setRustyAmpEqualizerBands(bands);
+      FinampSetters.setRustyAmpEqualizerParametric(profile["parametric"] == true);
       final preamp = profile["preamp"];
       if (preamp is num) FinampSetters.setRustyAmpEqualizerPreamp(preamp.toDouble());
       FinampSetters.setRustyAmpEqualizerEnabled(profile["enabled"] == true);

@@ -99,6 +99,28 @@ class RustyAmpJustAudio extends JustAudioPlatform {
   /// choice is at the moment, where the system says.
   static Map<String, dynamic>? output() => _ask("output");
 
+  /// What is done to the audio between the track heard and the output:
+  /// the engine's answer to "signal". Null when nothing plays.
+  static Map<String, dynamic>? signal() {
+    final signal = _ask("signal");
+    return signal == null || signal.isEmpty ? null : signal;
+  }
+
+  /// Whether a track is spoken word, given what the app attached to it.
+  /// Such tracks are never faded, and may have their pauses cut short.
+  static bool Function(dynamic tag)? isSpeech;
+
+  /// Fades everything to silence (0), or back (1), while playback goes
+  /// on.
+  static void fade(double to, Duration over) {
+    final platform = JustAudioPlatform.instance;
+    if (platform is RustyAmpJustAudio) {
+      for (final player in platform._players.values) {
+        player._engine.command({"op": "fade", "to": to, "ms": over.inMilliseconds});
+      }
+    }
+  }
+
   static Map<String, dynamic>? _ask(String question) {
     final platform = JustAudioPlatform.instance;
     if (platform is! RustyAmpJustAudio || platform._players.isEmpty) return null;
@@ -171,6 +193,21 @@ class RustyAmpJustAudio extends JustAudioPlatform {
 class _Entry {
   _Entry(this.source);
   final AudioSourceMessage source;
+
+  /// Where the track is on its album. Kept, since the whole queue is
+  /// looked through whenever it changes.
+  late final ({String? album, int? disc, int? track}) place = () {
+    final source = this.source;
+    final tag = source is UriAudioSourceMessage ? source.tag : null;
+    final item = tag is FinampQueueItem ? (tag.item.extras ?? const <String, dynamic>{})["itemJson"] : null;
+    if (item is! Map) return (album: null, disc: null, track: null);
+    final (album, disc, track) = (item["AlbumId"], item["ParentIndexNumber"], item["IndexNumber"]);
+    return (
+      album: album is String && album.isNotEmpty ? album : null,
+      disc: disc is int ? disc : null,
+      track: track is int ? track : null,
+    );
+  }();
 }
 
 class RustyAmpPlayer extends AudioPlayerPlatform {
@@ -285,6 +322,7 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
     // The rate the track is stored at, for an output that follows it.
     final rate = tag is FinampQueueItem ? _rateOf(tag.item.extras?["itemJson"]) : null;
     if (rate != null) described["rate"] = rate;
+    if (tag != null && (RustyAmpJustAudio.isSpeech?.call(tag) ?? false)) described["speech"] = true;
     return described;
   }
 
@@ -386,7 +424,16 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
     for (final budget in (server["budgets"] as List? ?? const [])) {
       _engine.command({"op": "budget", ...(budget as Map).cast<String, dynamic>()});
     }
-    for (final op in const ["leveling", "equalizer", "headroom", "limiter", "rate_matching"]) {
+    for (final op in const [
+      "leveling",
+      "equalizer",
+      "headroom",
+      "limiter",
+      "rate_matching",
+      "speech",
+      "pause_fades",
+      "sparkle",
+    ]) {
       final settings = server[op];
       if (settings is Map) _engine.command({"op": op, ...settings.cast<String, dynamic>()});
     }
@@ -402,9 +449,51 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
     _serverSent = text;
   }
 
+  /// Whether the whole queue is albums played in order, which stay
+  /// without fades. The engine has only the next few tracks, so it is
+  /// told. The rules are the engine's own (its `is_consecutive_albums`):
+  /// the first album may begin anywhere, every other at its first track,
+  /// and within an album each track follows the one before.
+  static bool isAlbumsInOrder(Iterable<({String? album, int? disc, int? track})> queue) {
+    bool first(int? track) => track != null && track % 100 == 1;
+    bool follows(int? a, int? b) => a != null && b != null && a + 1 == b;
+    ({String? album, int? disc, int? track})? last;
+    var together = false;
+    for (final item in queue) {
+      final before = last;
+      last = item;
+      if (item.album == null) return false;
+      if (before == null) continue;
+      if (item.album != before.album) {
+        if (!first(item.track)) return false;
+        continue;
+      }
+      final inOrder =
+          before.track == null ||
+          (follows(before.track, item.track) && (before.disc == item.disc || follows(before.disc, item.disc))) ||
+          (first(item.track) && follows(before.disc, item.disc)) ||
+          (first(item.track) && item.track! > 100 && before.disc == item.disc);
+      if (!inOrder) return false;
+      together = together || (before.track != null && before.track != 0);
+    }
+    return together;
+  }
+
+  bool? _albumsSent;
+
+  void _sendAlbums() {
+    final albums = isAlbumsInOrder(
+      _order.map((index) => _playlist[index].place),
+    );
+    if (albums == _albumsSent) return;
+    _albumsSent = albums;
+    _engine.command({"op": "albums", "on": albums});
+  }
+
   /// Plays [entry] from [position], dropping whatever was playing.
   void _start(_Entry entry, Duration position) {
     _sendServer();
+    _sendAlbums();
     _current = entry;
     _upcoming = _after();
     _firstLiveId = _nextId;
@@ -450,6 +539,7 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
   /// the queue, its order or a mode has changed.
   void _syncUpcoming() {
     _syncCacheAhead();
+    _sendAlbums();
     if (_current != null && _place == null) {
       // What was playing is no longer in the queue.
       return;

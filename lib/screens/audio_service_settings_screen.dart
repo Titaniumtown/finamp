@@ -50,6 +50,11 @@ class _AudioServiceSettingsScreenState extends State<AudioServiceSettingsScreen>
                         RustyAmpEqualizerListTile(),
                         RustyAmpHeadroomListTile(),
                         RustyAmpLimiterToggle(),
+                        RustyAmpSparkleTile(),
+                        RustyAmpSmartSpeedToggle(),
+                        RustyAmpVoiceBoostToggle(),
+                        RustyAmpSoftPauseToggle(),
+                        RustyAmpSleepFadeListTile(),
                         RustyAmpRateMatchingListTile(),
                         RustyAmpOutputPeriodListTile(),
                         RustyAmpMobileDataBudgetListTile(),
@@ -401,6 +406,117 @@ class RustyAmpLimiterToggle extends ConsumerWidget {
       subtitle: Text(AppLocalizations.of(context)!.rustyAmpLimiterSubtitle),
       value: ref.watch(finampSettingsProvider.rustyAmpLimiter),
       onChanged: FinampSetters.setRustyAmpLimiter,
+    );
+  }
+}
+
+class RustyAmpSmartSpeedToggle extends ConsumerWidget {
+  const RustyAmpSmartSpeedToggle({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    return SwitchListTile.adaptive(
+      title: Text(AppLocalizations.of(context)!.rustyAmpSmartSpeedTitle),
+      subtitle: Text(AppLocalizations.of(context)!.rustyAmpSmartSpeedSubtitle),
+      value: ref.watch(finampSettingsProvider.rustyAmpSmartSpeed),
+      onChanged: FinampSetters.setRustyAmpSmartSpeed,
+    );
+  }
+}
+
+class RustyAmpVoiceBoostToggle extends ConsumerWidget {
+  const RustyAmpVoiceBoostToggle({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    return SwitchListTile.adaptive(
+      title: Text(AppLocalizations.of(context)!.rustyAmpVoiceBoostTitle),
+      subtitle: Text(AppLocalizations.of(context)!.rustyAmpVoiceBoostSubtitle),
+      value: ref.watch(finampSettingsProvider.rustyAmpVoiceBoost),
+      onChanged: FinampSetters.setRustyAmpVoiceBoost,
+    );
+  }
+}
+
+class RustyAmpSoftPauseToggle extends ConsumerWidget {
+  const RustyAmpSoftPauseToggle({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    return SwitchListTile.adaptive(
+      title: Text(AppLocalizations.of(context)!.rustyAmpSoftPauseTitle),
+      subtitle: Text(AppLocalizations.of(context)!.rustyAmpSoftPauseSubtitle),
+      value: ref.watch(finampSettingsProvider.rustyAmpSoftPause),
+      onChanged: FinampSetters.setRustyAmpSoftPause,
+    );
+  }
+}
+
+class RustyAmpSleepFadeListTile extends ConsumerWidget {
+  const RustyAmpSleepFadeListTile({super.key});
+
+  /// In seconds; 0 pauses as usual.
+  static const choices = [0, 5, 10, 30, 60];
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final l10n = AppLocalizations.of(context)!;
+    final seconds = ref.watch(finampSettingsProvider.rustyAmpSleepFadeSeconds);
+    return ListTile(
+      title: Text(l10n.rustyAmpSleepFadeTitle),
+      subtitle: Text(l10n.rustyAmpSleepFadeSubtitle),
+      trailing: DropdownButton<int>(
+        value: choices.contains(seconds) ? seconds : DefaultSettings.rustyAmpSleepFadeSeconds,
+        onChanged: (value) => FinampSetters.setRustyAmpSleepFadeSeconds(value ?? 0),
+        items: [
+          for (final choice in choices)
+            DropdownMenuItem(
+              value: choice,
+              child: Text(choice == 0 ? l10n.equalizerStateOff : l10n.rustyAmpSeconds(choice)),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// The Sonic Sparkle enhancer: a switch, and how much of each of its parts while it is on.
+class RustyAmpSparkleTile extends ConsumerWidget {
+  const RustyAmpSparkleTile({super.key});
+
+  static const parts = ["shimmer", "room", "stage", "depth", "energy"];
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final l10n = AppLocalizations.of(context)!;
+    final on = ref.watch(finampSettingsProvider.rustyAmpSparkle);
+    final amounts = ref.watch(finampSettingsProvider.rustyAmpSparkleAmounts);
+    int amount(int part) => (part < amounts.length ? amounts[part] : 0).clamp(0, 127);
+    return Column(
+      children: [
+        SwitchListTile.adaptive(
+          title: Text(l10n.rustyAmpSparkleTitle),
+          subtitle: Text(l10n.rustyAmpSparkleSubtitle),
+          value: on,
+          onChanged: FinampSetters.setRustyAmpSparkle,
+        ),
+        if (on)
+          for (final (index, part) in parts.indexed)
+            ListTile(
+              dense: true,
+              title: Text(l10n.rustyAmpSparklePart(part)),
+              subtitle: Slider(
+                max: 127,
+                divisions: 127,
+                value: amount(index).toDouble(),
+                label: amount(index) == 0 ? l10n.equalizerStateOff : "${amount(index)}",
+                onChanged: (value) => FinampSetters.setRustyAmpSparkleAmounts([
+                  for (var i = 0; i < parts.length; i++) i == index ? value.round() : amount(i),
+                ]),
+              ),
+              trailing: Text(amount(index) == 0 ? l10n.equalizerStateOff : "${amount(index)}"),
+            ),
+      ],
     );
   }
 }

@@ -22,6 +22,8 @@ pub mod leveling;
 pub mod net;
 pub mod output;
 pub mod player;
+pub mod sparkle;
+pub mod speech;
 pub mod speed;
 pub mod store;
 pub mod source;

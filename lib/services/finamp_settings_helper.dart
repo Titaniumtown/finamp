@@ -206,6 +206,12 @@ class FinampSettingsHelper {
     FinampSetters.setRustyAmpRateMatching(DefaultSettings.rustyAmpRateMatching);
     FinampSetters.setRustyAmpOutputDevice(DefaultSettings.rustyAmpOutputDevice);
     FinampSetters.setRustyAmpOutputPeriodMilliseconds(DefaultSettings.rustyAmpOutputPeriodMilliseconds);
+    FinampSetters.setRustyAmpSoftPause(DefaultSettings.rustyAmpSoftPause);
+    FinampSetters.setRustyAmpSleepFadeSeconds(DefaultSettings.rustyAmpSleepFadeSeconds);
+    FinampSetters.setRustyAmpSmartSpeed(DefaultSettings.rustyAmpSmartSpeed);
+    FinampSetters.setRustyAmpVoiceBoost(DefaultSettings.rustyAmpVoiceBoost);
+    FinampSetters.setRustyAmpSparkle(DefaultSettings.rustyAmpSparkle);
+    FinampSetters.setRustyAmpSparkleAmounts(DefaultSettings.rustyAmpSparkleAmounts);
     FinampSetters.setDuckOnAudioInterruption(DefaultSettings.duckOnAudioInterruption);
     FinampSetters.setForceAudioOffloadingOnAndroid(DefaultSettings.forceAudioOffloadingOnAndroid);
   }

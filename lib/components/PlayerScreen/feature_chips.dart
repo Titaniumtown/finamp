@@ -3,6 +3,7 @@ import 'dart:ui';
 import 'package:collection/collection.dart';
 import 'package:file_sizes/file_sizes.dart';
 import 'package:finamp/l10n/app_localizations.dart';
+import 'package:finamp/menus/signal_path_menu.dart';
 import 'package:finamp/models/finamp_models.dart';
 import 'package:finamp/models/jellyfin_models.dart';
 import 'package:finamp/screens/player_settings_screen.dart';
@@ -11,6 +12,7 @@ import 'package:finamp/services/finamp_settings_helper.dart';
 import 'package:finamp/services/metadata_provider.dart';
 import 'package:finamp/services/music_player_background_task.dart';
 import 'package:finamp/services/queue_service.dart';
+import 'package:finamp/services/rustyamp/rustyamp_just_audio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_tabler_icons/flutter_tabler_icons.dart';
@@ -268,6 +270,7 @@ class Features extends StatelessWidget {
     return GestureDetector(
       onSecondaryTap: () => Navigator.of(context).pushNamed(PlayerSettingsScreen.routeName),
       onLongPress: () => Navigator.of(context).pushNamed(PlayerSettingsScreen.routeName),
+      onTap: RustyAmpJustAudio.isActive ? () => showSignalPathMenu(context: context) : null,
       child: Wrap(
         spacing: 4.0,
         runSpacing: 4.0,

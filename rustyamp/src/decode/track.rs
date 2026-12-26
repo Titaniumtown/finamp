@@ -33,6 +33,8 @@ pub struct TrackInfo {
     pub rate: u32,
     /// Channels in the file. The decoder always gives stereo.
     pub channels: usize,
+    /// Bits to a sample, where the format has such a thing.
+    pub bits: Option<u32>,
     /// Frames of audio, leaving out what the encoder added at either end.
     pub frames: Option<u64>,
     pub codec: String,
@@ -392,7 +394,13 @@ impl TrackDecoder {
         let lossless = name.starts_with("pcm") || matches!(name.as_str(), "flac" | "alac" | "wavpack");
         let run_up = if lossless { 0 } else { u64::from(rate) };
         let tags = Tags::read(format.as_mut(), track_id);
-        let info = TrackInfo { rate, channels, frames, codec: name, header_gain_db, tags };
+        let bits = format
+            .tracks()
+            .iter()
+            .find(|t| t.id == track_id)
+            .and_then(|t| t.codec_params.as_ref()?.audio()?.bits_per_sample)
+            .filter(|_| lossless);
+        let info = TrackInfo { rate, channels, bits, frames, codec: name, header_gain_db, tags };
         let mut decoder = Self {
             format,
             codec,

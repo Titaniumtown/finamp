@@ -32,7 +32,7 @@ pub use track::{TrackDecoder, TrackInfo};
 
 use crate::analysis::{RampMeter, TrackProfile};
 use crate::error::Trouble;
-use crate::source::PcmSource;
+use crate::source::{PcmSource, SourceFormat};
 use crate::CHANNELS;
 use resample::RateConverter;
 
@@ -137,6 +137,11 @@ impl PcmSource for FileSource {
 
     fn trouble(&self) -> Trouble {
         self.track.trouble()
+    }
+
+    fn format(&self) -> Option<SourceFormat> {
+        let info = self.track.info();
+        Some(SourceFormat { codec: info.codec.clone(), rate: info.rate, channels: info.channels, bits: info.bits })
     }
 
     fn seek(&mut self, frame: u64) -> bool {

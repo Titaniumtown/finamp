@@ -320,6 +320,33 @@ impl Plan {
         self.costs.iter().sum()
     }
 
+    /// The same plan for tracks that both play `speed` times as fast.
+    /// Everything in it happens at the same places in the music, so
+    /// beats that met still meet.
+    pub fn at_speed(mut self, speed: f64) -> Self {
+        if speed == 1.0 || !(speed.is_finite() && speed > 0.0) {
+            return self;
+        }
+        let k = (1.0 / speed) as f32;
+        for secs in [&mut self.overlap, &mut self.release, &mut self.ramp_length, &mut self.nudge] {
+            *secs *= k;
+        }
+        for fade in [&mut self.out_fade, &mut self.in_fade] {
+            fade.start *= k;
+            fade.length *= k;
+        }
+        for swap in [&mut self.bass_swap, &mut self.mid_swap, &mut self.high_swap] {
+            swap.centre *= k;
+            swap.length *= k;
+        }
+        for lift in &mut self.lifts {
+            lift.start *= k;
+            lift.length *= k;
+        }
+        self.handover = self.handover.map(|at| at * k);
+        self
+    }
+
     fn fade(&self, side: Side) -> &Fade {
         match side {
             Side::Outgoing => &self.out_fade,
@@ -532,6 +559,28 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plan_at_another_speed_does_the_same_at_the_same_places() {
+        let mut p = Plan { overlap: 8.0, rate: 1.05, release: 4.0, handover: Some(3.0), ..Default::default() };
+        p.out_fade = Fade { start: 2.0, length: 4.0, floor: 0.0, style: 1 };
+        p.in_fade = Fade { start: 1.0, length: 3.0, floor: 0.1, style: 0 };
+        p.bass_swap = Swap { enabled: true, centre: 4.0, length: 1.0, depth_db: 12.0 };
+        for speed in [0.5f32, 1.25, 2.0] {
+            let q = p.clone().at_speed(f64::from(speed));
+            assert!((q.handover_seconds() * speed - p.handover_seconds()).abs() < 1e-4);
+            assert!((q.settled_overlap_seconds() * speed - p.settled_overlap_seconds()).abs() < 1e-4);
+            for i in 0..140 {
+                let t = i as f32 * 0.1;
+                assert!((q.incoming_rate_at(t / speed) - p.incoming_rate_at(t)).abs() < 1e-4);
+                for side in [Side::Outgoing, Side::Incoming] {
+                    assert!((q.gain_at(side, t / speed) - p.gain_at(side, t)).abs() < 1e-3);
+                    assert!((q.bass_gain_at(side, t / speed) - p.bass_gain_at(side, t)).abs() < 1e-3);
+                }
+            }
+        }
+        assert_eq!(p.clone().at_speed(1.0), p);
+    }
 
     #[test]
     fn default_plan_is_transparent() {

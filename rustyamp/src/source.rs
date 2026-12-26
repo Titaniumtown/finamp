@@ -3,6 +3,17 @@
 use crate::error::Trouble;
 use crate::CHANNELS;
 
+/// What a track is stored as.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SourceFormat {
+    /// The codec's name, as "flac" or "opus".
+    pub codec: String,
+    pub rate: u32,
+    pub channels: usize,
+    /// Bits to a sample, where the format has such a thing.
+    pub bits: Option<u32>,
+}
+
 /// A stream of interleaved stereo audio at the engine's output rate.
 pub trait PcmSource: Send {
     /// Fills `out` and returns the number of frames written. Fewer frames than
@@ -26,6 +37,12 @@ pub trait PcmSource: Send {
     /// wraps another passes on what that one says.
     fn trouble(&self) -> Trouble {
         Trouble::default()
+    }
+
+    /// What the audio being read is stored as, if that is known. It can
+    /// change on the way, when a stream changes quality.
+    fn format(&self) -> Option<SourceFormat> {
+        None
     }
 
     /// Discards `frames` frames. Sources that can seek should override this.

@@ -30,6 +30,7 @@ import 'package:window_manager/window_manager.dart';
 import '../builders/annotations.dart';
 import '../components/MusicScreen/sort_and_filter_row.dart';
 import '../services/finamp_settings_helper.dart';
+import '../services/rustyamp/rustyamp_just_audio.dart';
 import 'jellyfin_models.dart';
 import 'migration_adapters.dart';
 import 'music_models.dart';
@@ -347,6 +348,14 @@ class DefaultSettings {
   static const rustyAmpOutputPeriodMilliseconds = 0;
   static const rustyAmpEqualizerPerOutput = false;
   static const rustyAmpEqualizerByOutput = <String, String>{};
+  static const rustyAmpSoftPause = true;
+  static const rustyAmpSleepFadeSeconds = 10;
+  static const rustyAmpSmartSpeed = false;
+  static const rustyAmpVoiceBoost = false;
+  static const rustyAmpEqualizerParametric = false;
+  static const rustyAmpEqualizerBands = "[]";
+  static const rustyAmpSparkle = false;
+  static const rustyAmpSparkleAmounts = <int>[51, 17, 26, 68, 0];
   // iOS/macos player can start to struggle at 2000 tracks.  Android can run out of memory with 10,000-20,000 tracks.
   // Linux/Windows use mpv shim which handles all queueing in dart, so they shouldn't have any limitations.
   static final playerQueueLimit = Platform.isIOS || Platform.isMacOS
@@ -518,6 +527,14 @@ class FinampSettings {
     this.rustyAmpOutputPeriodMilliseconds = DefaultSettings.rustyAmpOutputPeriodMilliseconds,
     this.rustyAmpEqualizerPerOutput = DefaultSettings.rustyAmpEqualizerPerOutput,
     this.rustyAmpEqualizerByOutput = DefaultSettings.rustyAmpEqualizerByOutput,
+    this.rustyAmpSoftPause = DefaultSettings.rustyAmpSoftPause,
+    this.rustyAmpSleepFadeSeconds = DefaultSettings.rustyAmpSleepFadeSeconds,
+    this.rustyAmpSmartSpeed = DefaultSettings.rustyAmpSmartSpeed,
+    this.rustyAmpVoiceBoost = DefaultSettings.rustyAmpVoiceBoost,
+    this.rustyAmpEqualizerParametric = DefaultSettings.rustyAmpEqualizerParametric,
+    this.rustyAmpEqualizerBands = DefaultSettings.rustyAmpEqualizerBands,
+    this.rustyAmpSparkle = DefaultSettings.rustyAmpSparkle,
+    this.rustyAmpSparkleAmounts = DefaultSettings.rustyAmpSparkleAmounts,
   });
 
   @HiveField(0, defaultValue: DefaultSettings.isOffline)
@@ -1102,6 +1119,38 @@ class FinampSettings {
   @HiveField(179, defaultValue: DefaultSettings.rustyAmpEqualizerByOutput)
   @SettingsHelperMap("output", keyGetter: true)
   Map<String, String> rustyAmpEqualizerByOutput;
+
+  /// Whether the RustyAmp engine fades briefly when pausing and playing on, where no longer fade is set.
+  @HiveField(180, defaultValue: DefaultSettings.rustyAmpSoftPause)
+  bool rustyAmpSoftPause;
+
+  /// Over how many seconds the RustyAmp engine fades out when the sleep timer ends. 0 to pause as usual.
+  @HiveField(181, defaultValue: DefaultSettings.rustyAmpSleepFadeSeconds)
+  int rustyAmpSleepFadeSeconds;
+
+  /// Whether the RustyAmp engine cuts pauses short in spoken tracks.
+  @HiveField(182, defaultValue: DefaultSettings.rustyAmpSmartSpeed)
+  bool rustyAmpSmartSpeed;
+
+  /// Whether the RustyAmp engine lifts quiet voices in spoken tracks.
+  @HiveField(183, defaultValue: DefaultSettings.rustyAmpVoiceBoost)
+  bool rustyAmpVoiceBoost;
+
+  /// Whether the equalizer uses [rustyAmpEqualizerBands] instead of its ten fixed bands.
+  @HiveField(184, defaultValue: DefaultSettings.rustyAmpEqualizerParametric)
+  bool rustyAmpEqualizerParametric;
+
+  /// The bands of the parametric equalizer, as a JSON list: see `EqualizerBand`.
+  @HiveField(185, defaultValue: DefaultSettings.rustyAmpEqualizerBands)
+  String rustyAmpEqualizerBands;
+
+  /// Whether the RustyAmp engine's Sonic Sparkle enhancer acts.
+  @HiveField(186, defaultValue: DefaultSettings.rustyAmpSparkle)
+  bool rustyAmpSparkle;
+
+  /// How much of each part of the enhancer: shimmer, room, stage, depth and energy, each 0 to 127.
+  @HiveField(187, defaultValue: DefaultSettings.rustyAmpSparkleAmounts)
+  List<int> rustyAmpSparkleAmounts;
 
   static Future<FinampSettings> create() async {
     final downloadLocation = await DownloadLocation.create(
@@ -3740,9 +3789,14 @@ class SleepTimer {
     if (_startTime == null) return Duration.zero;
     final diff = _startTime!.add(totalDuration).difference(DateTime.now());
     // we want to make sure playback ends when specified, so we need to be done fading by then
-    final remaining = diff - FinampSettingsHelper.finampSettings.audioFadeOutDuration;
+    final remaining = diff - fadeDuration;
     return diff.isNegative ? Duration.zero : remaining;
   }
+
+  /// How long the fade is that ends the timer.
+  static Duration get fadeDuration => RustyAmpJustAudio.isActive
+      ? Duration(seconds: FinampSettingsHelper.finampSettings.rustyAmpSleepFadeSeconds)
+      : FinampSettingsHelper.finampSettings.audioFadeOutDuration;
 
   int get remainingTracks => _tracksRemaining ?? 0;
 

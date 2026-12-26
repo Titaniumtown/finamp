@@ -44,6 +44,17 @@ pub(crate) struct Shared {
     /// The listener's volume, as the bits of an `f32`: 1.0 leaves the
     /// audio untouched.
     volume: AtomicU32,
+    /// Over how many frames a pause fades out and a resume fades in; 0
+    /// is the few milliseconds it takes not to click.
+    pause_out: AtomicU32,
+    pause_in: AtomicU32,
+    /// Where a fade that is not a pause goes (0 or 1, as the bits of an
+    /// `f32`) and how many frames all the way takes.
+    fade_to: AtomicU32,
+    fade_frames: AtomicU32,
+    /// The output gives silence because it was paused, and its fade is
+    /// over.
+    quiet: AtomicBool,
 }
 
 /// The engine's end of the output buffer.
@@ -72,6 +83,14 @@ pub struct Drain {
     taken: u64,
     /// The volume the last call ended at.
     volume: f32,
+    /// How far in the audio is as far as pausing goes: 1 is playing, 0
+    /// is paused. Not known before the first call.
+    pause_at: Option<f32>,
+    /// A track's own start is waiting behind the pause: it is not faded
+    /// in when playback goes on.
+    start_waits: bool,
+    /// The same for the other fade: see [`Shared::fade_to`].
+    fade_at: f32,
 }
 
 /// A drain that survives the output being rebuilt, for instance when the
@@ -99,6 +118,11 @@ pub fn buffer(rate: u32, buffer_secs: f32, wake_below_secs: f32, engine: Thread)
         latency_frames: AtomicU64::new(0),
         pulls: AtomicU64::new(0),
         volume: AtomicU32::new(1f32.to_bits()),
+        pause_out: AtomicU32::new(0),
+        pause_in: AtomicU32::new(0),
+        fade_to: AtomicU32::new(1f32.to_bits()),
+        fade_frames: AtomicU32::new(0),
+        quiet: AtomicBool::new(false),
     });
     let feed = Feed { tx, shared: shared.clone(), fed: 0 };
     let steps = ((FADE_SECS * rate as f32) as u32).max(1);
@@ -116,6 +140,9 @@ pub fn buffer(rate: u32, buffer_secs: f32, wake_below_secs: f32, engine: Thread)
         fade_in_after_drop: true,
         taken: 0,
         volume: 1.0,
+        pause_at: None,
+        start_waits: false,
+        fade_at: 1.0,
     };
     (feed, drain)
 }
@@ -223,6 +250,24 @@ impl Shared {
         self.volume.store(volume.to_bits(), Ordering::Relaxed);
     }
 
+    /// Over how many frames a pause fades out and a resume fades in.
+    pub(crate) fn set_pause_fades(&self, out: u32, back_in: u32) {
+        self.pause_out.store(out, Ordering::Relaxed);
+        self.pause_in.store(back_in, Ordering::Relaxed);
+    }
+
+    /// Fades to silence (0) or back to full (1); `frames` is what all
+    /// the way takes.
+    pub(crate) fn fade(&self, to: f32, frames: u32) {
+        self.fade_frames.store(frames, Ordering::Relaxed);
+        self.fade_to.store(to.clamp(0.0, 1.0).to_bits(), Ordering::Release);
+    }
+
+    /// Whether a pause has been faded out to its end.
+    pub(crate) fn is_quiet(&self) -> bool {
+        self.quiet.load(Ordering::Acquire)
+    }
+
     pub(crate) fn taken_frames(&self) -> u64 {
         self.taken.load(Ordering::Acquire) / CHANNELS as u64
     }
@@ -293,8 +338,28 @@ impl Drain {
     /// where there is none. Safe to call from a real-time callback: it
     /// never waits, allocates or frees.
     pub fn fill(&mut self, out: &mut [f32]) {
+        self.shared.pulls.fetch_add(1, Ordering::Relaxed);
+        // A pause that ends within this call takes no more audio than
+        // is heard of it, so that playback goes on from there.
+        let last = if self.shared.paused.load(Ordering::Acquire) {
+            let whole = self.shared.pause_out.load(Ordering::Relaxed) as f32;
+            (self.pause_at.unwrap_or(0.0) * whole).ceil() as usize * CHANNELS
+        } else {
+            0
+        };
+        if last > 0 && last < out.len() {
+            let (fading, rest) = out.split_at_mut(last);
+            self.fill_some(fading);
+            self.pause_at = Some(0.0);
+            self.fill_some(rest);
+        } else {
+            self.fill_some(out);
+        }
+    }
+
+    fn fill_some(&mut self, out: &mut [f32]) {
         let shared = self.shared.clone();
-        shared.pulls.fetch_add(1, Ordering::Relaxed);
+        let paused = shared.paused.load(Ordering::Acquire);
         let gen = shared.flush_gen.load(Ordering::Acquire);
         if gen != self.seen_flush {
             self.seen_flush = gen;
@@ -306,8 +371,23 @@ impl Drain {
                 // starts from silence right away.
                 self.level = 0;
             }
+            self.start_waits = !self.fade_in_after_drop;
         }
-        let silent = shared.paused.load(Ordering::Acquire) || shared.hold.load(Ordering::Acquire);
+        let (pause_out, pause_in) = (shared.pause_out.load(Ordering::Relaxed), shared.pause_in.load(Ordering::Relaxed));
+        if paused && (self.pause_at.is_none() || (pause_out > 0 && self.pause_at == Some(0.0))) {
+            // Silent already: there is nothing left to fade out.
+            self.level = 0;
+        }
+        let mut pause_at = self.pause_at.unwrap_or(if paused { 0.0 } else { 1.0 });
+        if paused && pause_out == 0 {
+            pause_at = 0.0;
+        } else if !paused && (std::mem::take(&mut self.start_waits) || pause_in == 0) {
+            pause_at = 1.0;
+        }
+        self.pause_at = Some(pause_at);
+        let quiet = paused && pause_at <= 0.0;
+        shared.quiet.store(quiet, Ordering::Release);
+        let silent = quiet || shared.hold.load(Ordering::Acquire);
 
         // Enough for this call and a fade after it? If not, and more audio
         // is meant to come, the engine has fallen behind: what is left is
@@ -341,14 +421,19 @@ impl Drain {
             }
             self.volume = volume;
         }
+        if !quiet {
+            let (to, frames) = if paused { (0.0, pause_out) } else { (1.0, pause_in) };
+            self.pause_at = Some(glide(out, pause_at, to, frames));
+        }
+        let fade_to = f32::from_bits(shared.fade_to.load(Ordering::Acquire));
+        self.fade_at = glide(out, self.fade_at, fade_to, shared.fade_frames.load(Ordering::Relaxed));
 
         shared.taken.store(self.taken, Ordering::Release);
         // Ask for more when running low, but not when there is none to be
         // had: the engine wakes itself when that changes.
         if self.rx.slots() < self.wake_below
             && !shared.finished.load(Ordering::Relaxed)
-            && !shared.hold.load(Ordering::Relaxed)
-            && !shared.paused.load(Ordering::Relaxed)
+            && !silent
         {
             self.engine.unpark();
         }
@@ -431,6 +516,23 @@ impl Drain {
         }
         out[at..].fill(0.0);
     }
+}
+
+/// Fades `out` from `at` towards `to`, both between 0 (silence) and 1
+/// (as it is), at a pace that takes `frames` for all the way. Returns
+/// how far it got. The loudness follows the square, which is heard as an
+/// even fade; at 1 the audio is not touched.
+fn glide(out: &mut [f32], mut at: f32, to: f32, frames: u32) -> f32 {
+    if at == to && at == 1.0 {
+        return at;
+    }
+    let step = if frames == 0 { 1.0 } else { 1.0 / frames as f32 };
+    for frame in out.chunks_exact_mut(CHANNELS) {
+        at = if at < to { (at + step).min(to) } else { (at - step).max(to) };
+        let gain = at * at;
+        frame.iter_mut().for_each(|s| *s *= gain);
+    }
+    at
 }
 
 /// Something that plays what the engine renders.

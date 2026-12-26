@@ -5,6 +5,7 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:finamp/services/rustyamp/equalizer_band.dart';
 import 'package:finamp/services/rustyamp/rustyamp_just_audio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:just_audio_platform_interface/just_audio_platform_interface.dart';
@@ -95,6 +96,14 @@ void main() {
       server: () => <String, dynamic>{
         "rate_matching": {"mode": "track"},
         "output": {"device": null, "period_ms": 100},
+        "sparkle": {"on": true, "shimmer": 51, "room": 17, "stage": 26, "depth": 68, "energy": 0},
+        "speech": {"smart_speed": true, "voice_boost": true},
+        "pause_fades": {"out_ms": 300, "in_ms": 200},
+        "equalizer": {
+          "enabled": true,
+          "preamp_db": -3.0,
+          "bands": [EqualizerBand(hz: 105, gain: 4.5).forEngine()],
+        },
       },
     );
   });
@@ -118,6 +127,25 @@ void main() {
       await event((e) => e.currentIndex == 2);
       final done = await event((e) => e.processingState == ProcessingStateMessage.completed);
       expect(done.currentIndex, 2);
+    });
+
+    test("says what is done to the audio on its way, and fades it when told", () async {
+      await player.load(LoadRequest(audioSourceMessage: queue([0, 1])));
+      await player.play(PlayRequest());
+      await event((e) => e.processingState == ProcessingStateMessage.ready);
+      Map<String, dynamic>? signal;
+      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      while (signal == null && DateTime.now().isBefore(deadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        signal = RustyAmpJustAudio.signal();
+      }
+      expect(signal, isNotNull);
+      expect(signal!["sparkle"], isTrue);
+      expect(signal["untouched"], isFalse);
+      expect(signal["equalizer"], {"bands": 1, "preamp_db": -3.0});
+      expect((signal["source"] as Map)["rate"], isPositive);
+      RustyAmpJustAudio.fade(0.0, const Duration(milliseconds: 50));
+      RustyAmpJustAudio.fade(1.0, Duration.zero);
     });
 
     test("says what there is to play through", () async {

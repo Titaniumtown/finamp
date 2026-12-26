@@ -17,9 +17,10 @@ use crate::ahead::{AheadOptions, AheadProbe, DecodeAhead};
 use crate::cache::TrackAnalysis;
 use crate::decode::{ByteSource, FileSource, TrackDecoder};
 use crate::dsp::{EqSettings, Equalizer, Limiter, SmoothGain};
+use crate::sparkle::{Sparkle, SparkleSettings};
 use crate::error::{Error, ErrorKind};
 use crate::fades::{plan_join, FadeSettings, JoinTrack};
-use crate::leveling::{LevelFacts, LevelMode, Leveling};
+use crate::leveling::{GainSource, LevelFacts, LevelMode, Leveling};
 use crate::output::{self, Feed, Output, OutputChange, OutputStats, SharedDrain};
 use crate::source::{Leveled, PcmSource};
 use crate::sweeter::policy::{is_consecutive_albums, TrackTag};
@@ -238,6 +239,33 @@ impl Position {
     }
 }
 
+/// What is done to the audio on its way from the track to the output, as
+/// it is at this moment.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Signal {
+    /// The track that is heard.
+    pub id: u64,
+    /// The rate everything is played at.
+    pub rate: u32,
+    pub gain_db: f32,
+    pub gain_from: GainSource,
+    pub headroom_db: f32,
+    /// Bands of the equalizer that do something, and its preamp; none
+    /// while it is off.
+    pub equalizer: Option<(usize, f32)>,
+    /// Whether the enhancer is on: see [`Player::set_sparkle`].
+    pub sparkle: bool,
+    /// Whether the limiter is there to act, and the most it has turned
+    /// anything down since this was last asked for, in dB.
+    pub limiter: bool,
+    pub limited_db: f32,
+    /// The way into the next track, if one is planned that is not
+    /// simply end to end: its kind and its length in seconds.
+    pub join: Option<(String, f32)>,
+    /// The engine changes no sample of the track as its source gives it.
+    pub untouched: bool,
+}
+
 /// Counters for judging how much work playback takes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PlayerStats {
@@ -265,7 +293,13 @@ enum Command {
     SetFades(FadeSettings),
     SetLeveling(Leveling),
     SetLevel(u64, LevelFacts),
+    SetSpeed(f64, Option<u64>),
+    SetAlbums(Option<bool>),
+    SetPauseFades(f32, f32),
+    Fade(f32, f32),
+    Describe(Sender<Signal>),
     SetEqualizer(EqSettings),
+    SetSparkle(SparkleSettings),
     SetLimiter(bool),
     SetHeadroom(f32),
     SetRateMatching(RateMatching),
@@ -467,10 +501,52 @@ impl Player {
         self.send(Command::SetLevel(id, level));
     }
 
+    /// The speed the tracks play at. Their sources are made by the caller
+    /// to play at it (see [`crate::speed::Speeded`]); the player has to
+    /// know, because the joins between tracks are planned from the
+    /// tracks as they were made. `frame` is where in the track that is
+    /// heard to go on from, counted at the new speed.
+    pub fn set_speed(&self, speed: f64, frame: Option<u64>) {
+        self.send(Command::SetSpeed(speed, frame));
+    }
+
+    /// Whether the queue is whole albums in order, which are played
+    /// without fades, for a caller that hands over only part of its
+    /// queue. `None` has the player judge by what it has.
+    pub fn set_albums(&self, albums: Option<bool>) {
+        self.send(Command::SetAlbums(albums));
+    }
+
+    /// Over how many seconds a pause fades out and playing on fades in.
+    /// 0 is the few milliseconds it takes not to click. The start of a
+    /// track is never faded in.
+    pub fn set_pause_fades(&self, out: f32, back_in: f32) {
+        self.send(Command::SetPauseFades(out, back_in));
+    }
+
+    /// Fades everything to silence (0) or back (1) over `secs`, while
+    /// playback goes on: for going to sleep.
+    pub fn fade(&self, to: f32, secs: f32) {
+        self.send(Command::Fade(to, secs));
+    }
+
+    /// What is being done to the audio; `None` when nothing plays.
+    pub fn signal(&self) -> Option<Signal> {
+        let (tell, told) = channel();
+        self.send(Command::Describe(tell));
+        told.recv_timeout(Duration::from_millis(500)).ok()
+    }
+
     /// The equalizer, which acts on everything that is played, after
     /// the tracks have been mixed and before the limiter.
     pub fn set_equalizer(&self, settings: EqSettings) {
         self.send(Command::SetEqualizer(settings));
+    }
+
+    /// The enhancer, which comes after the equalizer and before the
+    /// limiter. Off, it leaves the audio alone.
+    pub fn set_sparkle(&self, settings: SparkleSettings) {
+        self.send(Command::SetSparkle(settings));
     }
 
     /// Turns everything down by `db` (0 or less), ahead of the
@@ -614,6 +690,10 @@ struct Engine {
     /// Whether the limiter holds anything down: see [`Player::set_limiter`].
     limiting: bool,
     equalizer: Equalizer,
+    /// See [`Player::set_sparkle`]; what it is set to is kept, to set it
+    /// up afresh.
+    sparkle: Sparkle,
+    sparkle_set: SparkleSettings,
     /// See [`Player::set_headroom`].
     headroom: SmoothGain,
     /// What the equalizer is set to, to set it up again at another rate.
@@ -670,6 +750,15 @@ struct Engine {
     switch_after: Option<usize>,
     /// The track to start now, the one before it having been heard out.
     switch_now: Option<usize>,
+    /// See [`Player::set_speed`].
+    speed: f64,
+    /// See [`Player::set_albums`].
+    albums: Option<bool>,
+    /// See [`Player::set_pause_fades`] and [`Player::fade`].
+    pause_fades: (f32, f32),
+    fade: (f32, f32),
+    /// The way into the track that is lined up.
+    join: Option<(String, f32)>,
 }
 
 impl Engine {
@@ -703,6 +792,8 @@ impl Engine {
             limiter,
             limiting: true,
             equalizer: Equalizer::new(rate),
+            sparkle: Sparkle::new(rate),
+            sparkle_set: SparkleSettings::default(),
             headroom: SmoothGain::new(1.0),
             eq: EqSettings::default(),
             deck_gains: Vec::new(),
@@ -733,6 +824,11 @@ impl Engine {
             asked: None,
             switch_after: None,
             switch_now: None,
+            speed: 1.0,
+            albums: None,
+            pause_fades: (0.0, 0.0),
+            fade: (1.0, 0.0),
+            join: None,
         };
         engine.output.start(engine.drain.clone())?;
         Ok(engine)
@@ -741,7 +837,48 @@ impl Engine {
     /// Works out what kind of queue this is, after it has changed.
     fn judge_queue(&mut self) {
         let tags: Vec<TrackTag> = self.queue.iter().map(|item| item.tag.clone()).collect();
-        self.queue_is_albums = is_consecutive_albums(&tags);
+        self.queue_is_albums = self.albums.unwrap_or_else(|| is_consecutive_albums(&tags));
+    }
+
+    /// Tells the output how to fade: a new one knows nothing of it.
+    fn tell_fades(&self) {
+        let frames = |secs: f32| if secs.is_finite() { (secs.clamp(0.0, 600.0) * self.rate as f32) as u32 } else { 0 };
+        let shared = self.feed.shared();
+        shared.set_pause_fades(frames(self.pause_fades.0), frames(self.pause_fades.1));
+        shared.fade(self.fade.0, frames(self.fade.1));
+    }
+
+    fn renew_sparkle(&mut self) {
+        self.sparkle = Sparkle::new(self.rate);
+        self.sparkle.apply(self.sparkle_set);
+    }
+
+    fn describe(&self) -> Option<Signal> {
+        if self.idle {
+            return None;
+        }
+        let (index, _, _) = self.heard()?;
+        let (gain_db, gain_from) = self.gain(index);
+        let headroom_db = crate::dsp::lin_to_db(self.headroom.target());
+        let eq = !self.equalizer.is_idle();
+        let bands = self.eq.bands.iter().filter(|band| band.gain_db != 0.0).count();
+        Some(Signal {
+            id: self.queue[index].id,
+            rate: self.rate,
+            gain_db,
+            gain_from,
+            headroom_db,
+            equalizer: eq.then_some((bands, self.eq.preamp_db)),
+            sparkle: self.sparkle_set.on,
+            limiter: self.options.limiter && self.limiting,
+            limited_db: 0.0,
+            join: self.join.clone().filter(|_| self.next.is_some()),
+            untouched: gain_db == 0.0
+                && !eq
+                && self.sparkle.is_idle()
+                && self.headroom.target() == 1.0
+                && self.mixer.is_plain(BLOCK_FRAMES as u64),
+        })
     }
 
     fn emit(&self, event: PlayerEvent) {
@@ -817,7 +954,7 @@ impl Engine {
     /// How long until the next thing to report is heard.
     fn next_report(&mut self) -> Option<Duration> {
         let due = self.timed.front()?.due;
-        if self.paused || self.output_lost {
+        if (self.paused && self.feed.shared().is_quiet()) || self.output_lost {
             // Nothing moves; a command or the output wakes the engine.
             self.expected = None;
             return None;
@@ -885,9 +1022,13 @@ impl Engine {
     /// The track's length in frames at the engine's rate.
     fn frames_of(&self, item: &QueueItem) -> u64 {
         match item.analysis.as_ref() {
-            Some(a) if a.profile.rate == self.rate => a.profile.frames_total,
+            // Never faded, and shorter than it was made when its pauses
+            // are cut: it ends where it ends.
+            _ if item.tag.long_form => UNKNOWN_FRAMES,
+            Some(a) if a.profile.rate == self.rate && self.speed == 1.0 => a.profile.frames_total,
             Some(a) if a.profile.rate > 0 => {
-                (u128::from(a.profile.frames_total) * u128::from(self.rate) / u128::from(a.profile.rate)) as u64
+                let rate = f64::from(self.rate) / f64::from(a.profile.rate);
+                (a.profile.frames_total as f64 * rate / self.speed) as u64
             }
             _ => UNKNOWN_FRAMES,
         }
@@ -895,13 +1036,17 @@ impl Engine {
 
     /// The leveling gain for the track at `index`, in dB.
     fn gain_db(&self, index: usize) -> f32 {
+        self.gain(index).0
+    }
+
+    fn gain(&self, index: usize) -> (f32, GainSource) {
         let item = &self.queue[index];
         let mut facts = item.level;
         if let Some(analysis) = item.analysis.as_ref() {
             facts.measured_lufs = facts.measured_lufs.or(analysis.profile.loudness_lufs);
             facts.measured_peak = facts.measured_peak.or(analysis.profile.peak);
         }
-        self.options.leveling.gain_db(&facts, self.queue_is_albums).0
+        self.options.leveling.gain_db(&facts, self.queue_is_albums)
     }
 
     /// Has the tracks on the mixer glide to what their gains are now.
@@ -955,6 +1100,10 @@ impl Engine {
         self.limiter.enabled = self.options.limiter;
         self.limiter.set_limiting(self.limiting);
         self.lead = self.limiter.latency();
+        if !self.sparkle.is_idle() {
+            // Nothing of what was playing rings on into what comes now.
+            self.renew_sparkle();
+        }
         self.tail = 0;
         self.starting = true;
         self.partial = 0;
@@ -1060,7 +1209,8 @@ impl Engine {
                 &JoinTrack { analysis: b, tag: &to.tag, gain_db: gain_to },
             ),
             _ => Plan::default(),
-        };
+        }
+        .at_speed(self.speed);
         if self.options.rate_matching == RateMatching::EachTrack && plan.overlap <= 0.0 {
             // It begins by itself: at its own rate, if the output has
             // it. It is started when the current one has been heard out.
@@ -1072,6 +1222,7 @@ impl Engine {
         let (source, lined) = self.open(index);
         let total = self.frames_of(&self.queue[index]);
         let planned = Box::new(plan.clone());
+        self.join = (plan.overlap > 0.0).then(|| (plan.kind.clone(), plan.overlap));
         if self.mixer.set_next(lined.deck, source, total, plan) {
             self.next = Some(lined);
             self.emit(PlayerEvent::JoinPlanned { to: index, plan: planned });
@@ -1226,9 +1377,66 @@ impl Engine {
                 }
                 self.follow_gains();
             }
+            Command::SetSpeed(speed, frame) => {
+                let speed = if speed.is_finite() && speed > 0.0 { speed } else { 1.0 };
+                self.speed = speed;
+                let heard = self.heard().map(|(index, _, _)| index);
+                let lone = self.next.is_none() || self.mixer.clear_next();
+                if lone {
+                    self.next = None;
+                }
+                match (heard, frame) {
+                    _ if self.idle => {}
+                    (Some(index), Some(frame)) => {
+                        // In a transition, or already past one the
+                        // listener has not heard, it starts afresh.
+                        let here = lone && self.current.as_ref().is_some_and(|c| c.index == index);
+                        if here {
+                            self.mixer.set_current_total(self.frames_of(&self.queue[index]));
+                        }
+                        if here && self.mixer.seek_current(frame) {
+                            self.cut();
+                            self.line_up();
+                        } else {
+                            self.play(index, frame);
+                        }
+                    }
+                    _ => self.line_up(),
+                }
+            }
+            Command::SetAlbums(albums) => {
+                let before = self.queue_is_albums;
+                self.albums = albums;
+                self.judge_queue();
+                if before != self.queue_is_albums {
+                    self.follow_gains();
+                    if self.next.is_some() && self.mixer.clear_next() {
+                        self.next = None;
+                        self.line_up();
+                    }
+                }
+            }
+            Command::SetPauseFades(out, back_in) => {
+                self.pause_fades = (out, back_in);
+                self.tell_fades();
+            }
+            Command::Fade(to, secs) => {
+                self.fade = (to, secs);
+                self.tell_fades();
+            }
+            Command::Describe(tell) => {
+                if let Some(mut signal) = self.describe() {
+                    signal.limited_db = self.limiter.take_reduction_db();
+                    let _ = tell.send(signal);
+                }
+            }
             Command::SetEqualizer(settings) => {
                 self.equalizer.apply(&settings);
                 self.eq = settings;
+            }
+            Command::SetSparkle(settings) => {
+                self.sparkle.apply(settings);
+                self.sparkle_set = settings;
             }
             Command::SetHeadroom(db) => {
                 let db = if db.is_finite() { db.clamp(-60.0, 0.0) } else { 0.0 };
@@ -1326,10 +1534,10 @@ impl Engine {
         }
     }
 
-    /// How many frames the limiter is holding: what is fed to it comes
+    /// How many frames the limiter (and the enhancer) is holding: what is fed to it comes
     /// out this much later.
     fn limiter_holds(&self) -> u64 {
-        (self.limiter.latency() - self.lead.min(self.limiter.latency())) as u64
+        (self.limiter.latency() - self.lead.min(self.limiter.latency()) + self.sparkle.latency()) as u64
     }
 
     fn shown_index(&self) -> Option<usize> {
@@ -1474,6 +1682,7 @@ impl Engine {
                 let n = self.tail.min(BLOCK_FRAMES);
                 let silence = &mut self.block[..n * CHANNELS];
                 silence.fill(0.0);
+                self.sparkle.process(silence);
                 self.limiter.process(silence);
                 self.feed.push(&self.block[..n * CHANNELS]);
                 self.tail -= n;
@@ -1512,7 +1721,9 @@ impl Engine {
             self.release_hold();
 
             let plain = self.mixer.is_plain(BLOCK_FRAMES as u64);
-            self.limiter.set_passing(plain && self.equalizer.is_idle() && self.headroom.target() == 1.0);
+            self.limiter.set_passing(
+                plain && self.equalizer.is_idle() && self.sparkle.is_idle() && self.headroom.target() == 1.0,
+            );
             self.mark();
             // Rendering stops where one track hands over to the next, so
             // that the one after it is lined up before its transition is
@@ -1532,6 +1743,7 @@ impl Engine {
             }
             self.headroom.process(&mut self.block);
             self.equalizer.process(&mut self.block);
+            self.sparkle.process(&mut self.block);
             self.limiter.process(&mut self.block);
             // A limiter just started gives silence for the length of its
             // look-ahead before the audio. That is not passed on: it
@@ -1583,6 +1795,7 @@ impl Engine {
         self.rate = rate;
         self.equalizer = Equalizer::new(rate);
         self.equalizer.apply(&self.eq);
+        self.renew_sparkle();
         self.status.rate.store(u64::from(rate), Ordering::Release);
         let (feed, drain) =
             output::buffer(rate, self.options.output_buffer_secs, self.options.output_refill_secs, thread::current());
@@ -1595,6 +1808,7 @@ impl Engine {
             markers.clear();
         }
         self.feed = feed;
+        self.tell_fades();
         self.cut_fed = 0;
         self.drain = Arc::new(Mutex::new(drain));
         self.mixer = QueueMixer::new(rate);

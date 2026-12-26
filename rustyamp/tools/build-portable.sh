@@ -6,7 +6,9 @@
 #   tools/build-portable.sh            -> target-portable/<target>/release/librustyamp.so
 set -e
 cd "$(dirname "$0")/.."
+# Where the build output goes.
+TARGETS=${RUSTYAMP_TARGETS:-.}
 TARGET="${1:-x86_64-unknown-linux-gnu}"
-CARGO_TARGET_DIR=target-portable cargo zigbuild --release -p rustyamp-capi --target "$TARGET.2.31"
-OUT="target-portable/$TARGET/release/librustyamp.so"
+CARGO_TARGET_DIR=$TARGETS/target-portable cargo zigbuild --release -p rustyamp-capi --target "$TARGET.2.31"
+OUT="$TARGETS/target-portable/$TARGET/release/librustyamp.so"
 echo "$OUT: needs $(objdump -T "$OUT" | grep -oE 'GLIBC_2\.[0-9]+' | sort -t. -k2 -n -u | tail -1) or newer"
