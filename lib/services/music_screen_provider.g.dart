@@ -12,7 +12,7 @@ part of 'music_screen_provider.dart';
 // **************************************************************************
 
 String _$loadHomeSectionItemsHash() =>
-    r'bfd8dc946a0e9202acee43eef0f96d8f03d42cd8';
+    r'08f5e63e62fcbfe77318e776d22616414074686a';
 
 /// Copied from Dart SDK
 class _SystemHash {
@@ -202,7 +202,7 @@ class _LoadHomeSectionItemsProviderElement
 }
 
 String _$musicScreenItemCountHash() =>
-    r'c49c43e47599e8b6f4f7bc6280fa844767f0eee8';
+    r'339498b1449d49d06fe6f4f90306c39d2d91916a';
 
 /// Total item count for [request], ignoring pagination. CarPlay uses this to
 /// decide whether a view needs the letter picker.
@@ -341,6 +341,151 @@ class _MusicScreenItemCountProviderElement
   @override
   MusicScreenPlayable<FinampPlayableDto> get request =>
       (origin as MusicScreenItemCountProvider).request;
+}
+
+String _$offlineSectionItemsHash() =>
+    r'e7ec3824d24f9de3903894618a3cf97abb5c843f';
+
+/// The full (unpaginated) offline item list for [request], including in-memory letter filtering. The pages of a list and
+/// its count all come from here, so that it is put together and sorted once, and a random order is the same on each page.
+///
+/// Copied from [offlineSectionItems].
+@ProviderFor(offlineSectionItems)
+const offlineSectionItemsProvider = OfflineSectionItemsFamily();
+
+/// The full (unpaginated) offline item list for [request], including in-memory letter filtering. The pages of a list and
+/// its count all come from here, so that it is put together and sorted once, and a random order is the same on each page.
+///
+/// Copied from [offlineSectionItems].
+class OfflineSectionItemsFamily extends Family<AsyncValue<List<BaseItemDto>>> {
+  /// The full (unpaginated) offline item list for [request], including in-memory letter filtering. The pages of a list and
+  /// its count all come from here, so that it is put together and sorted once, and a random order is the same on each page.
+  ///
+  /// Copied from [offlineSectionItems].
+  const OfflineSectionItemsFamily();
+
+  /// The full (unpaginated) offline item list for [request], including in-memory letter filtering. The pages of a list and
+  /// its count all come from here, so that it is put together and sorted once, and a random order is the same on each page.
+  ///
+  /// Copied from [offlineSectionItems].
+  OfflineSectionItemsProvider call(
+    MusicScreenPlayable<FinampPlayableDto> request,
+  ) {
+    return OfflineSectionItemsProvider(request);
+  }
+
+  @override
+  OfflineSectionItemsProvider getProviderOverride(
+    covariant OfflineSectionItemsProvider provider,
+  ) {
+    return call(provider.request);
+  }
+
+  static const Iterable<ProviderOrFamily>? _dependencies = null;
+
+  @override
+  Iterable<ProviderOrFamily>? get dependencies => _dependencies;
+
+  static const Iterable<ProviderOrFamily>? _allTransitiveDependencies = null;
+
+  @override
+  Iterable<ProviderOrFamily>? get allTransitiveDependencies =>
+      _allTransitiveDependencies;
+
+  @override
+  String? get name => r'offlineSectionItemsProvider';
+}
+
+/// The full (unpaginated) offline item list for [request], including in-memory letter filtering. The pages of a list and
+/// its count all come from here, so that it is put together and sorted once, and a random order is the same on each page.
+///
+/// Copied from [offlineSectionItems].
+class OfflineSectionItemsProvider
+    extends AutoDisposeFutureProvider<List<BaseItemDto>> {
+  /// The full (unpaginated) offline item list for [request], including in-memory letter filtering. The pages of a list and
+  /// its count all come from here, so that it is put together and sorted once, and a random order is the same on each page.
+  ///
+  /// Copied from [offlineSectionItems].
+  OfflineSectionItemsProvider(MusicScreenPlayable<FinampPlayableDto> request)
+    : this._internal(
+        (ref) => offlineSectionItems(ref as OfflineSectionItemsRef, request),
+        from: offlineSectionItemsProvider,
+        name: r'offlineSectionItemsProvider',
+        debugGetCreateSourceHash: const bool.fromEnvironment('dart.vm.product')
+            ? null
+            : _$offlineSectionItemsHash,
+        dependencies: OfflineSectionItemsFamily._dependencies,
+        allTransitiveDependencies:
+            OfflineSectionItemsFamily._allTransitiveDependencies,
+        request: request,
+      );
+
+  OfflineSectionItemsProvider._internal(
+    super._createNotifier, {
+    required super.name,
+    required super.dependencies,
+    required super.allTransitiveDependencies,
+    required super.debugGetCreateSourceHash,
+    required super.from,
+    required this.request,
+  }) : super.internal();
+
+  final MusicScreenPlayable<FinampPlayableDto> request;
+
+  @override
+  Override overrideWith(
+    FutureOr<List<BaseItemDto>> Function(OfflineSectionItemsRef provider)
+    create,
+  ) {
+    return ProviderOverride(
+      origin: this,
+      override: OfflineSectionItemsProvider._internal(
+        (ref) => create(ref as OfflineSectionItemsRef),
+        from: from,
+        name: null,
+        dependencies: null,
+        allTransitiveDependencies: null,
+        debugGetCreateSourceHash: null,
+        request: request,
+      ),
+    );
+  }
+
+  @override
+  AutoDisposeFutureProviderElement<List<BaseItemDto>> createElement() {
+    return _OfflineSectionItemsProviderElement(this);
+  }
+
+  @override
+  bool operator ==(Object other) {
+    return other is OfflineSectionItemsProvider && other.request == request;
+  }
+
+  @override
+  int get hashCode {
+    var hash = _SystemHash.combine(0, runtimeType.hashCode);
+    hash = _SystemHash.combine(hash, request.hashCode);
+
+    return _SystemHash.finish(hash);
+  }
+}
+
+@Deprecated('Will be removed in 3.0. Use Ref instead')
+// ignore: unused_element
+mixin OfflineSectionItemsRef
+    on AutoDisposeFutureProviderRef<List<BaseItemDto>> {
+  /// The parameter `request` of this provider.
+  MusicScreenPlayable<FinampPlayableDto> get request;
+}
+
+class _OfflineSectionItemsProviderElement
+    extends AutoDisposeFutureProviderElement<List<BaseItemDto>>
+    with OfflineSectionItemsRef {
+  _OfflineSectionItemsProviderElement(super.provider);
+
+  @override
+  MusicScreenPlayable<FinampPlayableDto> get request =>
+      (origin as OfflineSectionItemsProvider).request;
 }
 
 String _$getJellyfinCollectionHash() =>
@@ -491,7 +636,7 @@ class _GetJellyfinCollectionProviderElement
       (origin as GetJellyfinCollectionProvider).sortConfig;
 }
 
-String _$pagedContentHash() => r'ab41a9ab4f335b48904fbe6e213ae4869cc09fba';
+String _$pagedContentHash() => r'c46e34fee424987f9f803e5d4e943b8b385f0757';
 
 abstract class _$PagedContent
     extends

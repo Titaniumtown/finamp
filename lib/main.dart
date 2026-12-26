@@ -3,7 +3,6 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:ui';
 
-import 'package:finamp/services/rustyamp/rustyamp_just_audio.dart';
 import 'package:finamp/services/server_line.dart';
 import 'package:finamp/services/app_visibility.dart';
 import 'package:app_links/app_links.dart';
@@ -504,10 +503,9 @@ Future<void> _setupPlaybackServices() async {
   if (Platform.isAndroid) {
     // RustyAmp's audio keeps the device awake as far as the system finds that necessary, and no further: with audio
     // offloading, the processor sleeps while the hardware plays.
-    final usesRustyAmp = RustyAmpJustAudio.isAvailable && FinampSettingsHelper.finampSettings.useRustyAmp;
     await const MethodChannel(
       "com.unicornsonlsd.finamp/wake_lock",
-    ).invokeMethod<void>("setHoldsWakeLock", !usesRustyAmp);
+    ).invokeMethod<void>("setHoldsWakeLock", !ServerLine.playsWithRustyAmp);
   }
 
   final audioHandler = await AudioService.init(

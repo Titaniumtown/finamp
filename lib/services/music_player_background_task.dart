@@ -401,8 +401,7 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
     }
 
     final rustyAmpAvailable = RustyAmpJustAudio.isAvailable;
-    if (rustyAmpAvailable &&
-        (FinampSettingsHelper.finampSettings.useRustyAmp || Platform.environment.containsKey("RUSTYAMP_OUTPUT"))) {
+    if (ServerLine.playsWithRustyAmp) {
       useRustyAmp();
     } else if (Platform.isWindows || Platform.isLinux) {
       _audioServiceBackgroundTaskLogger.info("Initializing media-kit for Windows/Linux");

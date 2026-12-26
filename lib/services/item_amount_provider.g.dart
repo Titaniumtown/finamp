@@ -11,7 +11,7 @@ part of 'item_amount_provider.dart';
 // RiverpodGenerator
 // **************************************************************************
 
-String _$itemAmountHash() => r'dc7cf5e3031f9787dd2f6f99445a5c1aa1fe1fe3';
+String _$itemAmountHash() => r'd8a670b3857443862301410c4817368732142c9e';
 
 /// Copied from Dart SDK
 class _SystemHash {

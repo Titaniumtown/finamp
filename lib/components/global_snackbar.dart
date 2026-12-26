@@ -181,6 +181,8 @@ class GlobalSnackbar {
     }
 
     _logger.warning("Displaying error: $event", event);
+    // What the server said is in there.
+    if (event is ChopperHttpException) event = event.response;
     String errorText;
     if (event is Response) {
       if (event.statusCode == 401) {

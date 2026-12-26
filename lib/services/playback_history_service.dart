@@ -49,11 +49,23 @@ class PlaybackHistoryService {
   final int _maxQueueLengthToReport = 100;
 
   PlaybackHistoryService() {
+    // The settings that have to do with what the server is told, and how often
+    (bool, bool, bool, int) concerned() {
+      final settings = FinampSettingsHelper.finampSettings;
+      return (
+        settings.isOffline,
+        settings.enablePlayon,
+        settings.reportQueueToServer,
+        settings.periodicPlaybackSessionUpdateFrequencySeconds,
+      );
+    }
+
+    var before = concerned();
     FinampSettingsHelper.finampSettingsListener.addListener(() {
-      final isOffline = FinampSettingsHelper.finampSettings.isOffline;
-      if (!isOffline) {
-        _updatePlaybackInfo();
-      }
+      final now = concerned();
+      if (now == before) return;
+      before = now;
+      _updatePlaybackInfo();
     });
 
     bool throttleRemoteSessionReporting = false;
@@ -661,7 +673,7 @@ class PlaybackHistoryService {
         (FinampSettingsHelper.finampSettings.enablePlayon || FinampSettingsHelper.finampSettings.reportQueueToServer)) {
       final queue = _queueService
           .peekQueue(next: _maxQueueLengthToReport)
-          .map((e) => jellyfin_models.QueueItem(id: e.baseItem.id.raw, playlistItemId: e.type.name))
+          .map((e) => jellyfin_models.QueueItem(id: e.baseItemId.raw, playlistItemId: e.type.name))
           .toList();
       return queue;
     } else {

@@ -25,6 +25,7 @@ import 'package:finamp/services/music_player_background_task.dart';
 import 'package:finamp/services/playback_history_service.dart';
 import 'package:finamp/services/radio_service_helper.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter/foundation.dart';
 import 'package:get_it/get_it.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
 import 'package:just_audio/just_audio.dart';
@@ -108,6 +109,7 @@ class QueueService {
 
   Timer? _queueCare;
   Timer? _saveSoon;
+  PlaybackState? _previousPlaybackState;
 
   /// Looks after the queue every ten seconds while the app can be seen. Out of sight a track change, a pause and a jump
   /// each do so by themselves, and it is only for a long recording that the clock does as well: every timer wakes the
@@ -115,6 +117,8 @@ class QueueService {
   void _paceQueueCare() {
     _queueCare?.cancel();
     final visible = AppVisibility.instance.value;
+    // Nothing changes while paused out of sight.
+    if (!visible && _audioHandler.paused) return;
     _queueCare = Timer.periodic(visible ? const Duration(seconds: 10) : const Duration(minutes: 10), (_) {
       if (!visible && !_audioHandler.paused) _saveUpdateImmediate = true;
       _lookAfterQueue();
@@ -164,14 +168,21 @@ class QueueService {
       final previousIndex = _currentQueueIndex;
       _currentQueueIndex = event.queueIndex ?? 0;
 
+      final previous = _previousPlaybackState;
+      _previousPlaybackState = event;
+      final startedOrStopped = previous?.playing != event.playing;
+      if (startedOrStopped && !AppVisibility.instance.value) _paceQueueCare();
+
       // Ignore playback events if queue is empty.
       if (_audioHandler.audioSources.isNotEmpty && (previousIndex != _currentQueueIndex || _currentTrack == null)) {
         _queueServiceLogger.finer("Play queue index changed, new index: $_currentQueueIndex");
         _buildQueueFromNativePlayerQueue();
       } else {
         _saveUpdateImmediate = true;
-        // Nothing looks for this by itself while the app is out of sight.
-        if (!AppVisibility.instance.value) {
+        // Nothing looks for this by itself while the app is out of sight. There it is saved for a pause or a jump, not
+        // for the events that follow every track change, which has been saved already.
+        final jumped = previous == null || (event.position - previous.position).inMilliseconds.abs() > 1500;
+        if (!AppVisibility.instance.value && (startedOrStopped || jumped)) {
           _saveSoon ??= Timer(const Duration(seconds: 3), () {
             _saveSoon = null;
             _lookAfterQueue();
@@ -376,7 +387,10 @@ class QueueService {
       _logQueues(message: "(current)");
     }
 
-    if (FinampSettingsHelper.finampSettings.reportQueueToServer || FinampSettingsHelper.finampSettings.enablePlayon) {
+    // The report that a track has started has the queue in it already.
+    final startIsReported = !_audioHandler.paused && _currentTrack != null && _currentTrack!.id != previousTrackId;
+    if (!startIsReported &&
+        (FinampSettingsHelper.finampSettings.reportQueueToServer || FinampSettingsHelper.finampSettings.enablePlayon)) {
       unawaited(playbackHistoryService.reportQueueStatus());
     }
   }
@@ -1284,6 +1298,28 @@ class QueueService {
     _buildQueueFromNativePlayerQueue();
   }
 
+  /// Removes the tracks at [indices] of the player's own list, whatever their order, in as few steps as possible.
+  Future<void> _removeActualIndices(Iterable<int> indices) async {
+    for (final (start, end) in rangesFromBack(indices)) {
+      await _audioHandler.removeFinampQueueItemRange(start, end);
+    }
+  }
+
+  /// The runs of neighbouring numbers in [indices], as start and exclusive end. The last comes first, so that removing
+  /// one does not shift those still to be removed.
+  @visibleForTesting
+  static List<(int, int)> rangesFromBack(Iterable<int> indices) {
+    final ranges = <(int, int)>[];
+    for (final index in indices.toSet().sorted((a, b) => b.compareTo(a))) {
+      if (ranges.lastOrNull case (final start, final end) when start == index + 1) {
+        ranges.last = (index, end);
+      } else {
+        ranges.add((index, index + 1));
+      }
+    }
+    return ranges;
+  }
+
   /// This function removes all upcoming radio tracks.
   /// Callers should set up correct radio state synchronously before calling this,
   /// so that we will be ready for the radio to restart as soon as this function releases its lock.
@@ -1307,19 +1343,7 @@ class QueueService {
         int adjustedQueueIndex = getActualIndexByLinearIndex(_currentQueueIndex + _queueNextUp.length + index + 1);
         adjustedIndicesToRemove.add(adjustedQueueIndex);
       }
-      int currentRangeEnd = adjustedIndicesToRemove.last;
-      int currentRangeStart = currentRangeEnd;
-      // remove from the back to avoid index shifting
-      for (final adjustedIndex in adjustedIndicesToRemove.reversed.skip(1)) {
-        if (adjustedIndex == currentRangeStart - 1 && adjustedIndex != adjustedIndicesToRemove.first) {
-          currentRangeStart = adjustedIndex;
-        } else {
-          // remove in batches to improve performance
-          await _audioHandler.removeFinampQueueItemRange(adjustedIndex, currentRangeEnd + 1);
-          currentRangeStart = adjustedIndex;
-          currentRangeEnd = adjustedIndex;
-        }
-      }
+      await _removeActualIndices(adjustedIndicesToRemove);
       _buildQueueFromNativePlayerQueue();
     });
   }
@@ -1338,27 +1362,9 @@ class QueueService {
 
     await addToQueue(slice);
 
-    final adjustedIndicesToRemove = List.generate(
-      upcomingCount,
-      (index) => getActualIndexByLinearIndex(_currentQueueIndex + index + 1),
-    )..sort();
-
-    if (upcomingCount > 0) {
-      int currentRangeEnd = adjustedIndicesToRemove.last;
-      int currentRangeStart = currentRangeEnd;
-      // remove from the back to avoid index shifting
-      for (final adjustedIndex in adjustedIndicesToRemove.reversed.skip(1)) {
-        if (adjustedIndex == currentRangeStart - 1) {
-          currentRangeStart = adjustedIndex;
-        } else {
-          // remove in batches to improve performance
-          await _audioHandler.removeFinampQueueItemRange(currentRangeStart, currentRangeEnd + 1);
-          currentRangeStart = adjustedIndex;
-          currentRangeEnd = adjustedIndex;
-        }
-      }
-      await _audioHandler.removeFinampQueueItemRange(currentRangeStart, currentRangeEnd + 1);
-    }
+    await _removeActualIndices(
+      List.generate(upcomingCount, (index) => getActualIndexByLinearIndex(_currentQueueIndex + index + 1)),
+    );
 
     _buildQueueFromNativePlayerQueue();
 
@@ -1618,20 +1624,10 @@ class QueueService {
   }
 
   void _logQueues({String message = ""}) {
-    // generate string for `_queue`
-    String queueString = "";
-    for (FinampQueueItem queueItem in _queuePreviousTracks) {
-      queueString += "${queueItem.item.title}, ";
-    }
-    queueString += "[[${_currentTrack?.item.title}]], ";
-    queueString += "{";
-    for (FinampQueueItem queueItem in _queueNextUp) {
-      queueString += "${queueItem.item.title}, ";
-    }
-    queueString += "} ";
-    for (FinampQueueItem queueItem in _queue) {
-      queueString += "${queueItem.item.title}, ";
-    }
+    if (!_queueServiceLogger.isLoggable(Level.FINER)) return;
+    String titles(Iterable<FinampQueueItem> items) => items.map((e) => "${e.item.title}, ").join();
+    final queueString =
+        "${titles(_queuePreviousTracks)}[[${_currentTrack?.item.title}]], {${titles(_queueNextUp)}} ${titles(_queue)}";
 
     // generate string for `_queueAudioSource`
     // String queueAudioSourceString = "";

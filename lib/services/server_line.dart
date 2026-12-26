@@ -27,11 +27,13 @@ abstract final class ServerLine {
 
   static final Map<String, void Function(Map<String, dynamic>)> _listeners = {};
 
-  /// Whether the engine is what plays, or will be. A client certificate is something it has no way to present.
-  static bool get _wanted =>
+  /// Whether RustyAmp is what plays, or will be.
+  static bool get playsWithRustyAmp =>
       RustyAmpJustAudio.isAvailable &&
-      (FinampSettingsHelper.finampSettings.useRustyAmp || Platform.environment.containsKey("RUSTYAMP_OUTPUT")) &&
-      FinampSettingsHelper.finampSettings.clientCertificate == null;
+      (FinampSettingsHelper.finampSettings.useRustyAmp || Platform.environment.containsKey("RUSTYAMP_OUTPUT"));
+
+  /// Whether requests go through it as well. A client certificate is something it has no way to present.
+  static bool get _wanted => playsWithRustyAmp && FinampSettingsHelper.finampSettings.clientCertificate == null;
 
   /// Opens the line, before anything is asked of the server.
   static Future<void> start() async {

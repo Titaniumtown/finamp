@@ -112,6 +112,9 @@ class IsarPersistentStorage implements PersistentStorage {
   }
 }
 
+/// Whether the server answered that there is no such thing, as opposed to not answering.
+bool _isNotFound(Object error) => error is ChopperHttpException && error.response.statusCode == 404;
+
 class MissingServerItemException implements Exception {
   MissingServerItemException(this.item);
 
@@ -731,6 +734,7 @@ class DownloadsSyncService {
       _activeSyncs.clear();
       _metadataCache = {};
       _childCache = {};
+      _viewChildIds = {};
       _callbacksComplete = Completer();
       _missingItemExceptions = 0;
       unawaited(_advanceQueue());
@@ -1262,6 +1266,9 @@ class DownloadsSyncService {
   Map<BaseItemId, Future<DownloadStub?>> _metadataCache = {};
   Map<String, Future<List<String>>> _childCache = {};
 
+  // What is in each library, for the same time
+  Map<BaseItemId, Set<BaseItemId>> _viewChildIds = {};
+
   /// Get ordered child items for the given collection DownloadStub.  Tries local
   /// cache, then requests data from jellyfin.  Used within [_syncDownload].
   Future<List<DownloadStub>> _getCollectionChildren(DownloadStub parent) async {
@@ -1350,9 +1357,12 @@ class DownloadsSyncService {
       }
       return childStubs;
     } catch (e) {
-      if (e is Response && e.statusCode == 404) {
+      if (_isNotFound(e)) {
         _syncLogger.warning("Got 404 while fetching children of ${parent.name}.");
-        throw MissingServerItemException(parent);
+        final missing = MissingServerItemException(parent);
+        unawaited(_childCache.remove(item.id.raw));
+        itemFetch.completeError(missing);
+        throw missing;
       } else {
         // Retries should try connecting again instead of re-using error
         unawaited(_childCache.remove(item.id.raw));
@@ -1461,7 +1471,7 @@ class DownloadsSyncService {
       }
       return stubList;
     } catch (e) {
-      if (e is Response && e.statusCode == 404) {
+      if (_isNotFound(e)) {
         _syncLogger.warning("Got 404 while fetching children of ${parent.name}.");
         throw MissingServerItemException(parent);
       } else {
@@ -1477,9 +1487,12 @@ class DownloadsSyncService {
   Future<BaseItemId?> _getAlbumViewID(BaseItemId albumId) async {
     final userHelper = GetIt.instance<FinampUserHelper>();
     for (var view in (userHelper.currentUser?.views.values ?? <BaseItemDto>[])) {
-      var children = await _getCollectionChildren(DownloadStub.fromItem(type: DownloadItemType.collection, item: view));
-      // Iterable.nonNulls does not seem to work here, I don't know why.
-      var childIds = children.map<BaseItemId?>((e) => e.baseItem?.id).where((id) => id != null).toList();
+      final childIds = _viewChildIds[view.id] ??= {
+        for (final child in await _getCollectionChildren(
+          DownloadStub.fromItem(type: DownloadItemType.collection, item: view),
+        ))
+          if (child.baseItem case final item?) item.id,
+      };
       if (childIds.contains(albumId)) {
         return view.id;
       }
@@ -1639,7 +1652,7 @@ class DownloadsSyncService {
       } catch (e) {
         _syncLogger.warning("Failed to fetch lyrics for ${item.name}.");
         //!!! don't fail download if local metadata is outdated and server has no lyrics
-        if (e is Response && e.statusCode == 404) {
+        if (_isNotFound(e)) {
           _syncLogger.finer("No lyrics for ${item.name}");
         } else {
           _syncLogger.warning("Failed to fetch lyrics for ${item.name}.");

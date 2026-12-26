@@ -6,6 +6,10 @@ import 'package:logging/logging.dart';
 import 'case_insensitive_pattern.dart';
 import 'finamp_user_helper.dart';
 
+final _hostAndPort = RegExp(r"(host: )([^,]+)(, port: )(\d+)", caseSensitive: false);
+final _failedLookup = RegExp(r"(Failed host lookup: ')([^']+)(')", caseSensitive: false);
+final _addressAndPort = RegExp(r"(address = )([^,]+)(, port = )(\d+)", caseSensitive: false);
+
 extension CensoredMessage on LogRecord {
   /// The uncensored log string to be shown to the user
   String get logString =>
@@ -77,18 +81,12 @@ extension CensoredMessage on LogRecord {
       }
 
       // Replace the host and port values in network errors
-      workingLogString = workingLogString.replaceAllMapped(
-        RegExp(r"(host: )([^,]+)(, port: )(\d+)", caseSensitive: false),
-        (match) => "${match[1]}HOST${match[3]}PORT",
-      );
+      workingLogString = workingLogString.replaceAllMapped(_hostAndPort, (match) => "${match[1]}HOST${match[3]}PORT");
+
+      workingLogString = workingLogString.replaceAllMapped(_failedLookup, (match) => "${match[1]}HOST${match[3]}");
 
       workingLogString = workingLogString.replaceAllMapped(
-        RegExp(r"(Failed host lookup: ')([^']+)(')", caseSensitive: false),
-        (match) => "${match[1]}HOST${match[3]}",
-      );
-
-      workingLogString = workingLogString.replaceAllMapped(
-        RegExp(r"(address = )([^,]+)(, port = )(\d+)", caseSensitive: false),
+        _addressAndPort,
         (match) => "${match[1]}HOST${match[3]}PORT",
       );
     }

@@ -443,51 +443,6 @@ class JellyfinApiHelper {
             nameLessThan: nameLessThan,
           );
         }
-      } else if (parentItem?.type == "MusicArtist") {
-        // For getting the children of artists, we need to use
-        // artistIDs or albumArtistIds instead of parentId
-        // also, in order to only get the items from within one library
-        // we have to use a separated libraryFilter,
-        if (artistType == ArtistType.albumArtist || artistType == null) {
-          // Albums of Album Artists
-          response = await api.getItems(
-            userId: currentUserId,
-            parentId: libraryFilter,
-            albumArtistIds: parentItem?.id.raw,
-            includeItemTypes: includeItemTypes,
-            recursive: recursive,
-            sortBy: sortBy,
-            sortOrder: sortOrder,
-            searchTerm: searchTerm,
-            filters: filters,
-            albumIds: albumIds?.join(","),
-            genreIds: genreFilter?.raw,
-            startIndex: startIndex,
-            limit: limit,
-            fields: fields,
-            isFavorite: isFavorite,
-          );
-        } else {
-          //artistType == ArtistType.artist
-          // Performing Artists
-          response = await api.getItems(
-            userId: currentUserId,
-            parentId: libraryFilter,
-            artistIds: parentItem?.id.raw,
-            includeItemTypes: includeItemTypes,
-            recursive: recursive,
-            sortBy: sortBy,
-            sortOrder: sortOrder,
-            searchTerm: searchTerm,
-            filters: filters,
-            albumIds: albumIds?.join(","),
-            genreIds: genreFilter?.raw,
-            startIndex: startIndex,
-            limit: limit,
-            fields: fields,
-            isFavorite: isFavorite,
-          );
-        }
       } else if (includeItemTypes == "MusicGenre") {
         response = await api.getGenres(
           parentId: parentItem?.id,
@@ -502,29 +457,18 @@ class JellyfinApiHelper {
           nameStartsWith: nameStartsWith,
           nameLessThan: nameLessThan,
         );
-      } else if (parentItem?.type == "MusicGenre") {
-        response = await api.getItems(
-          parentId: libraryFilter,
-          userId: currentUserId,
-          albumIds: albumIds?.join(","),
-          genreIds: parentItem?.id.raw,
-          includeItemTypes: includeItemTypes,
-          recursive: recursive,
-          sortBy: sortBy,
-          sortOrder: sortOrder,
-          searchTerm: searchTerm,
-          filters: filters,
-          startIndex: startIndex,
-          limit: limit,
-          fields: fields,
-          isFavorite: isFavorite,
-        );
       } else {
-        // This will be run when getting albums, tracks in albums, and stuff like
-        // that.
+        // This will be run when getting albums, tracks in albums, and stuff like that.
+        // The children of artists and genres are not found by parentId but by ids of their own. What is given as
+        // parentId then is the library they are to come from.
+        final ofArtist = parentItem?.type == "MusicArtist";
+        final ofGenre = parentItem?.type == "MusicGenre";
+        final byAlbumArtist = artistType == ArtistType.albumArtist || artistType == null;
         response = await api.getItems(
           userId: currentUserId,
-          parentId: parentItem?.id,
+          parentId: ofArtist || ofGenre ? libraryFilter : parentItem?.id,
+          albumArtistIds: ofArtist && byAlbumArtist ? parentItem?.id.raw : null,
+          artistIds: ofArtist && !byAlbumArtist ? parentItem?.id.raw : null,
           includeItemTypes: includeItemTypes,
           recursive: recursive,
           sortBy: sortBy,
@@ -532,7 +476,7 @@ class JellyfinApiHelper {
           searchTerm: searchTerm,
           filters: filters,
           albumIds: albumIds?.join(","),
-          genreIds: genreFilter?.raw,
+          genreIds: ofGenre ? parentItem?.id.raw : genreFilter?.raw,
           startIndex: startIndex,
           limit: limit,
           ids: itemIds?.join(","),

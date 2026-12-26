@@ -1379,12 +1379,11 @@ class DownloadsService {
     }
     var stub = DownloadStub.fromItem(type: DownloadItemType.collection, item: item);
 
-    var id = DownloadStub.getHash(item.id.raw, DownloadItemType.collection);
-    var query = _isar.downloadItems
-        .where()
-        .typeEqualTo(DownloadItemType.track)
+    var canonItem = _isar.downloadItems.getSync(stub.isarId);
+    if (canonItem == null) return [];
+    var query = canonItem.info
         .filter()
-        .infoFor((q) => q.isarIdEqualTo(id))
+        .typeEqualTo(DownloadItemType.track)
         .optional(
           playable,
           (q) => q.group(
@@ -1401,14 +1400,13 @@ class DownloadsService {
           ),
         );
 
-    var canonItem = _isar.downloadItems.getSync(stub.isarId);
-    if (canonItem?.orderedChildren == null) {
+    if (canonItem.orderedChildren == null) {
       var items = await query.sortByParentIndexNumber().thenByBaseIndexNumber().thenByName().findAll();
       return items.map((e) => e.baseItem).nonNulls.toList();
     } else {
       List<DownloadItem> playlist = await query.findAll();
       Map<int, DownloadItem> childMap = Map.fromIterable(playlist, key: (e) => (e as DownloadItem).isarId);
-      return canonItem!.orderedChildren!.map((e) => childMap[e]?.baseItem).nonNulls.toList();
+      return canonItem.orderedChildren!.map((e) => childMap[e]?.baseItem).nonNulls.toList();
     }
   }
 
@@ -1672,7 +1670,7 @@ class DownloadsService {
 
   List<int>? _getFavoriteIds() {
     var stub = DownloadStub.fromFinampCollection(FinampCollection(type: FinampCollectionType.favorites));
-    return _isar.downloadItems.getSync(stub.isarId)?.orderedChildren ?? [];
+    return _isar.downloadItems.getSync(stub.isarId)?.orderedChildren;
   }
 
   /// Get a downloadItem with verified files by id.
