@@ -1843,6 +1843,7 @@ dependencies = [
  "futures-util",
  "libc",
  "ndk",
+ "ndk-sys",
  "opusic-sys",
  "pipewire",
  "realfft",

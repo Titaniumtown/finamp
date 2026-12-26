@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use crate::ahead::{AheadOptions, AheadProbe, DecodeAhead};
 use crate::cache::TrackAnalysis;
 use crate::decode::{ByteSource, FileSource, TrackDecoder};
+use crate::Held as _;
 use crate::dsp::{EqSettings, Equalizer, Limiter, SmoothGain};
 use crate::sparkle::{Sparkle, SparkleSettings};
 use crate::error::{Error, ErrorKind};
@@ -362,14 +363,38 @@ impl Command {
             | Command::Fade(..)
             | Command::Volume
             | Command::Shutdown => true,
-            // Heard seconds later, unless somebody is trying them out.
-            Command::SetEqualizer(_)
-            | Command::SetSparkle(_)
-            | Command::SetLimiter(_)
-            | Command::SetHeadroom(_)
-            | Command::SetLeveling(_) => in_sight,
-            _ => false,
+            // Heard seconds later, unless somebody is trying them out, or
+            // the hardware lets go of what it has without stopping.
+            _ => in_sight && self.is_setting(),
         }
+    }
+
+    /// Whether it changes how the audio sounds from here on, which is
+    /// worked into it before it waits to be played.
+    fn is_setting(&self) -> bool {
+        matches!(
+            self,
+            Command::SetEqualizer(_)
+                | Command::SetSparkle(_)
+                | Command::SetLimiter(_)
+                | Command::SetHeadroom(_)
+                | Command::SetLeveling(_)
+        )
+    }
+
+    /// Whether playback goes on after it, so that audio handed over ahead
+    /// only has to be replaced.
+    fn plays_on(&self) -> bool {
+        self.is_setting()
+            || matches!(
+                self,
+                Command::SetQueue { .. }
+                    | Command::Seek(_)
+                    | Command::Next
+                    | Command::Jump(_)
+                    | Command::SetSpeed(..)
+                    | Command::Volume
+            )
     }
 }
 
@@ -826,6 +851,8 @@ struct Engine {
     starting: bool,
     /// Frames fed when playback last jumped; what was fed before is dropped.
     cut_fed: u64,
+    /// The output frame up to which tracks were faded or mixed.
+    mixed_until: u64,
     /// The output is gone and has been reported so.
     output_lost: bool,
     /// Frames of silence a fresh limiter still has to give before audio.
@@ -915,6 +942,7 @@ impl Engine {
             paused: false,
             starting: true,
             cut_fed: 0,
+            mixed_until: 0,
             output_lost: false,
             lead: 0,
             tail: 0,
@@ -1363,9 +1391,12 @@ impl Engine {
     }
 
     fn apply(&mut self, command: Command) -> bool {
-        if command.is_heard_now(self.power.in_sight) {
+        let was_ahead = self.far_ahead;
+        let taken_back = self.take_back_for(&command);
+        if !taken_back && command.is_heard_now(self.power.in_sight) {
             self.come_back(matches!(command, Command::Pause));
         }
+        let again = command.is_setting() && was_ahead && (taken_back || !self.far_ahead);
         // Whether the next track is to wait for a change of rate is
         // worked out again with what the command leaves.
         self.switch_after = None;
@@ -1633,8 +1664,15 @@ impl Engine {
                     self.come_back(false);
                 }
             }
-            Command::Volume => {}
+            // One change is as good as several.
+            Command::Volume => self.status.commands.held().retain(|c| !matches!(c, Command::Volume)),
             Command::Shutdown => return false,
+        }
+        if again {
+            self.render_again();
+        }
+        if taken_back {
+            self.output.go_on();
         }
         if self.idle {
             self.feed.set_finished(true);
@@ -1651,7 +1689,11 @@ impl Engine {
     /// jump that the output has not carried out yet counts as gone.
     fn heard(&self) -> Option<(usize, u64, u64)> {
         let shared = self.feed.shared();
-        let taken = shared.taken_frames().saturating_sub(shared.latency_frames()).max(self.cut_fed);
+        self.at(shared.taken_frames().saturating_sub(shared.latency_frames()).max(self.cut_fed))
+    }
+
+    /// The same for when the output's frame `taken` is heard.
+    fn at(&self, taken: u64) -> Option<(usize, u64, u64)> {
         let fed = self.feed.fed_frames() + self.limiter_holds();
         let ahead = fed.saturating_sub(taken);
         let markers = self.status.markers.lock().ok()?;
@@ -1891,6 +1933,9 @@ impl Engine {
             let skip = self.lead.min(BLOCK_FRAMES);
             self.lead -= skip;
             self.feed.push(&self.block[skip * CHANNELS..]);
+            if !plain {
+                self.mixed_until = self.feed.fed_frames() + self.limiter_holds();
+            }
             self.partial = 0;
             if self.starting {
                 self.starting = false;
@@ -1983,7 +2028,7 @@ impl Engine {
         }
         self.feed = feed;
         self.tell_fades();
-        self.cut_fed = 0;
+        (self.cut_fed, self.mixed_until) = (0, 0);
         self.drain = Arc::new(Mutex::new(drain));
         self.mixer = QueueMixer::new(rate);
         self.current = None;
@@ -2120,6 +2165,38 @@ impl Engine {
                 let started = self.output.start(self.drain.clone());
                 self.settle(started, self.rate);
             }
+        }
+    }
+
+    /// Out of sight, takes back what was handed over ahead so that the
+    /// command is heard at once, and stays ahead. In sight, where more
+    /// commands are likely to follow, it is better to come back.
+    fn take_back_for(&mut self, command: &Command) -> bool {
+        self.far_ahead
+            && !(self.power.in_sight || self.paused || self.idle || self.starting)
+            && self.held_since.is_none()
+            && command.plays_on()
+            && self.output.take_back()
+    }
+
+    /// After audio handed over ahead was given back: makes it anew from
+    /// there, with the settings as they are now. Not where one track goes
+    /// over into the next, which would not come out the same; there the
+    /// settings are heard when the listener gets to what is rendered now.
+    fn render_again(&mut self) {
+        let from = self.feed.shared().taken_frames();
+        if self.idle || self.starting || from < self.mixed_until || from < self.cut_fed {
+            return;
+        }
+        let Some((index, frame, _)) = self.at(from) else { return };
+        if self.shown_index() != Some(index) {
+            self.play(index, frame);
+            return;
+        }
+        // The old audio fades out over the first few frames.
+        let fade = self.drain.held().fade_frames() as u64;
+        if self.mixer.seek_current(frame + fade) {
+            self.cut();
         }
     }
 

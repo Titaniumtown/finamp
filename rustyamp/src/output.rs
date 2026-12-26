@@ -113,6 +113,17 @@ pub struct Drain {
     quiet_for: usize,
 }
 
+/// How far a [`Drain`] had got, in samples, and how loud it was there.
+#[derive(Clone, Copy)]
+pub(crate) struct Point {
+    taken: u64,
+    level: u32,
+    drying: bool,
+    volume: f32,
+    pause_at: Option<f32>,
+    fade_at: f32,
+}
+
 /// The last samples taken, the oldest overwritten first.
 #[derive(Default)]
 struct Past {
@@ -427,6 +438,12 @@ impl Drain {
         self.ready() / CHANNELS
     }
 
+    /// Frames waiting that a jump has done away with: they are dropped when
+    /// audio is next taken.
+    pub(crate) fn to_be_dropped(&self) -> usize {
+        (self.shared.flush_boundary.load(Ordering::Acquire).saturating_sub(self.taken) / CHANNELS as u64) as usize
+    }
+
     /// Frames taken so far, played or dropped.
     pub fn taken_frames(&self) -> u64 {
         self.taken / CHANNELS as u64
@@ -457,6 +474,36 @@ impl Drain {
         self.shared.taken.store(self.taken, Ordering::Release);
         self.shared.latency_frames.store(0, Ordering::Relaxed);
         self.shared.clocked.store(false, Ordering::Release);
+    }
+
+    /// Where it is now, for [`Drain::go_back_to`].
+    pub(crate) fn point(&self) -> Point {
+        Point {
+            taken: self.taken,
+            level: self.level,
+            drying: self.drying,
+            volume: self.volume,
+            pause_at: self.pause_at,
+            fade_at: self.fade_at,
+        }
+    }
+
+    /// Whether everything since `point` can be given back: it is still
+    /// kept, and none of it was dropped by a jump.
+    pub(crate) fn has_since(&self, point: &Point) -> bool {
+        let kept = (self.past.held - self.again) as u64;
+        !self.dropping && point.taken >= self.drop_until.min(self.taken) && self.taken - point.taken <= kept
+    }
+
+    /// Gives back everything since `point`, for an output that dropped it
+    /// and plays on without a break: what is taken next follows the audio
+    /// before that point as if nothing had come in between.
+    pub(crate) fn go_back_to(&mut self, point: &Point) {
+        self.again += (self.taken - point.taken) as usize;
+        self.taken = point.taken;
+        self.shared.taken.store(self.taken, Ordering::Release);
+        (self.level, self.drying) = (point.level, point.drying);
+        (self.volume, self.pause_at, self.fade_at) = (point.volume, point.pause_at, point.fade_at);
     }
 
     /// Says which frame is heard, and when that was, in place of a delay:
@@ -833,6 +880,18 @@ pub trait Output: Send {
     fn start_far_ahead(&mut self, _drain: SharedDrain) -> Result<(), String> {
         Err("this output does not play ahead".into())
     }
+
+    /// While playing far ahead: takes back what was handed over, all but
+    /// the next moment of it, and plays on without a break. What is taken
+    /// from the drain next is heard right after that moment; little or
+    /// nothing is taken before [`Output::go_on`]. False where that cannot
+    /// be done, and then nothing has changed.
+    fn take_back(&mut self) -> bool {
+        false
+    }
+
+    /// What was taken back is ready to be handed over anew.
+    fn go_on(&mut self) {}
 
     /// The rate the output would run at if asked for `wanted`, a track's
     /// own rate: that rate where it can be had, the output's own where

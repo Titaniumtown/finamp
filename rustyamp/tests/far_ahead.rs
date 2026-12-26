@@ -2,7 +2,8 @@
 //! nothing is lost or heard twice on the way in and out, and pausing and
 //! skipping stay immediate.
 
-use rustyamp::offload::{Offload, Track};
+use rustyamp::dsp::EqSettings;
+use rustyamp::offload::{Dropped, Offload, Track};
 use rustyamp::output::{Output, SharedDrain};
 use rustyamp::player::{Player, PlayerEvent, PlayerOptions, PowerUse, QueueItem};
 use rustyamp::source::PcmSource;
@@ -29,6 +30,9 @@ struct Room {
     begins_after: Mutex<Duration>,
     misleads: AtomicBool,
     stopped: Mutex<Option<Instant>>,
+    /// The hardware can drop audio from a frame on, and how often it did.
+    can_drop: AtomicBool,
+    dropped: AtomicUsize,
 }
 
 impl Room {
@@ -83,6 +87,23 @@ impl Track for Hardware {
         let new = state.1.is_some_and(|since| Instant::now().saturating_duration_since(since) < Duration::from_millis(150));
         let frames = if new && self.room.misleads.load(Ordering::Acquire) { state.0.len() / CHANNELS } else { Self::played(&state) };
         state.1.map(|_| frames as u64)
+    }
+    fn can_drop(&self) -> bool {
+        self.room.can_drop.load(Ordering::Acquire)
+    }
+    fn drop_from(&self, frame: u64) -> Dropped {
+        let mut state = self.state.lock().unwrap();
+        // As Android 17 does: a tenth of a second is played whatever comes.
+        let safe = Self::played(&state) + RATE as usize / 10 + 960;
+        if state.2 || safe > state.0.len() / CHANNELS || frame as usize * CHANNELS > state.0.len() {
+            return Dropped::No;
+        }
+        if (frame as usize) < safe {
+            return Dropped::NotBefore(safe as u64);
+        }
+        state.0.truncate(frame as usize * CHANNELS);
+        self.room.dropped.fetch_add(1, Ordering::AcqRel);
+        Dropped::Yes
     }
     fn halt(&self) {
         let mut state = self.state.lock().unwrap();
@@ -144,6 +165,14 @@ impl Output for Both {
     fn ready_far_ahead(&mut self) -> bool {
         self.room.opened.fetch_add(1, Ordering::AcqRel);
         !self.room.refuses.load(Ordering::Acquire)
+    }
+    fn take_back(&mut self) -> bool {
+        self.ahead.as_ref().is_some_and(Offload::take_back)
+    }
+    fn go_on(&mut self) {
+        if let Some(ahead) = &self.ahead {
+            ahead.go_on();
+        }
     }
     fn start_far_ahead(&mut self, drain: SharedDrain) -> Result<(), String> {
         let track = Hardware { room: self.room.clone(), holds: 4 * RATE as usize, state: Mutex::default() };
@@ -405,6 +434,123 @@ fn the_silence_it_goes_ahead_in_is_as_long_as_it_was() {
     println!("{lengths:?}");
     assert!((lengths[0] - 0.25).abs() < 0.06, "{lengths:?}");
     assert!((lengths[1] - 0.25).abs() < 0.03, "how long it takes is known by now: {lengths:?}");
+}
+
+/// Far ahead, on hardware that can drop audio from a frame on.
+fn setup_dropping(queue: Vec<QueueItem>) -> (Player, Arc<Room>) {
+    let (player, room) = setup();
+    room.can_drop.store(true, Ordering::Release);
+    player.set_queue(queue, 0, 0);
+    player.set_power(AWAY);
+    until("far ahead", || room.ahead.load(Ordering::Acquire));
+    // The hardware is full, and has four seconds.
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(player.stats().output.latency_frames > 3 * u64::from(RATE), "{:?}", player.stats());
+    (player, room)
+}
+
+/// Everything heard, once it is stopped.
+fn all_heard(player: &Player, room: &Room) -> Vec<f32> {
+    assert!(room.ahead.load(Ordering::Acquire), "it stayed ahead");
+    assert_eq!(player.stats().output.underrun_frames, 0);
+    player.pause();
+    until("silence", || !room.ahead.load(Ordering::Acquire));
+    let heard = room.heard.lock().unwrap().clone();
+    heard
+}
+
+/// The place in the track that each frame heard is from, whatever the
+/// volume: the two channels keep their proportion.
+fn places(audio: &[f32]) -> Vec<(u64, f32)> {
+    let place = |f: &[f32]| ((f[0] / f[1] * 0.5 - 0.1) * 8_388_608.0).round() as u64;
+    audio.chunks(CHANNELS).filter(|f| f[1].abs() > 0.05).map(|f| (place(f), f[1].abs() * 2.0)).collect()
+}
+
+/// That each place follows the one before, but for a few milliseconds
+/// `cuts` times, and where the music itself is silent.
+fn check_goes_on(places: &[(u64, f32)], cuts: usize) {
+    let mut found = 0;
+    for pair in places.windows(2) {
+        let step = pair[1].0 as i64 - pair[0].0 as i64;
+        // Quiet samples tell their place less exactly.
+        let silent = pair[0].0 % 60_000 >= 46_700 && step < 13_300;
+        if (step - 1).abs() > 60 && !silent {
+            assert!(step.abs() < 1_300, "from {} to {}", pair[0].0, pair[1].0);
+            found += 1;
+        }
+    }
+    assert!(found <= cuts, "{found} cuts");
+}
+
+#[test]
+fn a_change_of_volume_is_heard_at_once_and_it_stays_ahead() {
+    let (player, room) = setup_dropping(vec![track(1, 60, 1.0)]);
+    let at = player.position().expect("plays").frame;
+    player.set_volume(0.5);
+    until("the audio is taken back", || room.dropped.load(Ordering::Acquire) == 1);
+    std::thread::sleep(Duration::from_millis(900));
+    let places = places(&all_heard(&player, &room));
+    check_goes_on(&places, 0);
+    let first = places.iter().find(|(_, level)| *level < 0.55).expect("quieter").0;
+    assert!((at..at + 48_000).contains(&first), "asked for at {at}, heard at {first}");
+    // From one volume to the other without a step.
+    let largest = places.windows(2).map(|w| (w[1].1 - w[0].1).abs()).fold(0.0, f32::max);
+    println!("{} frames later, largest step {largest}", first - at);
+    assert!(largest < 0.12 || places.windows(2).all(|w| (w[1].1 - w[0].1).abs() < 0.12), "{largest}");
+}
+
+#[test]
+fn the_equalizer_is_heard_at_once_and_nothing_is_lost() {
+    let (player, room) = setup_dropping(vec![track(1, 60, 1.0)]);
+    let at = player.position().expect("plays").frame;
+    player.set_equalizer(EqSettings { enabled: true, preamp_db: -6.0, bands: Vec::new() });
+    until("the audio is taken back", || room.dropped.load(Ordering::Acquire) == 1);
+    std::thread::sleep(Duration::from_millis(1100));
+    let moved = player.position().expect("plays").frame - at;
+    assert!((45_000..85_000).contains(&moved), "the position goes on: {moved}");
+    let places = places(&all_heard(&player, &room));
+    check_goes_on(&places, 1);
+    let first = places.iter().find(|(_, level)| (level - 0.501).abs() < 0.005).expect("quieter").0;
+    println!("{} frames later", first as i64 - at as i64);
+    assert!((at..at + 48_000).contains(&first), "asked for at {at}, heard at {first}");
+}
+
+#[test]
+fn skips_and_seeks_are_heard_at_once_and_it_stays_ahead() {
+    let (player, room) = setup_dropping((1..=6).map(|id| track(id, 60, if id % 2 == 0 { -1.0 } else { 1.0 })).collect());
+    let heard_id = || player.position().map(|p| p.id);
+    let asked = Instant::now();
+    player.next();
+    until("the next track", || heard_id() == Some(2));
+    println!("skipped in {:?}", asked.elapsed());
+    std::thread::sleep(Duration::from_millis(700));
+    player.seek(480_000);
+    std::thread::sleep(Duration::from_millis(700));
+    let at = player.position().expect("plays").frame;
+    assert!((490_000..520_000).contains(&at), "at {at}");
+    // One right after the other: whatever cannot be taken back in time
+    // is dealt with as before.
+    player.next();
+    player.next();
+    player.set_volume(0.5);
+    until("the last one", || heard_id() == Some(4));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(room.dropped.load(Ordering::Acquire) >= 2);
+    player.pause();
+    until("silence", || !room.ahead.load(Ordering::Acquire));
+    let heard = room.heard.lock().unwrap().clone();
+    // The second track sounds within half a second of being asked for,
+    // and nothing of what was dropped comes back.
+    let signs: Vec<bool> = heard.chunks(CHANNELS).filter(|f| f[1].abs() > 0.1).map(|f| f[1] > 0.0).collect();
+    let turns = signs.windows(2).filter(|w| w[0] != w[1]).count();
+    assert!((1..=3).contains(&turns), "{turns} changes of track");
+    assert_eq!(player.stats().output.underrun_frames, 0);
+    // It begins at its very beginning, right after the one before.
+    let begins = heard.chunks(CHANNELS).position(|f| f[1] < 0.0).unwrap();
+    let gap = heard[..begins * CHANNELS].chunks(CHANNELS).rev().take_while(|f| f[1] == 0.0).count();
+    println!("a gap of {gap} frames");
+    assert!(frames(&heard[begins * CHANNELS..])[0] < 5, "{:?}", &frames(&heard[begins * CHANNELS..])[..3]);
+    assert!(gap < 13_300, "{gap}");
 }
 
 #[test]

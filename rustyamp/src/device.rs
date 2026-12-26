@@ -91,7 +91,7 @@ enum Playing {
     #[cfg(target_os = "android")]
     Android(#[allow(dead_code)] crate::aaudio::Mixed),
     #[cfg(target_os = "android")]
-    Ahead(#[allow(dead_code)] crate::offload::Offload),
+    Ahead(crate::offload::Offload),
 }
 
 /// A way to change what a [`DeviceOutput`] plays through while it plays.
@@ -148,6 +148,11 @@ enum Request {
     /// Open what audio can be handed ahead to, beside what plays.
     ReadyAhead(Option<u32>, Sender<bool>),
     StartAhead(SharedDrain, Sender<Result<(), String>>),
+    /// See [`Output::take_back`].
+    #[cfg(target_os = "android")]
+    TakeBack(Sender<bool>),
+    #[cfg(target_os = "android")]
+    GoOn,
     Quit,
 }
 
@@ -270,6 +275,16 @@ impl Output for DeviceOutput {
 
     fn start_far_ahead(&mut self, drain: SharedDrain) -> Result<(), String> {
         self.ask(|tx| Request::StartAhead(drain, tx))?
+    }
+
+    #[cfg(target_os = "android")]
+    fn take_back(&mut self) -> bool {
+        self.ask(Request::TakeBack).unwrap_or(false)
+    }
+
+    #[cfg(target_os = "android")]
+    fn go_on(&mut self) {
+        let _ = self.requests.send(Request::GoOn);
     }
 
     fn rate_if_asked(&mut self, wanted: Option<u32>) -> u32 {
@@ -725,6 +740,16 @@ fn device_thread(inbox: Receiver<Request>, trouble: Sender<(ErrorKind, String)>,
                 }
                 #[cfg(not(target_os = "android"))]
                 let _ = reply.send(Err("not on this system".into()));
+            }
+            #[cfg(target_os = "android")]
+            Request::TakeBack(reply) => {
+                let _ = reply.send(matches!(&stream, Some(Playing::Ahead(playing)) if playing.take_back()));
+            }
+            #[cfg(target_os = "android")]
+            Request::GoOn => {
+                if let Some(Playing::Ahead(playing)) = &stream {
+                    playing.go_on();
+                }
             }
             Request::Quit => break,
         }

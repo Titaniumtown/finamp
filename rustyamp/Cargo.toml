@@ -43,6 +43,8 @@ pipewire = { version = "0.10.1", optional = true }
 # Android: its audio interface, for the ways of playing that save power.
 [target.'cfg(target_os = "android")'.dependencies]
 ndk = { version = "0.9", optional = true, default-features = false, features = ["audio", "api-level-26"] }
+# What `ndk` leaves out: audio dropped from a frame on (Android 17).
+ndk-sys = { version = "0.6", optional = true, features = ["audio"] }
 
 [features]
 default = ["device", "net", "http3", "opus", "mp3", "aac", "alac", "vorbis", "matroska", "more-formats"]
@@ -76,7 +78,7 @@ more-formats = ["symphonia/aiff", "symphonia/caf", "symphonia/adpcm", "symphonia
 opus = ["dep:opusic-sys"]
 # Output to the system's audio device. Leave it out to
 # build the engine without an audio backend, for instance when cross-compiling.
-device = ["dep:cpal", "dep:pipewire", "dep:ndk"]
+device = ["dep:cpal", "dep:pipewire", "dep:ndk", "dep:ndk-sys"]
 # Development only: run a reference vocal network from an external parameter
 # file (never shipped). See src/sweeter/analyze/vocal_ref.rs.
 dev-reference-vocal = []

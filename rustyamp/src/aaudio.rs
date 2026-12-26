@@ -6,16 +6,19 @@
 //! [`crate::offload`]).
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use ndk_sys as sys;
 
 use ndk::audio::{
     AudioCallbackResult, AudioDirection, AudioError, AudioFormat, AudioPerformanceMode, AudioSharingMode, AudioStream,
     AudioStreamBuilder, Clockid,
 };
 
-use crate::offload::Track;
+use crate::offload::{Dropped, Track};
 use crate::output::{Delay, SharedDrain};
 use crate::{Held as _, CHANNELS};
 
@@ -60,14 +63,18 @@ fn tell(drain: &SharedDrain, trouble: &Trouble, error: impl std::fmt::Display) {
 /// How many frames are heard by now of those the stream was given.
 fn heard(stream: &AudioStream, rate: u32) -> Option<u64> {
     let stamp = stream.timestamp(Clockid::Monotonic).ok()?;
+    Some(by_now(stamp.frame_position, stamp.time_nanoseconds, rate, stream.frames_written()))
+}
+
+/// The frame heard now, when `position` was at `time`.
+fn by_now(position: i64, time: i64, rate: u32, written: i64) -> u64 {
     let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: a clock there always is, and a place for the time.
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
     #[allow(clippy::unnecessary_cast)] // Narrower on 32-bit systems.
-    let since = now.tv_sec as i64 * 1_000_000_000 + now.tv_nsec as i64 - stamp.time_nanoseconds;
+    let since = now.tv_sec as i64 * 1_000_000_000 + now.tv_nsec as i64 - time;
     let moved = (since as i128 * i128::from(rate) / 1_000_000_000) as i64;
-    let written = stream.frames_written();
-    Some(stamp.frame_position.saturating_add(moved).clamp(0, written.max(0)) as u64)
+    position.saturating_add(moved).clamp(0, written.max(0)) as u64
 }
 
 /// Android's version, as its API level.
@@ -185,10 +192,63 @@ impl Drop for Mixed {
     }
 }
 
-/// A stream that takes finished audio seconds ahead.
+/// What Android 17 added: whether audio a stream was given can be dropped
+/// from some frame on while it plays, and the function that does it.
+/// Looked up while running, as older systems do not have them.
+#[derive(Clone, Copy)]
+struct FlushFrom {
+    support: unsafe extern "C" fn(*const sys::AAudioStreamBuilder) -> i32,
+    flush: unsafe extern "C" fn(*mut sys::AAudioStream, i32, *mut i64) -> i32,
+}
+
+impl FlushFrom {
+    fn find() -> Option<Self> {
+        // SAFETY: the names end in a zero; the library is the system's and
+        // stays loaded; the types are those of Android 17's AAudio.h.
+        unsafe {
+            let library = libc::dlopen(c"libaaudio.so".as_ptr(), libc::RTLD_NOW);
+            if library.is_null() {
+                return None;
+            }
+            let support = libc::dlsym(library, c"AAudio_getFlushFromFrameSupport".as_ptr());
+            let flush = libc::dlsym(library, c"AAudioStream_flushFromFrame".as_ptr());
+            if support.is_null() || flush.is_null() {
+                return None;
+            }
+            Some(Self {
+                support: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*const sys::AAudioStreamBuilder) -> i32>(
+                    support,
+                ),
+                flush: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut sys::AAudioStream, i32, *mut i64) -> i32>(
+                    flush,
+                ),
+            })
+        }
+    }
+}
+
+/// `AAUDIO_FLUSH_FROM_FRAME_SUPPORTED`.
+const FLUSH_SUPPORTED: i32 = 1;
+/// `AAUDIO_FLUSH_FROM_FRAME_ACCURATE`: from the very frame or not at all.
+const ACCURATE: i32 = 1;
+
+fn check(result: i32) -> Result<i32, String> {
+    if result >= 0 {
+        return Ok(result);
+    }
+    // SAFETY: gives a text that is always there.
+    Err(unsafe { std::ffi::CStr::from_ptr(sys::AAudio_convertResultToText(result)) }.to_string_lossy().into_owned())
+}
+
+/// A stream that takes finished audio seconds ahead. By way of the
+/// system's own functions, as `ndk` does not have all it takes.
 pub struct Ahead {
-    stream: AudioStream,
+    stream: *mut sys::AAudioStream,
+    format: i32,
     rate: u32,
+    /// Frames the stream has taken, less those dropped again.
+    sent: AtomicU64,
+    flush: Option<FlushFrom>,
 }
 
 // SAFETY: as above. A write may be under way on one thread while another
@@ -201,72 +261,144 @@ impl Ahead {
     /// hardware does not have it, for this output at this rate.
     pub fn open(device: Option<i32>, rate: u32) -> Result<Self, String> {
         let mut why = String::from("no format is taken");
-        for format in [AudioFormat::PCM_Float, AudioFormat::from(PCM_I32), AudioFormat::PCM_I16] {
-            let opened = builder(device, rate)?
-                .format(format)
-                .performance_mode(AudioPerformanceMode::from(OFFLOADED))
-                .open_stream();
-            match opened {
-                Ok(stream)
-                    if way(&stream) == "offload"
-                        && stream.format() == format
-                        && stream.channel_count() == CHANNELS as i32
-                        && stream.sample_rate() == rate as i32 =>
-                {
-                    return Ok(Self { stream, rate })
-                }
-                Ok(stream) => why = format!("got {} instead", way(&stream)),
-                Err(e) => why = e.to_string(),
+        for format in [sys::AAUDIO_FORMAT_PCM_FLOAT as i32, PCM_I32, sys::AAUDIO_FORMAT_PCM_I16 as i32] {
+            match Self::open_as(device, rate, format, OFFLOADED) {
+                Ok(ahead) => return Ok(ahead),
+                Err(e) => why = e,
             }
         }
         Err(why)
+    }
+
+    fn open_as(device: Option<i32>, rate: u32, format: i32, mode: i32) -> Result<Self, String> {
+        let mut builder = std::ptr::null_mut();
+        let mut stream = std::ptr::null_mut();
+        // SAFETY: the builder is used between being made and deleted.
+        let (opened, flush) = unsafe {
+            check(sys::AAudio_createStreamBuilder(&mut builder))?;
+            sys::AAudioStreamBuilder_setDirection(builder, sys::AAUDIO_DIRECTION_OUTPUT as _);
+            sys::AAudioStreamBuilder_setSharingMode(builder, sys::AAUDIO_SHARING_MODE_SHARED as _);
+            sys::AAudioStreamBuilder_setChannelCount(builder, CHANNELS as i32);
+            sys::AAudioStreamBuilder_setSampleRate(builder, rate as i32);
+            sys::AAudioStreamBuilder_setFormat(builder, format as _);
+            sys::AAudioStreamBuilder_setPerformanceMode(builder, mode as _);
+            if let Some(id) = device {
+                sys::AAudioStreamBuilder_setDeviceId(builder, id);
+            }
+            let flush = FlushFrom::find().filter(|f| (f.support)(builder) & FLUSH_SUPPORTED != 0);
+            let opened = check(sys::AAudioStreamBuilder_openStream(builder, &mut stream));
+            sys::AAudioStreamBuilder_delete(builder);
+            (opened, flush)
+        };
+        opened?;
+        let ahead = Self { stream, format, rate, sent: AtomicU64::new(0), flush };
+        // SAFETY: the stream is open, until `ahead` is dropped.
+        let got = unsafe {
+            (
+                sys::AAudioStream_getPerformanceMode(stream) as i32,
+                sys::AAudioStream_getFormat(stream) as i32,
+                sys::AAudioStream_getChannelCount(stream),
+                sys::AAudioStream_getSampleRate(stream),
+            )
+        };
+        if got != (mode, format, CHANNELS as i32, rate as i32) {
+            return Err(format!("got {got:?} instead"));
+        }
+        Ok(ahead)
     }
 
     fn put<T>(&self, audio: &[T], wait: bool) -> Result<usize, String> {
         let timeout = if wait { Duration::from_secs(60) } else { Duration::ZERO };
         // SAFETY: the samples are of the stream's format, and this many
         // frames of them are there.
-        let n = unsafe {
-            self.stream.write(audio.as_ptr().cast(), (audio.len() / CHANNELS) as i32, timeout.as_nanos() as i64)
-        };
-        n.map(|n| n as usize).map_err(|e| e.to_string())
+        let n = check(unsafe {
+            let frames = (audio.len() / CHANNELS) as i32;
+            sys::AAudioStream_write(self.stream, audio.as_ptr().cast(), frames, timeout.as_nanos() as i64)
+        })?;
+        self.sent.fetch_add(n as u64, Ordering::AcqRel);
+        Ok(n as usize)
+    }
+
+    fn written(&self) -> i64 {
+        // SAFETY: the stream is open.
+        unsafe { sys::AAudioStream_getFramesWritten(self.stream) }
+    }
+}
+
+impl Drop for Ahead {
+    fn drop(&mut self) {
+        // SAFETY: nothing uses it any more, and it has no callbacks.
+        unsafe { sys::AAudioStream_close(self.stream) };
     }
 }
 
 impl Track for Ahead {
     fn write(&self, audio: &[f32], wait: bool) -> Result<usize, String> {
-        match self.stream.format() {
-            AudioFormat::PCM_Float => self.put(audio, wait),
-            AudioFormat::PCM_I16 => {
-                let mut out = vec![0i16; audio.len()];
-                crate::kernels::to_i16(audio, &mut out);
-                self.put(&out, wait)
-            }
-            _ => {
-                let mut out = vec![0i32; audio.len()];
-                crate::kernels::to_i32(audio, &mut out);
-                self.put(&out, wait)
-            }
+        if self.format == sys::AAUDIO_FORMAT_PCM_FLOAT as i32 {
+            self.put(audio, wait)
+        } else if self.format == sys::AAUDIO_FORMAT_PCM_I16 as i32 {
+            let mut out = vec![0i16; audio.len()];
+            crate::kernels::to_i16(audio, &mut out);
+            self.put(&out, wait)
+        } else {
+            let mut out = vec![0i32; audio.len()];
+            crate::kernels::to_i32(audio, &mut out);
+            self.put(&out, wait)
         }
     }
 
     fn start(&self) -> Result<(), String> {
-        self.stream.request_start().map_err(|e| e.to_string())
+        // SAFETY: the stream is open.
+        check(unsafe { sys::AAudioStream_requestStart(self.stream) }).map(|_| ())
     }
 
     fn heard(&self) -> Option<u64> {
         // Before the hardware has a time to give it may have a count.
-        heard(&self.stream, self.rate).or_else(|| Some(self.stream.frames_read()).filter(|n| *n > 0).map(|n| n as u64))
+        // SAFETY: the stream is open.
+        self.heard_for_sure()
+            .or_else(|| Some(unsafe { sys::AAudioStream_getFramesRead(self.stream) }).filter(|n| *n > 0).map(|n| n as u64))
     }
 
     fn heard_for_sure(&self) -> Option<u64> {
-        heard(&self.stream, self.rate)
+        let (mut position, mut time) = (0, 0);
+        // SAFETY: the stream is open, and there is a place for both.
+        check(unsafe {
+            sys::AAudioStream_getTimestamp(self.stream, libc::CLOCK_MONOTONIC as _, &mut position, &mut time)
+        })
+        .ok()?;
+        Some(by_now(position, time, self.rate, self.written()))
+    }
+
+    fn can_drop(&self) -> bool {
+        self.flush.is_some()
+    }
+
+    fn drop_from(&self, frame: u64) -> Dropped {
+        let Some(flush) = self.flush else { return Dropped::No };
+        if self.written() != self.sent.load(Ordering::Acquire) as i64 {
+            // It counts in another way than is thought here.
+            return Dropped::No;
+        }
+        let mut position = frame as i64;
+        // SAFETY: the stream is open and is of the kind this is for, and
+        // no write is under way.
+        match unsafe { (flush.flush)(self.stream, ACCURATE, &mut position) } {
+            0.. => {
+                self.sent.store(frame, Ordering::Release);
+                Dropped::Yes
+            }
+            sys::AAUDIO_ERROR_OUT_OF_RANGE if position > frame as i64 => Dropped::NotBefore(position as u64),
+            _ => Dropped::No,
+        }
     }
 
     fn halt(&self) {
         // Pausing ends a waiting write; flushing drops what is left.
-        let _ = self.stream.request_pause();
-        let _ = self.stream.request_flush();
+        // SAFETY: the stream is open.
+        unsafe {
+            sys::AAudioStream_requestPause(self.stream);
+            sys::AAudioStream_requestFlush(self.stream);
+        }
     }
 }
 
@@ -330,13 +462,35 @@ mod tests {
         timing.look();
     }
 
+    /// The same stream without the hardware for it, which emulators lack:
+    /// it is written to, timed, stopped and closed all the same.
+    #[test]
+    fn a_stream_written_to_keeps_time_and_gives_back() {
+        const NO_MODE: i32 = 10;
+        for format in [sys::AAUDIO_FORMAT_PCM_FLOAT as i32, sys::AAUDIO_FORMAT_PCM_I16 as i32] {
+            let track = Ahead::open_as(None, 48_000, format, NO_MODE).expect("opens");
+            let (feed, drain) = tone(5);
+            let (trouble, troubles) = channel();
+            let playing =
+                Offload::start(shared(track), drain.clone(), 48_000, trouble_teller(drain.clone(), trouble)).expect("starts");
+            std::thread::sleep(Duration::from_secs(2));
+            let heard = feed.taken_frames() - feed.stats().latency_frames;
+            println!("format {format}: heard {heard} in 2 s; {:?}", feed.stats());
+            assert!((60_000..100_000).contains(&heard), "{heard}");
+            assert!(!playing.take_back(), "only offload can");
+            drop(playing);
+            assert!(feed.taken_frames().abs_diff(heard) < 9_600);
+            assert!(troubles.try_recv().is_err());
+        }
+    }
+
     #[test]
     fn offload_plays_ahead_and_gives_back_or_says_it_is_not_there() {
         let track = match Ahead::open(None, 48_000) {
             Ok(track) => track,
-            Err(why) => return println!("no offload here: {why}"),
+            Err(why) => return println!("no offload here: {why}; can drop: {}", FlushFrom::find().is_some()),
         };
-        println!("offload: {:?}, room for {} frames", track.stream.format(), track.stream.buffer_capacity_in_frames());
+        println!("offload: format {}, can drop: {}", track.format, track.can_drop());
         let (feed, drain) = tone(10);
         let (trouble, troubles) = channel();
         let offload =
