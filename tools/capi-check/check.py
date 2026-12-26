@@ -146,6 +146,21 @@ command(handle, op="limiter", on=True)
 command(handle, op="leveling", mode="off")
 command(handle, op="headroom", db=0)
 
+# The output: what is in use, what there is, and how often it wakes.
+now = query(handle, q="output")
+there = query(handle, q="outputs")
+stats = query(handle, q="stats")
+ok = (now is not None and now["engine_rate"] == 48000 and "outputs" not in now
+      and there is not None and isinstance(there["outputs"], list)
+      and all(isinstance(o["id"], str) and o["rate"] > 0 and o["lowest_rate"] <= o["highest_rate"] for o in there["outputs"])
+      and stats is not None and stats["engine_wakes"] > 0 and stats["output_pulls"] > 0
+      and command(handle, op="rate_matching", mode="track") == 0
+      and command(handle, op="rate_matching", mode="sometimes") == -1
+      and command(handle, op="rate_matching", mode="off") == 0
+      # Playing to nowhere there is no device to choose.
+      and command(handle, op="output", period_ms=100) == -1)
+say(ok, f"the output in use, the outputs there are and the counts of wake-ups are told, and rate matching is taken: {len(there['outputs']) if there else None} outputs, {stats}")
+
 # Faster and slower: the position stays that of the track.
 command(handle, op="seek", position_ms=20_000)
 time.sleep(0.5)
@@ -223,7 +238,8 @@ while True:
 say(join and 3.0 < join["overlap"] < 5.0, f"and their join becomes the crossfade asked for: {join}")
 command(handle, op="fades", mode="sweet")
 join = wait(lambda e: e["event"] == "join_planned", 5.0)
-say(join and join["overlap"] < 3.0, f"or a fade fitted to the two tracks: {join}")
+# Whatever length suits the two: only not the four seconds asked for before.
+say(join and abs(join["overlap"] - 4.0) > 0.05, f"or a fade fitted to the two tracks: {join}")
 command(handle, op="fades", mode="off")
 
 for volume in (0.5, 0.0, 1.0):

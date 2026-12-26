@@ -389,6 +389,39 @@ be written just stays cold. Only files the cache made are ever removed.
 null output that takes audio at the pace of a device (for measuring), and
 a manual one that tests pull from.
 
+The device is the system's choice unless another is chosen, and can be
+changed while playing (`OutputChoice`, `DeviceControl`): what sounds is
+faded out on the old one and comes in on the new one from the same
+moment. `outputs()` lists what there is. Each platform is reached
+through its own sound system: PipeWire on Linux where it runs (ALSA
+where not), AAudio on Android, WASAPI on Windows, CoreAudio on Apple's.
+On Linux the sound cards themselves are listed as well, marked
+exclusive: played through directly, nothing mixes or converts the audio
+on its way and nothing else can play meanwhile.
+
+PipeWire's library is not linked in the ordinary way, which would keep
+the engine from starting where it is not installed. The few functions
+of it that are used are defined in `softpw.rs` as jumps through a table,
+filled from the library when the program runs if it is there. A stream
+that follows the system's choice asks PipeWire which output that is
+(`pwroute.rs`), so that a program can keep settings for each output.
+
+The output can be asked to run at the rate of what plays
+(`RateMatching`), so that nothing converts it. It is asked only where a
+track begins by itself: when playback starts somewhere, and, if wanted,
+wherever one track follows another without overlapping it. There the
+track before is heard out, the output is started again at the new rate,
+and the next begins; tracks of one rate still join without a gap. A
+track that comes in under the one before it plays at the rate that one
+has. An output that cannot be had at the rate stays at its own, and
+only outputs that really change rate are asked: not ALSA's converting
+front ends, nor Android's own outputs.
+
+How much the device takes at a time can be set in milliseconds; more
+lets the processor sleep longer. PipeWire runs every program's audio at
+the smallest size any of them asks for, so the setting tells only when
+nothing else wants less.
+
 The device is opened in whatever format it wants; conversion to 16- or
 32-bit integers is done by hand-written AVX2 and NEON kernels
 (`kernels.rs`). If the device goes away, playback stays where it is and

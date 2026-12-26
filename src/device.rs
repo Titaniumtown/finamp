@@ -504,6 +504,12 @@ fn pick(
     // ALSA's own ways to a card take any rate and convert it themselves,
     // badly: only the card itself is asked to follow a track.
     let asked = asked.filter(|_| exclusive || !id.starts_with("alsa:"));
+    // Android takes any rate for its own outputs and converts it too:
+    // only a USB device that was chosen is asked.
+    #[cfg(target_os = "android")]
+    let asked = asked.filter(|_| {
+        !follows && device.description().is_ok_and(|d| d.interface_type() == cpal::InterfaceType::Usb)
+    });
     // A rate the listener fixed comes before one asked for to match a
     // track.
     let wanted = choice.rate.or(asked).filter(|rate| *rate != supported.sample_rate());
