@@ -356,6 +356,26 @@ fn leveling_changed_while_a_track_plays_is_heard_without_a_step() {
 }
 
 #[test]
+fn a_gain_learnt_while_a_track_plays_is_taken_up_and_only_by_that_track() {
+    use rustyamp::leveling::{LevelFacts, LevelMode, Leveling};
+    let (output, out) = ManualOutput::new(RATE);
+    let options = PlayerOptions { leveling: Leveling { mode: LevelMode::Track, ..Default::default() }, ..Default::default() };
+    let player = Player::new(Box::new(output), options).expect("starts");
+    let by_track = LevelFacts { track_gain_db: Some(-3.0), ..Default::default() };
+    player.set_queue(vec![item(1, wav(400_000, 0, 8000)).with_level(by_track)], 0, 0);
+    let before = right_gains(&pull(&out, 20_000), 8000.0);
+    assert!((before[before.len() - 1] - 10f32.powf(-3.0 / 20.0)).abs() < 1e-6);
+    // Another track's gain is nothing to this one.
+    player.set_level(2, LevelFacts { track_gain_db: Some(-20.0), ..Default::default() });
+    // Its album's, say, which came in late.
+    player.set_level(1, LevelFacts { track_gain_db: Some(-9.0), ..Default::default() });
+    let after = right_gains(&pull(&out, 150_000), 8000.0);
+    assert!((after[after.len() - 1] - 10f32.powf(-9.0 / 20.0)).abs() < 1e-6, "ends at {}", after[after.len() - 1]);
+    let largest = after.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+    assert!(largest < 0.01, "the gain glides: a step of {largest}");
+}
+
+#[test]
 fn the_equalizer_and_the_limiter_can_be_changed_while_playing() {
     use rustyamp::dsp::EqSettings;
     use rustyamp::leveling::{LevelFacts, LevelMode, Leveling};

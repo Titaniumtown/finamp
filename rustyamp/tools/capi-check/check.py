@@ -131,6 +131,8 @@ ok = (command(handle, op="leveling", mode="track", preamp_db=-2) == 0
       and command(handle, op="equalizer", bands=[{"hz": 105, "gain_db": 4.5, "q": 0.7, "kind": "low_shelf"}, {"hz": 3000, "gain_db": -2}]) == 0
       and command(handle, op="equalizer", gains=[1, 2, 3]) == -1
       and command(handle, op="equalizer", bands=[{"hz": 0, "gain_db": 1}]) == -1
+      and command(handle, op="level", id=1, level={"track_gain_db": -4}) == 0
+      and command(handle, op="level", id=1) == -1
       and command(handle, op="headroom", db=-3) == 0
       and command(handle, op="headroom") == -1
       and command(handle, op="leveling", mode="album", preamp_db=4, never_boost=True) == 0

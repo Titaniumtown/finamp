@@ -45,6 +45,8 @@
 //! `{"op": "equalizer", "enabled": true, "preamp_db": -3, "gains": [ten,
 //! from 31 Hz to 16 kHz]}` and/or `"bands": [{"hz": 105, "gain_db": 4.5,
 //! "q": 0.7, "kind": "peak"|"low_shelf"|"high_shelf"}]`,
+//! `{"op": "level", "id": 7, "level": {…}}` (changes what an item said
+//! of its loudness, also while it plays),
 //! `{"op": "output", "device": "pipewire:…", "rate": 96000,
 //! "period_ms": 100}` (which output to play through, at what rate, and
 //! how much audio it takes at a time: more saves power, less makes a
@@ -536,17 +538,8 @@ impl Handle {
     fn item(&mut self, item: &Value) -> Result<QueueItem, String> {
         let mut made = self.item_unleveled(item)?;
         // What the caller knows of its loudness, for leveling.
-        let level = &item["level"];
-        if level.is_object() {
-            let number = |name: &str| level[name].as_f64().map(|v| v as f32);
-            made.level = LevelFacts {
-                fixed_gain_db: number("gain_db"),
-                track_gain_db: number("track_gain_db"),
-                album_gain_db: number("album_gain_db"),
-                track_peak: number("track_peak"),
-                album_peak: number("album_peak"),
-                ..made.level
-            };
+        if let Some(level) = level_facts(&item["level"]) {
+            made.level = level;
         }
         // The rate it is stored at, for an output that follows it.
         made.rate = item["rate"].as_u64().map(|rate| rate as u32).filter(|rate| (8_000..=768_000).contains(rate));
@@ -805,6 +798,11 @@ impl Handle {
                 }
                 self.player.set_leveling(leveling);
             }
+            "level" => {
+                let id = command["id"].as_u64().ok_or("level: of which track?")?;
+                let level = level_facts(&command["level"]).ok_or("level: what is known of it?")?;
+                self.player.set_level(id, level);
+            }
             "equalizer" => {
                 let number = |value: &Value, what: &str| value.as_f64().map(|v| v as f32).ok_or(format!("a band without {what}"));
                 let mut bands = Vec::new();
@@ -895,6 +893,19 @@ impl Handle {
         }
         Ok(())
     }
+}
+
+/// What a caller says of a track's loudness, if it says anything.
+fn level_facts(level: &Value) -> Option<LevelFacts> {
+    let number = |name: &str| level[name].as_f64().map(|v| v as f32);
+    level.is_object().then(|| LevelFacts {
+        fixed_gain_db: number("gain_db"),
+        track_gain_db: number("track_gain_db"),
+        album_gain_db: number("album_gain_db"),
+        track_peak: number("track_peak"),
+        album_peak: number("album_peak"),
+        ..LevelFacts::default()
+    })
 }
 
 /// "off", "start" or "track": see [`RateMatching`].

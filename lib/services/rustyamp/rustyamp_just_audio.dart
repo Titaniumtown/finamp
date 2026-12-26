@@ -41,10 +41,25 @@ class RustyAmpJustAudio extends JustAudioPlatform {
     }
   }
 
-  /// The gain a track has for leveling (as ReplayGain has it), in dB,
-  /// given what the app attached to it (its `tag`); null when nothing is
-  /// known. Asked when a track is handed to the engine.
-  static double? Function(dynamic tag)? gainOf;
+  /// What is known of a track's loudness, as the engine's `level` has it
+  /// (`track_gain_db`, or `gain_db` for a gain to use as it is); null
+  /// when nothing is known. Given what the app attached to the track
+  /// (its `tag`) and to those that play before and after it, since an
+  /// album's tracks are leveled together when they are played together.
+  /// Asked when a track is handed to the engine and whenever
+  /// [syncLevels] is called or the queue changes.
+  static Map<String, double>? Function(dynamic tag, dynamic before, dynamic after)? levelOf;
+
+  /// Asks [levelOf] again for the tracks the engine has, and tells it
+  /// what has changed. The track that is playing glides to its new gain.
+  static void syncLevels() {
+    final platform = JustAudioPlatform.instance;
+    if (platform is RustyAmpJustAudio) {
+      for (final player in platform._players.values) {
+        player._syncLevels();
+      }
+    }
+  }
 
   /// Whether playback goes through this engine.
   static bool get isActive => JustAudioPlatform.instance is RustyAmpJustAudio;
@@ -58,7 +73,10 @@ class RustyAmpJustAudio extends JustAudioPlatform {
       for (final player in platform._players.values) {
         if (player._serverSent == null) continue;
         player._sendServer();
-        if (tracks) player._syncUpcoming();
+        if (tracks) {
+          player._syncUpcoming();
+          player._syncLevels();
+        }
       }
     }
   }
@@ -261,12 +279,48 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
   Map<String, dynamic> _describe(_Entry entry) {
     final described = _describeSource(entry);
     final tag = entry.source is UriAudioSourceMessage ? (entry.source as UriAudioSourceMessage).tag : null;
-    final gain = tag == null ? null : RustyAmpJustAudio.gainOf?.call(tag);
-    if (gain != null && gain.isFinite) described["level"] = {"track_gain_db": gain};
+    final level = _levelOf(entry);
+    if (level != null) described["level"] = level;
+    _levels[described["id"] as int] = jsonEncode(level);
     // The rate the track is stored at, for an output that follows it.
     final rate = tag is FinampQueueItem ? _rateOf(tag.item.extras?["itemJson"]) : null;
     if (rate != null) described["rate"] = rate;
     return described;
+  }
+
+  /// What the engine was last told of the loudness of each id.
+  final Map<int, String> _levels = {};
+
+  static dynamic _tagOf(_Entry? entry) {
+    final source = entry?.source;
+    return source is UriAudioSourceMessage ? source.tag : null;
+  }
+
+  /// The loudness of [entry] where it stands in the queue.
+  Map<String, double>? _levelOf(_Entry entry) {
+    final tag = _tagOf(entry);
+    if (tag == null) return null;
+    final order = _order;
+    final place = order.indexOf(_playlist.indexOf(entry));
+    final before = place > 0 ? _playlist[order[place - 1]] : null;
+    final after = place >= 0 && place + 1 < order.length ? _playlist[order[place + 1]] : null;
+    final level = RustyAmpJustAudio.levelOf?.call(tag, _tagOf(before), _tagOf(after));
+    return level == null || level.values.any((gain) => !gain.isFinite) ? null : level;
+  }
+
+  /// Tells the engine what has changed in the loudness of the tracks it
+  /// has: by their neighbours, a setting, or a gain that has come in.
+  void _syncLevels() {
+    if (_released) return;
+    _levels.removeWhere((id, _) => !_handedOver.containsKey(id));
+    for (final MapEntry(key: id, value: entry) in _handedOver.entries) {
+      if (id < _firstLiveId || (entry != _current && !_upcoming.contains(entry))) continue;
+      final level = _levelOf(entry);
+      final text = jsonEncode(level);
+      if (_levels[id] == text) continue;
+      _levels[id] = text;
+      _engine.command({"op": "level", "id": id, "level": level ?? <String, double>{}});
+    }
   }
 
   /// The sample rate of a track's audio as the server describes it.
@@ -403,11 +457,13 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
     final after = _after();
     if (after.length == _upcoming.length &&
         Iterable<int>.generate(after.length, (i) => i).every((i) => after[i] == _upcoming[i])) {
+      _syncLevels();
       return;
     }
     _sendServer();
     _upcoming = after;
     _engine.command({"op": "set_upcoming", "items": after.map(_describe).toList()});
+    _syncLevels();
   }
 
   // ---- What the engine says ----

@@ -264,6 +264,7 @@ enum Command {
     Stop,
     SetFades(FadeSettings),
     SetLeveling(Leveling),
+    SetLevel(u64, LevelFacts),
     SetEqualizer(EqSettings),
     SetLimiter(bool),
     SetHeadroom(f32),
@@ -455,6 +456,15 @@ impl Player {
     /// Takes effect on what is playing, without a click.
     pub fn set_leveling(&self, leveling: Leveling) {
         self.send(Command::SetLeveling(leveling));
+    }
+
+    /// Changes what is known of the loudness of the track called `id`,
+    /// wherever it is in the queue: for a caller that learns a gain
+    /// late, or that chooses between a track's gain and its album's by
+    /// what the track is played among. One that is playing glides to
+    /// its new gain.
+    pub fn set_level(&self, id: u64, level: LevelFacts) {
+        self.send(Command::SetLevel(id, level));
     }
 
     /// The equalizer, which acts on everything that is played, after
@@ -894,6 +904,19 @@ impl Engine {
         self.options.leveling.gain_db(&facts, self.queue_is_albums).0
     }
 
+    /// Has the tracks on the mixer glide to what their gains are now.
+    fn follow_gains(&mut self) {
+        for (deck, now) in &self.deck_gains {
+            let Some(note) = self.decks.iter().find(|d| d.deck == *deck && d.queue == self.generation) else {
+                continue;
+            };
+            if note.index < self.queue.len() {
+                let gain = 10f32.powf(self.gain_db(note.index) / 20.0);
+                now.store(gain.to_bits(), Ordering::Relaxed);
+            }
+        }
+    }
+
     fn open(&mut self, index: usize) -> (Box<dyn PcmSource>, Lined) {
         let (open, rate) = (self.queue[index].open.clone(), self.rate);
         // At 0 dB the audio is left exactly as it is.
@@ -1190,17 +1213,18 @@ impl Engine {
             Command::SetLeveling(leveling) => {
                 self.options.leveling = leveling;
                 self.options.fades.leveling = leveling.mode != LevelMode::Off;
-                // What is playing follows.
-                for at in 0..self.deck_gains.len() {
-                    let deck = self.deck_gains[at].0;
-                    let Some(note) = self.decks.iter().find(|d| d.deck == deck && d.queue == self.generation) else {
-                        continue;
+                self.follow_gains();
+            }
+            Command::SetLevel(id, level) => {
+                for item in self.queue.iter_mut().filter(|item| item.id == id) {
+                    let (lufs, peak) = (item.level.measured_lufs, item.level.measured_peak);
+                    item.level = LevelFacts {
+                        measured_lufs: level.measured_lufs.or(lufs),
+                        measured_peak: level.measured_peak.or(peak),
+                        ..level
                     };
-                    if note.index < self.queue.len() {
-                        let gain = 10f32.powf(self.gain_db(note.index) / 20.0);
-                        self.deck_gains[at].1.store(gain.to_bits(), Ordering::Relaxed);
-                    }
                 }
+                self.follow_gains();
             }
             Command::SetEqualizer(settings) => {
                 self.equalizer.apply(&settings);

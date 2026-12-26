@@ -138,6 +138,41 @@ void main() {
       }
     });
 
+    test("asks for each track's loudness by its own neighbours, and again when they change", () async {
+      final asked = <String>[];
+      RustyAmpJustAudio.levelOf = (tag, before, after) {
+        asked.add("$before<$tag>$after");
+        return {"track_gain_db": -3.0};
+      };
+      addTearDown(() => RustyAmpJustAudio.levelOf = null);
+      AudioSourceMessage tagged(int number) => ProgressiveAudioSourceMessage(
+        id: "source$number",
+        uri: Uri.file(tracks[number]).toString(),
+        tag: "t$number",
+      );
+      await player.load(
+        LoadRequest(
+          audioSourceMessage: ConcatenatingAudioSourceMessage(
+            id: "queue",
+            children: [0, 1, 2, 3].map(tagged).toList(),
+            useLazyPreparation: true,
+            shuffleOrder: [0, 1, 2, 3],
+          ),
+          initialIndex: 1,
+        ),
+      );
+      expect(asked, containsAll(["t0<t1>t2", "t1<t2>t3", "t2<t3>null"]));
+      asked.clear();
+      RustyAmpJustAudio.syncLevels();
+      expect(asked, containsAll(["t0<t1>t2", "t1<t2>t3", "t2<t3>null"]));
+      // The track before the one playing taken out: its loudness is asked for again.
+      asked.clear();
+      await player.concatenatingRemoveRange(
+        ConcatenatingRemoveRangeRequest(id: "queue", startIndex: 0, endIndex: 1, shuffleOrder: [0, 1, 2]),
+      );
+      expect(asked, contains("null<t1>t2"));
+    });
+
     test("does not start until told to, and stays where it is when paused", () async {
       await player.load(LoadRequest(audioSourceMessage: queue([0, 1])));
       await Future<void>.delayed(const Duration(milliseconds: 2600));
