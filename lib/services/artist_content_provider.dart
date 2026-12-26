@@ -62,6 +62,7 @@ Future<(List<BaseItemDto>, CuratedItemSelectionType, Set<CuratedItemSelectionTyp
     } else {
       // In Online Mode:
       final List<BaseItemDto>? topAlbumArtistTracks = await ref.forScreen(
+        remember: sortBy != SortBy.random,
         () => jellyfinApiHelper.getItems(
           libraryFilter: libraryFilter?.id,
           parentItem: artist,
@@ -77,6 +78,7 @@ Future<(List<BaseItemDto>, CuratedItemSelectionType, Set<CuratedItemSelectionTyp
       // The preview only needs the top five from each set, with the same ordering.
       // Leave full-discography loading to playback actions.
       final List<BaseItemDto>? topPerformingArtistTracks = await ref.forScreen(
+        remember: sortBy != SortBy.random,
         () => jellyfinApiHelper.getItems(
           libraryFilter: libraryFilter?.id,
           parentItem: artist,
@@ -206,6 +208,7 @@ Future<List<BaseItemDto>> getArtistAlbums(
     // In Online Mode:
     // Get Albums where artist is Album Artist sorted by Premiere Date
     final List<BaseItemDto>? artistAlbums = await ref.forScreen(
+      remember: sortBy != SortBy.random,
       () => jellyfinApiHelper.getItems(
         libraryFilter: libraryFilter?.resolve(ref),
         parentItem: artist,
@@ -254,6 +257,7 @@ Future<List<BaseItemDto>> getPerformingArtistAlbums(
     // In Online Mode:
     // Get Albums where artist is Performing Artist sorted by Premiere Date
     final List<BaseItemDto>? performingArtistAlbums = await ref.forScreen(
+      remember: sortBy != SortBy.random,
       () => jellyfinApiHelper.getItems(
         libraryFilter: libraryFilter?.resolve(ref),
         parentItem: artist,

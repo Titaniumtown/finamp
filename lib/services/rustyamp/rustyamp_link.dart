@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
@@ -25,8 +26,8 @@ class RustyAmpAnswer {
   final bool remembered;
 }
 
-/// Goes with the requests made inside [run]: they are for a screen, and
-/// broken off when that is gone. Their answers can be remembered as well:
+/// Goes with the requests made inside [run]: they are for a screen, and can
+/// be broken off when that is gone. Their answers can be remembered as well:
 /// the next time, the last one is there at once and the server is asked
 /// behind the scenes. For what a screen shows, never for anything that
 /// must know how things stand.
@@ -49,8 +50,8 @@ class ScreenRequests {
   /// [remember]. [onChanged] is then called, at most once, if one of those
   /// answers turns out not to hold any more: ask again, and the new one is
   /// there. The function given back is for when nobody looks any more: it
-  /// ends that, and whatever is still being asked.
-  static (Future<T>, void Function()) run<T>(
+  /// ends that, and with `breakOff` whatever is still being asked as well.
+  static (Future<T>, void Function({required bool breakOff})) run<T>(
     Future<T> Function() body, {
     required bool remember,
     void Function()? onChanged,
@@ -64,9 +65,9 @@ class ScreenRequests {
     ).whenComplete(() => done = true);
     return (
       result,
-      () {
+      ({required breakOff}) {
         _waiting.remove(tag);
-        if (!done) RustyAmpLink.main?.command({"op": "cancel", "tag": tag});
+        if (breakOff && !done) RustyAmpLink.main?.command({"op": "cancel", "tag": tag});
       },
     );
   }
@@ -250,6 +251,20 @@ class RustyAmpRepeat {
   final Duration every;
 }
 
+/// The server could not be reached, or the connection failed. Dart's own
+/// client says so with an exception that is both of these too, and what
+/// may be tried again is told by it.
+class _LineException extends http.ClientException implements SocketException {
+  _LineException(super.message, super.uri);
+
+  @override
+  InternetAddress? get address => null;
+  @override
+  OSError? get osError => null;
+  @override
+  int? get port => null;
+}
+
 /// Sends the requests of anything that takes a [http.Client] over a
 /// [RustyAmpLink].
 class RustyAmpHttpClient extends http.BaseClient {
@@ -271,7 +286,9 @@ class RustyAmpHttpClient extends http.BaseClient {
         abort: request is http.Abortable ? request.abortTrigger : null,
       );
     } on RustyAmpException catch (e) {
-      throw http.ClientException(e.message, request.url);
+      // Broken off by `ScreenRequests`.
+      if (e.message == "broken off") throw http.RequestAbortedException(request.url);
+      throw _LineException(e.message, request.url);
     }
     return http.StreamedResponse(
       http.ByteStream.fromBytes(answer.body),

@@ -17,6 +17,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_user_certificates_android/flutter_user_certificates_android.dart';
 import 'package:get_it/get_it.dart';
+import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart' as http;
 import 'package:isar/isar.dart';
 import 'package:logging/logging.dart';
@@ -159,7 +160,7 @@ class JellyfinApiHelper {
       var (func, outputPort) = request as (Future<dynamic> Function(jellyfin_api.JellyfinApi), SendPort);
       Future.sync(() => func(backgroundApi)).then(outputPort.send).catchError((Object error, StackTrace stack) {
         // What a screen asked for before it was left is no fault.
-        final level = error.toString().contains("broken off") ? Level.FINE : Level.SEVERE;
+        final level = error is http.RequestAbortedException ? Level.FINE : Level.SEVERE;
         _jellyfinApiHelperLogger.log(level, "Error processing background request - $error", error, stack);
         outputPort.send(error);
       });

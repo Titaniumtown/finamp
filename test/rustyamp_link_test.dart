@@ -74,7 +74,10 @@ void main() {
       };
       final moved = await client.send(http.Request("GET", url("/x"))..followRedirects = false);
       expect((moved.statusCode, moved.isRedirect, moved.headers["location"]), (302, true, "/there"));
-      await expectLater(client.get(Uri.parse("http://127.0.0.1:1/")), throwsA(isA<http.ClientException>()));
+      await expectLater(
+        client.get(Uri.parse("http://127.0.0.1:1/")),
+        throwsA(allOf(isA<http.ClientException>(), isA<SocketException>())),
+      );
     });
 
     test("breaks off a request when it is told to", () async {
@@ -115,7 +118,7 @@ void main() {
       answer = (request) => never.future;
       Object? error;
       final slow = FutureProvider.autoDispose(
-        (ref) => ref.forScreen(remember: false, () async {
+        (ref) => ref.forScreen(remember: false, breakOff: true, () async {
           try {
             return await link.send("GET", url("/slow"));
           } catch (e) {
@@ -130,6 +133,20 @@ void main() {
       left.dispose();
       await until(() => error != null);
       expect(error.toString(), contains("broken off"));
+    });
+
+    test("answers who asks only once, with nothing on the screen", () async {
+      answer = (request) async {
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        request.response.write("there");
+        await request.response.close();
+      };
+      final list = FutureProvider.autoDispose(
+        (ref) => ref.forScreen(() async => utf8.decode((await link.send("GET", url("/once"))).body)),
+      );
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      expect(await container.read(list.future), "there");
     });
 
     test("tells the server how playback stands", () async {

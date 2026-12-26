@@ -160,7 +160,11 @@ class GlobalSnackbar {
     bool suppressError = false;
     if (event is SocketException || event is ClientException) {
       suppressError =
-          event.toString().contains("Failed host lookup") || event.toString().contains("HTTP connection timed out");
+          event is RequestAbortedException ||
+          event.toString().contains("Failed host lookup") ||
+          event.toString().contains("HTTP connection timed out") ||
+          // As RustyAmp says it
+          event.toString().contains("could not reach the server");
     } else if (event is TimeoutException) {
       suppressError = true;
     } else if (event is Response && event.error is SocketException) {

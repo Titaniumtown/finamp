@@ -124,6 +124,7 @@ Future<(List<BaseItemDto>, int)> getCuratedItemsOnline({
   int itemCount;
 
   final fetchedItems = await ref.forScreen(
+    remember: sortBy != SortBy.random,
     () => jellyfinApiHelper.getItemsWithTotalRecordCount(
       parentItem: library,
       genreFilter: parent.id,

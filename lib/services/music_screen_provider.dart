@@ -380,6 +380,8 @@ Future<QueryResult_BaseItemDto> _fetchMusicScreenPageOnline(
   return ref.forScreen(
     // A search is made anew with every letter, and a random order is another each time.
     remember: searchFilter == null && request.sortConfig.sortBy != SortBy.random,
+    // Pages of a list are watched by it for as long as anybody waits for them; a count is read just once.
+    breakOff: onChanged != null,
     onChanged: onChanged,
     () => jellyfinApiHelper.getItemsWithTotalRecordCount(
       libraryFilter: library?.id,

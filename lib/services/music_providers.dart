@@ -28,6 +28,7 @@ Future<List<BaseItemDto>> globalSearch(Ref ref, String searchTerm, {required boo
   final jellyfinApiHelper = GetIt.instance<JellyfinApiHelper>();
   final baseFuture = ref.forScreen(
     remember: false,
+    breakOff: true,
     () => jellyfinApiHelper.getItems(
       includeItemTypes: [
         BaseItemDtoType.album.jellyfinName,
@@ -43,6 +44,7 @@ Future<List<BaseItemDto>> globalSearch(Ref ref, String searchTerm, {required boo
   // TODO handle album artists?
   final artistFuture = ref.forScreen(
     remember: false,
+    breakOff: true,
     () => jellyfinApiHelper.getItems(
       includeItemTypes: [BaseItemDtoType.artist.jellyfinName].join(","),
       recursive: false,
@@ -53,6 +55,7 @@ Future<List<BaseItemDto>> globalSearch(Ref ref, String searchTerm, {required boo
   // TODO handle genres for all libraries?  Or just use current?  We could just warn on no/low results?
   final genreFuture = ref.forScreen(
     remember: false,
+    breakOff: true,
     () => jellyfinApiHelper.getItems(
       parentItem: GetIt.instance<FinampUserHelper>().currentUser!.currentView!,
       includeItemTypes: [BaseItemDtoType.genre.jellyfinName].join(","),

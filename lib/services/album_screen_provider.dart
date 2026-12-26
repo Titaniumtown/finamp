@@ -30,6 +30,8 @@ Future<(List<BaseItemDto>, List<BaseItemDto>)> getAlbumOrPlaylistTracks(Ref ref,
   } else {
     allTracks =
         await ref.forScreen(
+          // A playlist may have been edited elsewhere, and what is read here is also what is played.
+          remember: BaseItemDtoType.fromItem(parent) != BaseItemDtoType.playlist,
           () => jellyfinApiHelper.getItems(
             parentItem: parent,
             sortBy: SortBy.inAlbumOrPlaylist.jellyfinName(ContentType.tracks),
