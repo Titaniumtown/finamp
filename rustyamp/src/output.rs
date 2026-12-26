@@ -1,0 +1,916 @@
+//! The buffer between the engine and whatever plays its audio.
+//!
+//! The engine renders into a [`Feed`] in bursts; the output takes audio out
+//! of the matching [`Drain`] a little at a time, usually from a real-time
+//! callback. Pausing, and throwing away what is buffered after a seek, are
+//! done on the drain side, so they take effect within milliseconds however
+//! much audio is buffered.
+
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle, Thread};
+use std::time::{Duration, Instant};
+
+use rtrb::{Consumer, Producer, RingBuffer};
+
+use crate::CHANNELS;
+
+/// Length of the fade when pausing, resuming or dropping buffered audio.
+const FADE_SECS: f32 = 0.012;
+
+pub(crate) struct Shared {
+    paused: AtomicBool,
+    /// Set by the engine while it waits for a source to catch up.
+    hold: AtomicBool,
+    /// Counts requests to drop what is buffered; `flush_boundary` is how
+    /// many samples had been fed when the latest was made.
+    flush_gen: AtomicU64,
+    flush_boundary: AtomicU64,
+    /// Whether what follows the latest request to drop is to fade in.
+    fade_next_in: AtomicBool,
+    /// Samples taken out so far, played or dropped.
+    taken: AtomicU64,
+    /// Frames of silence played because the buffer was empty.
+    underrun_frames: AtomicU64,
+    /// The engine has nothing more to play, so an empty buffer is expected.
+    finished: AtomicBool,
+    /// The engine is getting the audio after a jump ready, so an empty
+    /// buffer is expected for a moment.
+    pending: AtomicBool,
+    /// Delay between taking audio out and hearing it, in frames.
+    latency_frames: AtomicU64,
+    /// How many times the output has asked for audio.
+    pulls: AtomicU64,
+    /// The listener's volume, as the bits of an `f32`: 1.0 leaves the
+    /// audio untouched.
+    volume: AtomicU32,
+}
+
+/// The engine's end of the output buffer.
+pub struct Feed {
+    tx: Producer<f32>,
+    shared: Arc<Shared>,
+    fed: u64,
+}
+
+/// The output's end of the buffer.
+pub struct Drain {
+    rx: Consumer<f32>,
+    shared: Arc<Shared>,
+    engine: Thread,
+    wake_below: usize,
+    /// The output gain as a step count: `steps` is full, 0 is silent.
+    level: u32,
+    steps: u32,
+    seen_flush: u64,
+    drop_until: u64,
+    dropping: bool,
+    /// The buffer is running out and what is left is being faded away.
+    drying: bool,
+    /// Whether what follows the drop in hand fades in.
+    fade_in_after_drop: bool,
+    taken: u64,
+    /// The volume the last call ended at.
+    volume: f32,
+}
+
+/// A drain that survives the output being rebuilt, for instance when the
+/// audio device changes.
+pub type SharedDrain = Arc<Mutex<Drain>>;
+
+/// Makes a buffer holding `buffer_secs` of audio at `rate`. The engine
+/// thread, which must be the calling thread's handle `engine`, is woken
+/// when less than `wake_below_secs` is left.
+pub fn buffer(rate: u32, buffer_secs: f32, wake_below_secs: f32, engine: Thread) -> (Feed, Drain) {
+    let samples = |secs: f32| ((secs.max(0.02) * rate as f32) as usize).max(2048) * CHANNELS;
+    let capacity = samples(buffer_secs);
+    let (tx, rx) = RingBuffer::<f32>::new(capacity);
+    let shared = Arc::new(Shared {
+        paused: AtomicBool::new(false),
+        hold: AtomicBool::new(false),
+        flush_gen: AtomicU64::new(0),
+        flush_boundary: AtomicU64::new(0),
+        fade_next_in: AtomicBool::new(true),
+        taken: AtomicU64::new(0),
+        underrun_frames: AtomicU64::new(0),
+        // Nothing to play yet: silence is no fault.
+        finished: AtomicBool::new(true),
+        pending: AtomicBool::new(false),
+        latency_frames: AtomicU64::new(0),
+        pulls: AtomicU64::new(0),
+        volume: AtomicU32::new(1f32.to_bits()),
+    });
+    let feed = Feed { tx, shared: shared.clone(), fed: 0 };
+    let steps = ((FADE_SECS * rate as f32) as u32).max(1);
+    let drain = Drain {
+        rx,
+        shared,
+        engine,
+        wake_below: samples(wake_below_secs).min(capacity),
+        level: steps,
+        steps,
+        seen_flush: 0,
+        drop_until: 0,
+        dropping: false,
+        drying: false,
+        fade_in_after_drop: true,
+        taken: 0,
+        volume: 1.0,
+    };
+    (feed, drain)
+}
+
+impl Feed {
+    /// Frames there is room for.
+    pub fn room(&self) -> usize {
+        self.tx.slots() / CHANNELS
+    }
+
+    /// Frames waiting to be played.
+    pub fn level(&self) -> usize {
+        (self.tx.buffer().capacity() - self.tx.slots()) / CHANNELS
+    }
+
+    /// Frames waiting that will be played: what is still to be dropped
+    /// after a [`Feed::flush`] does not count.
+    pub fn live_level(&self) -> usize {
+        let taken = self.shared.taken.load(Ordering::Acquire);
+        let boundary = self.shared.flush_boundary.load(Ordering::Acquire);
+        (self.fed.saturating_sub(taken.max(boundary)) / CHANNELS as u64) as usize
+    }
+
+    /// Adds audio. The caller checks [`Feed::room`] first; what does not
+    /// fit is dropped.
+    pub fn push(&mut self, block: &[f32]) {
+        let n = block.len().min(self.tx.slots());
+        if let Ok(chunk) = self.tx.write_chunk_uninit(n) {
+            chunk.fill_from_iter(block[..n].iter().copied());
+        }
+        self.fed += n as u64;
+    }
+
+    /// Frames fed so far.
+    pub fn fed_frames(&self) -> u64 {
+        self.fed / CHANNELS as u64
+    }
+
+    /// Frames the output has taken so far, played or dropped.
+    pub fn taken_frames(&self) -> u64 {
+        self.shared.taken.load(Ordering::Acquire) / CHANNELS as u64
+    }
+
+    /// Drops everything fed so far that has not been played yet. The output
+    /// fades out over a few milliseconds first.
+    pub fn flush(&mut self) {
+        self.flush_into(true);
+    }
+
+    /// Like [`Feed::flush`], saying how what is fed next should come in.
+    /// `fading`: faded in, as audio from the middle of a track must be.
+    /// Otherwise it is the start of a track, which is played as it is,
+    /// unless the output is paused or held at the time.
+    pub fn flush_into(&mut self, fading: bool) {
+        self.shared.fade_next_in.store(fading, Ordering::Release);
+        self.shared.flush_boundary.store(self.fed, Ordering::Release);
+        self.shared.flush_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.shared.paused.store(paused, Ordering::Release);
+    }
+
+    pub fn set_hold(&self, hold: bool) {
+        self.shared.hold.store(hold, Ordering::Release);
+    }
+
+    pub fn set_finished(&self, finished: bool) {
+        self.shared.finished.store(finished, Ordering::Release);
+    }
+
+    pub fn set_pending(&self, pending: bool) {
+        self.shared.pending.store(pending, Ordering::Release);
+    }
+
+    pub fn stats(&self) -> OutputStats {
+        OutputStats {
+            underrun_frames: self.shared.underrun_frames.load(Ordering::Relaxed),
+            pulls: self.shared.pulls.load(Ordering::Relaxed),
+            latency_frames: self.shared.latency_frames.load(Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn shared(&self) -> Arc<Shared> {
+        self.shared.clone()
+    }
+}
+
+impl Shared {
+    /// Says that audio is on its way, from outside the engine thread.
+    pub(crate) fn expect_audio(&self) {
+        // Until the engine has taken the command in, silence is still
+        // what to expect.
+        self.pending.store(true, Ordering::Release);
+        self.finished.store(false, Ordering::Release);
+    }
+
+    fn silence_expected(&self) -> bool {
+        self.finished.load(Ordering::Acquire) || self.pending.load(Ordering::Acquire)
+    }
+
+    /// Sets the volume: 1.0 leaves the audio as it is, 0.0 is silence.
+    pub(crate) fn set_volume(&self, volume: f32) {
+        let volume = if volume.is_finite() { volume.clamp(0.0, 4.0) } else { 1.0 };
+        self.volume.store(volume.to_bits(), Ordering::Relaxed);
+    }
+
+    pub(crate) fn taken_frames(&self) -> u64 {
+        self.taken.load(Ordering::Acquire) / CHANNELS as u64
+    }
+
+    /// Everything fed before this frame was, or is about to be, dropped
+    /// by a jump.
+    pub(crate) fn cut_frames(&self) -> u64 {
+        self.flush_boundary.load(Ordering::Acquire) / CHANNELS as u64
+    }
+
+    pub(crate) fn latency_frames(&self) -> u64 {
+        self.latency_frames.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn stats(&self) -> OutputStats {
+        OutputStats {
+            underrun_frames: self.underrun_frames.load(Ordering::Relaxed),
+            pulls: self.pulls.load(Ordering::Relaxed),
+            latency_frames: self.latency_frames.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Counters kept by the output side.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OutputStats {
+    pub underrun_frames: u64,
+    pub pulls: u64,
+    pub latency_frames: u64,
+}
+
+impl Drain {
+    /// Tells the engine how long audio takes from here to the listener.
+    pub fn set_latency_frames(&self, frames: u64) {
+        self.shared.latency_frames.store(frames, Ordering::Relaxed);
+    }
+
+    /// Wakes the engine thread, for news it should not wait to hear.
+    pub fn wake_engine(&self) {
+        self.engine.unpark();
+    }
+
+    /// Frames that can be taken right now.
+    pub fn available(&self) -> usize {
+        self.rx.slots() / CHANNELS
+    }
+
+    /// Makes the next audio fade in from silence: for an output that is
+    /// starting again after it had stopped.
+    pub fn start_from_silence(&mut self) {
+        self.level = 0;
+        self.drying = false;
+    }
+
+    /// The length of the fades this side makes by itself, in frames. With
+    /// fewer than a call's worth and this many more waiting, and more to
+    /// come, the level starts to fall.
+    pub fn fade_frames(&self) -> usize {
+        self.steps as usize
+    }
+
+    /// Whether the engine has said it has nothing more to play.
+    pub fn finished(&self) -> bool {
+        self.shared.finished.load(Ordering::Acquire)
+    }
+
+    /// Fills `out` (interleaved stereo) with the next audio, or silence
+    /// where there is none. Safe to call from a real-time callback: it
+    /// never waits, allocates or frees.
+    pub fn fill(&mut self, out: &mut [f32]) {
+        let shared = self.shared.clone();
+        shared.pulls.fetch_add(1, Ordering::Relaxed);
+        let gen = shared.flush_gen.load(Ordering::Acquire);
+        if gen != self.seen_flush {
+            self.seen_flush = gen;
+            self.drop_until = shared.flush_boundary.load(Ordering::Acquire);
+            self.dropping = self.taken < self.drop_until;
+            self.fade_in_after_drop = shared.fade_next_in.load(Ordering::Acquire);
+            if !self.dropping && self.fade_in_after_drop {
+                // Nothing to fade out and drop first: what comes next
+                // starts from silence right away.
+                self.level = 0;
+            }
+        }
+        let silent = shared.paused.load(Ordering::Acquire) || shared.hold.load(Ordering::Acquire);
+
+        // Enough for this call and a fade after it? If not, and more audio
+        // is meant to come, the engine has fallen behind: what is left is
+        // faded away, so that running dry is a dip and not a click.
+        let enough = self.rx.slots() >= out.len() + self.fade_frames() * CHANNELS || shared.silence_expected();
+        if self.level == self.steps && !silent && !self.dropping && enough {
+            // The usual case: a plain copy, nothing touched.
+            let (got, _) = self.rx.pop_partial_slice(out);
+            let n = got.len();
+            self.taken += n as u64;
+            if n < out.len() {
+                out[n..].fill(0.0);
+                if !shared.silence_expected() {
+                    shared.underrun_frames.fetch_add(((out.len() - n) / CHANNELS) as u64, Ordering::Relaxed);
+                }
+            }
+        } else {
+            self.fill_ramped(out, silent);
+        }
+
+        // The volume is applied here, after the buffer, so that a change
+        // is heard at once. It moves across one call's worth of audio.
+        let volume = f32::from_bits(shared.volume.load(Ordering::Relaxed));
+        if volume != 1.0 || self.volume != 1.0 {
+            let frames = (out.len() / CHANNELS).max(1);
+            let step = (volume - self.volume) / frames as f32;
+            let mut gain = self.volume;
+            for frame in out.chunks_exact_mut(CHANNELS) {
+                gain += step;
+                frame.iter_mut().for_each(|s| *s *= gain);
+            }
+            self.volume = volume;
+        }
+
+        shared.taken.store(self.taken, Ordering::Release);
+        // Ask for more when running low, but not when there is none to be
+        // had: the engine wakes itself when that changes.
+        if self.rx.slots() < self.wake_below
+            && !shared.finished.load(Ordering::Relaxed)
+            && !shared.hold.load(Ordering::Relaxed)
+            && !shared.paused.load(Ordering::Relaxed)
+        {
+            self.engine.unpark();
+        }
+    }
+
+    /// The path taken while fading: into or out of silence, or out of
+    /// audio that is about to be dropped.
+    fn fill_ramped(&mut self, out: &mut [f32], silent: bool) {
+        let mut at = 0;
+        // Fade out what is playing, if anything is.
+        let scale = 1.0 / self.steps as f32;
+        if (silent || self.dropping) && self.level > 0 {
+            let frames = (self.level as usize).min(out.len() / CHANNELS);
+            let (got, _) = self.rx.pop_partial_slice(&mut out[..frames * CHANNELS]);
+            let n = got.len();
+            self.taken += n as u64;
+            for frame in out[..n].chunks_exact_mut(CHANNELS) {
+                self.level -= 1;
+                let gain = self.level as f32 * scale;
+                frame.iter_mut().for_each(|s| *s *= gain);
+            }
+            at = n;
+            if n < frames * CHANNELS {
+                // Nothing left to fade.
+                self.level = 0;
+            }
+        }
+        if self.level == 0 && self.dropping {
+            while self.taken < self.drop_until {
+                let n = ((self.drop_until - self.taken) as usize).min(self.rx.slots());
+                match self.rx.read_chunk(n) {
+                    Ok(chunk) if n > 0 => chunk.commit_all(),
+                    _ => break,
+                }
+                self.taken += n as u64;
+            }
+            // What was fed before the request is always in the buffer, so
+            // this is complete. There is room for the new audio now.
+            self.dropping = false;
+            if !self.fade_in_after_drop && !silent {
+                // The start of a track: as it is.
+                self.level = self.steps;
+            }
+            self.engine.unpark();
+        }
+        if silent || self.dropping {
+            self.drying = false;
+        }
+        // Fade back in with what follows.
+        if !silent && !self.dropping && at < out.len() {
+            // What is there now; anything added while this runs waits for
+            // the next call.
+            let there = self.rx.slots() / CHANNELS;
+            let want = (out.len() - at) / CHANNELS;
+            // With too little left, and more meant to come, the level
+            // goes down with it: it reaches silence on the last frame. A
+            // fade-in under way from silence is left to finish.
+            let short = there < want + self.steps as usize && !self.shared.silence_expected();
+            let guard = short && (self.drying || self.level == self.steps);
+            let (got, _) = self.rx.pop_partial_slice(&mut out[at..at + want.min(there) * CHANNELS]);
+            let n = got.len();
+            self.taken += n as u64;
+            for (i, frame) in out[at..at + n].chunks_exact_mut(CHANNELS).enumerate() {
+                let left = if guard { (there - i - 1).min(self.steps as usize) as u32 } else { self.steps };
+                if self.level > left {
+                    self.level = left;
+                } else if self.level < left {
+                    self.level += 1;
+                }
+                if self.level < self.steps {
+                    let gain = self.level as f32 * scale;
+                    frame.iter_mut().for_each(|s| *s *= gain);
+                }
+            }
+            self.drying = guard && self.level < self.steps;
+            if n < out.len() - at && !self.shared.silence_expected() {
+                self.shared.underrun_frames.fetch_add(((out.len() - at - n) / CHANNELS) as u64, Ordering::Relaxed);
+            }
+            at += n;
+        }
+        out[at..].fill(0.0);
+    }
+}
+
+/// Something that plays what the engine renders.
+pub trait Output: Send {
+    /// The sample rate the output runs at, which the engine then uses.
+    fn rate(&self) -> u32;
+
+    /// Starts taking audio from `drain`. Called again with the same drain
+    /// after [`Output::rate`] has changed.
+    fn start(&mut self, drain: SharedDrain) -> Result<(), String>;
+
+    /// Stops taking audio.
+    fn stop(&mut self);
+
+    /// Whether audio is taken at the pace it plays. If not, the engine
+    /// lets the taker wait for a slow track instead of covering the wait
+    /// with silence.
+    fn realtime(&self) -> bool {
+        true
+    }
+
+    /// A change the engine should react to since the last call, if any.
+    fn poll(&mut self) -> Option<OutputChange> {
+        None
+    }
+
+    /// The rate the output would run at if asked for `wanted`, a track's
+    /// own rate: that rate where it can be had, the output's own where
+    /// not. `None` asks what it runs at when nothing is asked of it.
+    /// Nothing changes by asking this.
+    fn rate_if_asked(&mut self, _wanted: Option<u32>) -> u32 {
+        self.rate()
+    }
+
+    /// Asks for `wanted` from the next [`Output::start`] on;
+    /// [`Output::rate`] says at once what that will give.
+    fn ask_rate(&mut self, _wanted: Option<u32>) {}
+}
+
+/// Something that happened to an output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OutputChange {
+    /// The output now runs at this rate and must be started again.
+    Rate(u32),
+    /// The system moved playback to another output by itself, and it
+    /// carried on: there is nothing to do but say so.
+    Moved,
+    /// Another output was chosen, which runs at this rate. The one
+    /// before still plays, so what is sounding can be faded out before
+    /// the output is started again.
+    Chosen(u32),
+    /// The output stopped working and could not be brought back yet.
+    Lost(String),
+}
+
+/// An output that plays to nowhere at the pace of a real device, for tests
+/// and for measuring the engine.
+pub struct NullOutput {
+    rate: u32,
+    period_frames: usize,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl NullOutput {
+    /// `period_frames` is how much audio it takes at a time.
+    pub fn new(rate: u32, period_frames: usize) -> Self {
+        Self { rate, period_frames: period_frames.max(1), stop: Arc::new(AtomicBool::new(false)), thread: None }
+    }
+}
+
+impl Output for NullOutput {
+    fn rate(&self) -> u32 {
+        self.rate
+    }
+
+    fn start(&mut self, drain: SharedDrain) -> Result<(), String> {
+        self.stop();
+        let stop = Arc::new(AtomicBool::new(false));
+        self.stop = stop.clone();
+        let (rate, period) = (self.rate, self.period_frames);
+        let handle = thread::Builder::new()
+            .name("rustyamp-null-out".into())
+            .spawn(move || {
+                let mut block = vec![0.0f32; period * CHANNELS];
+                let tick = Duration::from_secs_f64(period as f64 / rate as f64);
+                let mut due = Instant::now() + tick;
+                while !stop.load(Ordering::Acquire) {
+                    if let Ok(mut drain) = drain.try_lock() {
+                        drain.fill(&mut block);
+                    }
+                    let now = Instant::now();
+                    if due > now {
+                        thread::sleep(due - now);
+                    }
+                    due += tick;
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        self.thread = Some(handle);
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for NullOutput {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// An output the caller pulls by hand, as fast as it likes. For tests and
+/// for rendering to a file.
+pub struct ManualOutput {
+    rate: u32,
+    /// The rate it runs at when nothing is asked of it.
+    own: u32,
+    /// The other rates it can be asked for.
+    rates: Vec<u32>,
+    realtime: bool,
+    drain: Arc<Mutex<Option<SharedDrain>>>,
+    happenings: Arc<Mutex<std::collections::VecDeque<Happening>>>,
+    lost: bool,
+}
+
+/// What a test makes happen to a [`ManualOutput`].
+enum Happening {
+    /// The device is gone.
+    Lost(String),
+    /// A device is there (again), running at this rate.
+    Device(u32),
+    /// The listener chose another device, running at this rate.
+    Chosen(u32),
+}
+
+/// The pulling end of a [`ManualOutput`].
+#[derive(Clone)]
+pub struct ManualPull {
+    drain: Arc<Mutex<Option<SharedDrain>>>,
+    happenings: Arc<Mutex<std::collections::VecDeque<Happening>>>,
+}
+
+impl ManualOutput {
+    pub fn new(rate: u32) -> (Self, ManualPull) {
+        let drain = Arc::new(Mutex::new(None));
+        let happenings = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+        (
+            Self {
+                rate,
+                own: rate,
+                rates: Vec::new(),
+                realtime: false,
+                drain: drain.clone(),
+                happenings: happenings.clone(),
+                lost: false,
+            },
+            ManualPull { drain, happenings },
+        )
+    }
+
+    /// Makes it an output that can be asked for these rates, as a device
+    /// that takes more than one is.
+    pub fn with_rates(mut self, rates: &[u32]) -> Self {
+        self.rates = rates.to_vec();
+        self
+    }
+
+    /// Makes the engine treat this output as one that plays in real time.
+    pub fn paced(mut self) -> Self {
+        self.realtime = true;
+        self
+    }
+}
+
+impl ManualPull {
+    /// Stands in for the device going away, as when it is unplugged. The
+    /// engine hears of it the next time it looks: within two seconds, or
+    /// as soon as it is given a command.
+    pub fn lose_device(&self, message: &str) {
+        if let Ok(mut h) = self.happenings.lock() {
+            h.push_back(Happening::Lost(message.to_string()));
+        }
+    }
+
+    /// Stands in for a device appearing, or the system's choice of device
+    /// changing, to one that runs at `rate`.
+    pub fn device_at(&self, rate: u32) {
+        if let Ok(mut h) = self.happenings.lock() {
+            h.push_back(Happening::Device(rate));
+        }
+    }
+
+    /// Stands in for the listener choosing another device, one that
+    /// runs at `rate`, while this one still plays.
+    pub fn choose_device_at(&self, rate: u32) {
+        if let Ok(mut h) = self.happenings.lock() {
+            h.push_back(Happening::Chosen(rate));
+        }
+    }
+
+    /// Whether the engine has the output running.
+    pub fn is_running(&self) -> bool {
+        self.drain.lock().is_ok_and(|slot| slot.is_some())
+    }
+
+    /// Takes the next audio into `out`. Returns false until the engine has
+    /// started the output.
+    pub fn fill(&self, out: &mut [f32]) -> bool {
+        let Ok(slot) = self.drain.lock() else { return false };
+        let Some(drain) = slot.as_ref() else {
+            out.fill(0.0);
+            return false;
+        };
+        match drain.lock() {
+            Ok(mut drain) => drain.fill(out),
+            Err(_) => return false,
+        }
+        true
+    }
+}
+
+impl ManualPull {
+    /// Like [`ManualPull::fill`], but first waits, up to `patience`, until
+    /// the engine has rendered enough to fill `out` or has nothing more.
+    /// Returns how many of the frames are real audio.
+    pub fn pull(&self, out: &mut [f32], patience: Duration) -> usize {
+        let want = out.len() / CHANNELS;
+        let deadline = Instant::now() + patience;
+        let state = || -> Option<(usize, bool)> {
+            let slot = self.drain.lock().ok()?;
+            let drain = slot.as_ref()?.lock().ok()?;
+            // Enough for the audio to pass untouched.
+            Some((drain.available().saturating_sub(drain.fade_frames()), drain.finished()))
+        };
+        let mut ready = 0;
+        loop {
+            if let Some((available, finished)) = state() {
+                ready = available.min(want);
+                // Finished with audio still arriving means it is draining.
+                if available >= want || (finished && Instant::now() + patience > deadline + Duration::from_millis(30)) {
+                    break;
+                }
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        self.fill(out);
+        ready
+    }
+}
+
+impl Output for ManualOutput {
+    fn rate(&self) -> u32 {
+        self.rate
+    }
+
+    fn realtime(&self) -> bool {
+        self.realtime
+    }
+
+    fn start(&mut self, drain: SharedDrain) -> Result<(), String> {
+        if let Ok(mut slot) = self.drain.lock() {
+            *slot = Some(drain);
+        }
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        if let Ok(mut slot) = self.drain.lock() {
+            *slot = None;
+        }
+    }
+
+    fn poll(&mut self) -> Option<OutputChange> {
+        let happening = self.happenings.lock().ok()?.pop_front()?;
+        match happening {
+            Happening::Lost(message) => {
+                self.stop();
+                let first = !self.lost;
+                self.lost = true;
+                first.then_some(OutputChange::Lost(message))
+            }
+            Happening::Device(rate) => {
+                self.lost = false;
+                self.rate = rate;
+                self.own = rate;
+                Some(OutputChange::Rate(rate))
+            }
+            Happening::Chosen(rate) => {
+                self.rate = rate;
+                self.own = rate;
+                Some(OutputChange::Chosen(rate))
+            }
+        }
+    }
+
+    fn rate_if_asked(&mut self, wanted: Option<u32>) -> u32 {
+        wanted.filter(|rate| self.rates.contains(rate)).unwrap_or(self.own)
+    }
+
+    fn ask_rate(&mut self, wanted: Option<u32>) {
+        self.rate = self.rate_if_asked(wanted);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ramp(from: usize, frames: usize) -> Vec<f32> {
+        (from..from + frames).flat_map(|i| [i as f32, -(i as f32)]).collect()
+    }
+
+    fn pair() -> (Feed, Drain) {
+        buffer(48_000, 0.5, 0.25, thread::current())
+    }
+
+    #[test]
+    fn audio_passes_through_untouched() {
+        let (mut feed, mut drain) = pair();
+        feed.push(&ramp(0, 5000));
+        let mut out = vec![9.0f32; 3000 * CHANNELS];
+        drain.fill(&mut out);
+        assert_eq!(out, ramp(0, 3000));
+        assert_eq!(feed.taken_frames(), 3000);
+        assert_eq!(feed.level(), 2000);
+    }
+
+    #[test]
+    fn an_empty_buffer_gives_silence_and_is_counted() {
+        let (mut feed, mut drain) = pair();
+        // Before anything is to be played, silence is no fault.
+        let mut out = vec![9.0f32; 300 * CHANNELS];
+        drain.fill(&mut out);
+        assert!(out.iter().all(|&s| s == 0.0));
+        assert_eq!(feed.stats().underrun_frames, 0);
+        // With audio under way it is.
+        feed.set_finished(false);
+        feed.push(&ramp(0, 100));
+        drain.fill(&mut out);
+        assert!(out[200..].iter().all(|&s| s == 0.0));
+        assert_eq!(feed.stats().underrun_frames, 200);
+        // Not counted once the engine says it is done.
+        feed.set_finished(true);
+        drain.fill(&mut out);
+        assert_eq!(feed.stats().underrun_frames, 200);
+    }
+
+    #[test]
+    fn running_dry_is_a_dip_not_a_click() {
+        // The engine has fallen behind: the buffer empties in the middle
+        // of a call. What is left fades away, to silence on its last
+        // frame; when audio comes again it fades back in.
+        let (mut feed, mut drain) = pair();
+        let fade = drain.fade_frames();
+        assert_eq!(fade, 576, "12 ms");
+        feed.set_finished(false);
+        let steady = vec![1.0f32; 4000 * CHANNELS];
+        feed.push(&steady);
+        let mut out = vec![9.0f32; 3000 * CHANNELS];
+        drain.fill(&mut out);
+        assert!(out.iter().all(|&s| s == 1.0), "plenty left: untouched");
+        // A thousand frames left for a call of three thousand.
+        drain.fill(&mut out);
+        let left: Vec<f32> = out.chunks(CHANNELS).map(|f| f[0]).collect();
+        assert!(left[..1000 - fade].iter().all(|&s| s == 1.0), "untouched until the fade");
+        let step = 1.0 / fade as f32;
+        for (i, pair) in left[1000 - fade - 1..1000].windows(2).enumerate() {
+            assert!((pair[0] - pair[1] - step).abs() < 1e-6, "step {i}: {} to {}", pair[0], pair[1]);
+        }
+        assert_eq!(left[999], 0.0, "silent on the last frame there was");
+        assert!(left[1000..].iter().all(|&s| s == 0.0));
+        assert_eq!(feed.stats().underrun_frames, 2000);
+        // Audio again: in from silence, then untouched.
+        feed.push(&steady);
+        drain.fill(&mut out);
+        let left: Vec<f32> = out.chunks(CHANNELS).map(|f| f[0]).collect();
+        assert!((left[0] - step).abs() < 1e-6 && left[fade - 2] < 1.0);
+        assert!(left.windows(2).all(|p| p[1] >= p[0]), "rises without a step back");
+        assert!(left[fade - 1..].iter().all(|&s| s == 1.0));
+    }
+
+    #[test]
+    fn a_buffer_that_gets_low_and_is_topped_up_recovers_without_reaching_silence() {
+        let (mut feed, mut drain) = pair();
+        let fade = drain.fade_frames();
+        feed.set_finished(false);
+        feed.push(&vec![1.0f32; (480 + 300) * CHANNELS]);
+        let mut out = vec![0.0f32; 480 * CHANNELS];
+        // After this call 300 frames are left: the level is down to match.
+        drain.fill(&mut out);
+        let low = out[out.len() - 1];
+        assert!((low - 300.0 / fade as f32).abs() < 1e-6, "level {low}");
+        // More arrives in time.
+        feed.push(&vec![1.0f32; 4000 * CHANNELS]);
+        drain.fill(&mut out);
+        let left: Vec<f32> = out.chunks(CHANNELS).map(|f| f[0]).collect();
+        assert!(left[0] > low && left.windows(2).all(|p| p[1] >= p[0]));
+        assert_eq!(left[fade - 300], 1.0);
+        assert_eq!(feed.stats().underrun_frames, 0);
+    }
+
+    #[test]
+    fn the_end_of_the_music_is_not_faded() {
+        // Running out is what should happen when the engine has said
+        // there is no more.
+        let (mut feed, mut drain) = pair();
+        feed.set_finished(false);
+        feed.push(&ramp(1, 1000));
+        feed.set_finished(true);
+        let mut out = vec![9.0f32; 3000 * CHANNELS];
+        drain.fill(&mut out);
+        assert_eq!(&out[..2000], &ramp(1, 1000)[..]);
+        assert!(out[2000..].iter().all(|&s| s == 0.0));
+        assert_eq!(feed.stats().underrun_frames, 0);
+    }
+
+    #[test]
+    fn pausing_fades_out_and_keeps_the_rest() {
+        let (mut feed, mut drain) = pair();
+        feed.push(&vec![1.0f32; 20_000 * CHANNELS]);
+        let mut out = vec![0.0f32; 2000 * CHANNELS];
+        drain.fill(&mut out);
+        feed.set_paused(true);
+        drain.fill(&mut out);
+        // A fade of about 12 ms, then silence.
+        assert!(out[0] < 1.0 && out[0] > 0.9);
+        assert!(out[..400 * CHANNELS].windows(2).all(|w| w[1] <= w[0]));
+        assert!(out[700 * CHANNELS..].iter().all(|&s| s == 0.0));
+        let held = feed.level();
+        drain.fill(&mut out);
+        assert!(out.iter().all(|&s| s == 0.0));
+        assert_eq!(feed.level(), held, "nothing is taken while paused");
+        feed.set_paused(false);
+        drain.fill(&mut out);
+        assert!(out[0] > 0.0 && out[0] < 0.1);
+        assert_eq!(out[1000 * CHANNELS], 1.0);
+    }
+
+    #[test]
+    fn a_flush_drops_the_old_audio_and_moves_to_the_new() {
+        let (mut feed, mut drain) = pair();
+        feed.push(&vec![1.0f32; 10_000 * CHANNELS]);
+        let mut out = vec![0.0f32; 1000 * CHANNELS];
+        drain.fill(&mut out);
+        feed.flush();
+        feed.push(&vec![-0.5f32; 10_000 * CHANNELS]);
+        drain.fill(&mut out);
+        // The old audio fades out, then the new fades in, in one call.
+        assert!(out[0] > 0.9);
+        assert!(out.iter().any(|&s| s < 0.0));
+        assert_eq!(feed.taken_frames(), 10_000 + (out.iter().filter(|&&s| s < 0.0).count() / CHANNELS) as u64);
+        drain.fill(&mut out);
+        assert_eq!(out[999 * CHANNELS], -0.5);
+        assert_eq!(feed.stats().underrun_frames, 0);
+    }
+
+    #[test]
+    fn a_flush_while_paused_is_silent() {
+        let (mut feed, mut drain) = pair();
+        feed.push(&vec![1.0f32; 10_000 * CHANNELS]);
+        let mut out = vec![0.0f32; 1000 * CHANNELS];
+        feed.set_paused(true);
+        drain.fill(&mut out);
+        drain.fill(&mut out);
+        feed.flush();
+        feed.push(&vec![0.25f32; 4000 * CHANNELS]);
+        drain.fill(&mut out);
+        assert!(out.iter().all(|&s| s == 0.0));
+        assert_eq!(feed.level(), 4000);
+        feed.set_paused(false);
+        drain.fill(&mut out);
+        assert_eq!(out[999 * CHANNELS], 0.25);
+    }
+}

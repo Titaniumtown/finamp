@@ -1,0 +1,22 @@
+[package]
+name = "rustyamp-capi"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+description = "RustyAmp as a shared library with a C interface"
+publish = false
+
+[lib]
+name = "rustyamp"
+crate-type = ["cdylib"]
+
+[dependencies]
+rustyamp = { path = ".." }
+serde_json = "1.0.157"
+
+# Android: what the system's certificate verifier and the audio device
+# need of the Java side, handed over by `Java_org_rustyamp_RustyAmp_init`.
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.22"
+ndk-context = "0.1.1"
+rustls-platform-verifier = "0.7"

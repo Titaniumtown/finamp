@@ -1,0 +1,14 @@
+[package]
+name = "rustyamp-fdk-aac"
+version = "0.1.0"
+edition = "2021"
+description = "The decoder of the Fraunhofer FDK AAC library, built from source, with the declarations RustyAmp uses"
+# The library keeps its own licence (fdk/NOTICE), which is not a standard
+# one. The build script and the declarations here are RustyAmp's.
+license-file = "fdk/NOTICE"
+links = "rustyamp_fdk_aac"
+build = "build.rs"
+publish = false
+
+[build-dependencies]
+cc = { version = "1", features = ["parallel"] }

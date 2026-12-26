@@ -1,0 +1,1142 @@
+//! RustyAmp as a shared library, for applications not written in Rust.
+//!
+//! The interface is small on purpose. What happens often (reading the
+//! position, setting the volume) is a plain call; everything else is a
+//! command given as JSON, and what the engine has to say comes back as
+//! JSON through a function the application registers. No call here
+//! waits for audio or the network.
+//!
+//! ```text
+//! handle = rustyamp_new(config)          or NULL: rustyamp_last_error()
+//! rustyamp_set_listener(handle, fn)      events, each a string to free
+//! rustyamp_command(handle, command)      0, or -1: rustyamp_last_error()
+//! rustyamp_query(handle, question)       an answer to free, or NULL
+//! rustyamp_position(handle, &position)   1 if something is playing
+//! rustyamp_set_volume(handle, volume)
+//! rustyamp_free(handle)
+//! ```
+//!
+//! Configuration (every field may be left out):
+//!
+//! ```json
+//! {"cache_dir": "/…", "cache_bytes": 2000000000, "output": "device",
+//!  "user_agent": "…", "headers": {"X-Any": "…"},
+//!  "trusted_certificates": ["-----BEGIN CERTIFICATE-----…"],
+//!  "jellyfin": {"server": "https://…", "token": "…", "client": "…",
+//!               "device": "…", "device_id": "…", "version": "…"},
+//!  "ladder": [192000, 128000, 96000, 64000]}
+//! ```
+//!
+//! Commands: `{"op": "set_queue", "items": […], "index": 0,
+//! "position_ms": 0}`, `{"op": "set_upcoming", "items": […]}`,
+//! `{"op": "precache", "items": […], "even_if_metered": false}` (fetch
+//! these into the cache for later, behind everything being played; the
+//! list replaces the one before), `{"op": "budget", "id": "cellular",
+//! "bytes": 2000000000, "period": "2026-12"}` (how much may be fetched
+//! over that network in the period named; another name starts the count
+//! again; without `bytes` it is lifted. Spent, tracks come at no more
+//! than 96 kbit/s there and nothing is fetched ahead; the event
+//! `budget_spent` says when), `{"op": "pause"}`, `{"op": "resume"}`,
+//! `{"op": "leveling", "mode": "off"|"track"|"album", "target_lufs":
+//! -18, "preamp_db": 0, "prevent_clipping": true, "never_boost": false}` (an item may say
+//! what is known of its loudness: `"level": {"gain_db": -3.1}` for a
+//! gain to use as it is, or `{"track_gain_db", "album_gain_db",
+//! "track_peak", "album_peak"}` as ReplayGain has them; heard at once),
+//! `{"op": "equalizer", "enabled": true, "preamp_db": -3, "gains": [ten,
+//! from 31 Hz to 16 kHz]}` and/or `"bands": [{"hz": 105, "gain_db": 4.5,
+//! "q": 0.7, "kind": "peak"|"low_shelf"|"high_shelf"}]`,
+//! `{"op": "output", "device": "pipewire:…", "rate": 96000,
+//! "period_ms": 100}` (which output to play through, at what rate, and
+//! how much audio it takes at a time: more saves power, less makes a
+//! change heard sooner; each left out means the system's own; playback
+//! carries on; the configuration takes the same three),
+//! `{"op": "rate_matching", "mode": "off" | "start" | "track"}` (whether
+//! the output is asked to run at the rate of what is played, so that
+//! nothing converts it: where playback begins, or as well wherever one
+//! track follows another without overlapping it; an item says its rate
+//! with `"rate": 44100`; the configuration takes `"rate_matching"` too),
+//! `{"op": "headroom", "db": -3}` (everything down by that, ahead of the
+//! equalizer), `{"op": "limiter", "on": true}`,
+//! `{"op": "speed", "speed": 1.25}` (0.5 to 2, at the track's own pitch;
+//! positions stay those of the track; no fades while it is not 1),
+//! `{"op": "seek", "position_ms":
+//! 0}`, `{"op": "next"}`, `{"op": "stop"}`, `{"op": "ceiling", "bits":
+//! 128000}` (or null), `{"op": "network", "id": "wifi:home", "online":
+//! true, "metered": false, "bits": null}` (what the device is connected
+//! through: say so whenever it changes; without a connection fetches
+//! wait at no cost, and each network's speed is remembered under its id),
+//! `{"op": "fades", "mode": "sweet"|"crossfade"|"off",
+//! "max_fade_secs": 8, "crossfade_secs": 4}`, `{"op": "configure", …}`
+//! with the fields of the configuration that have to do with the server.
+//!
+//! Questions: `{"q": "stats"}` gives counts of how often the engine has
+//! woken and the output has taken audio (`engine_wakes`,
+//! `output_pulls`), `underrun_frames` and the output's `latency_ms`;
+//! `{"q": "output"}` gives the `current`, `chosen` and
+//! `engine_rate` of the next, at once; `{"q": "outputs"}`, which looks
+//! for what there is and so takes a moment, gives `{"outputs": [{"id", "name",
+//! "system": "PipeWire", "kind": "headphones", "connection":
+//! "bluetooth", "default", "rate", "lowest_rate", "highest_rate",
+//! "exclusive"}], "current": {…}, "chosen": {…}, "engine_rate": 48000}`
+//! (`current` has a `through` as well when it follows the system's
+//! choice and the system says which output that is; the event
+//! `output_moved` says when to ask again);
+//! `{"q": "usage"}` gives `{"networks": [{"id": "wifi:home",
+//! "bytes": 123, "bits_per_second": 4.1e6}], "link_bits_per_second":
+//! 4.1e6, "cache_bytes": 456}`.
+//!
+//! An item is `{"id": 7, "path": "/a/file.flac"}`, or `{"id": 7,
+//! "jellyfin": {"id": "…", "seconds": 201.3, "bits_per_second": 900000,
+//! "container": "flac", "revision": "…"}}`, or `{"id": 7, "url": "…",
+//! "headers": {…}, "seconds": 201.3, "extension": "flac", "cache_key":
+//! "…"}`. The id comes back in events and must not be used twice in a
+//! queue.
+//!
+//! Events: `{"event": "now_playing"|"started"|"ended", "id": 7}`,
+//! `{"event": "error", "id": 7, "kind": "not_found", "message": "…"}`,
+//! `{"event": "buffering", "waiting": true}`, `{"event": "queue_ended"}`,
+//! `{"event": "quality", "id": 7, "name": "opus 128", "why": "slow",
+//! "seconds": 31.2, "cached": false}`, `{"event": "kept", "id": 7}` (a
+//! streamed track is all in the cache), `{"event": "analysed", "id": 7}`
+//! (the track has been analysed, so its joins can be planned),
+//! `{"event": "join_planned", "overlap": 5.9}` (how many seconds the
+//! next track will overlap the playing one; said again when analysis or
+//! the settings change the plan), `{"event": "output_lost"}`,
+//! `{"event": "output_restored"}`.
+//!
+//! Tracks handed over are analysed in the background for the joins
+//! between them: files at once, streamed tracks when they are all in the
+//! cache. Nothing is fetched for the sake of analysis.
+//!
+//! Events are sent from the engine's threads as things happen, so those
+//! of a queue that `set_queue` has just replaced can still arrive after
+//! it. Giving every item a new id tells them apart.
+
+use std::cell::RefCell;
+use std::ffi::{c_char, CStr, CString};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+
+use rustyamp::analyzer::{AnalysisJob, Analyzer, AnalyzerEvent, Urgency};
+use rustyamp::dsp::{Band, BandKind, EqSettings, GRAPHIC_FREQS, GRAPHIC_Q};
+use rustyamp::fades::{FadeMode, FadeSettings};
+use rustyamp::leveling::{LevelFacts, LevelMode, Leveling};
+use rustyamp::speed::{Place, SpeedControl, Speeded};
+use rustyamp::net::jellyfin::{Jellyfin, JellyfinTrack, LADDER};
+use rustyamp::net::stream::{Delivery, Stocked, StreamEvent, StreamOptions, StreamSpec, StreamTrack, Variant, Why};
+use rustyamp::net::{Budget, Net, NetOptions, Network, Request};
+use rustyamp::output::{ManualOutput, Output};
+use rustyamp::player::{Player, PlayerEvent, PlayerOptions, QueueItem, RateMatching};
+use rustyamp::store::{Namespace, Store};
+use serde_json::{json, Value};
+
+/// Given each event as a string made by this library: hand it back to
+/// [`rustyamp_free_string`] when read. Called from a thread of the
+/// engine's, so it must be safe to call from any thread.
+pub type Listener = extern "C" fn(*mut c_char);
+
+/// Where playback is. `id` is the item's.
+#[repr(C)]
+pub struct RaPosition {
+    pub id: u64,
+    pub position_us: i64,
+    pub paused: i32,
+}
+
+thread_local! {
+    static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
+}
+
+fn fail(message: impl std::fmt::Display) {
+    let text = message.to_string().replace('\0', " ");
+    LAST_ERROR.with(|slot| *slot.borrow_mut() = CString::new(text).unwrap_or_default());
+}
+
+/// The listener, kept as a number so that every thread can read it
+/// without a lock: 0 is none.
+#[derive(Default)]
+struct Ears(AtomicUsize);
+
+impl Ears {
+    fn tell(&self, event: Value) {
+        let address = self.0.load(Ordering::Acquire);
+        if address == 0 {
+            return;
+        }
+        // SAFETY: the number was a `Listener` when it was stored.
+        let listener: Listener = unsafe { std::mem::transmute::<usize, Listener>(address) };
+        if let Ok(text) = CString::new(event.to_string()) {
+            listener(text.into_raw());
+        }
+    }
+}
+
+struct Server {
+    net: Net,
+    jellyfin: Option<Jellyfin>,
+    ladder: Vec<u32>,
+}
+
+/// What analyses the tracks handed over, for the joins between them.
+struct Study {
+    analyzer: Mutex<Analyzer>,
+    /// The streamed tracks in the queue, by id: one is analysed when it
+    /// is all in the cache, which may be some time after it is handed
+    /// over.
+    streams: Mutex<HashMap<u64, StreamTrack>>,
+    better: Mutex<Better>,
+    /// The track that plays next, if it is a streamed one, and whether
+    /// its ends have been asked for: see `Study::look_ahead`.
+    next_up: Mutex<(Option<u64>, bool)>,
+}
+
+/// Tracks that were played in less than the file itself, which is
+/// fetched when there is a chance to: the next time they are the real
+/// thing, and fade as well as the rest.
+#[derive(Default)]
+struct Better {
+    wanted: std::collections::VecDeque<(u64, StreamTrack)>,
+    /// The one being fetched.
+    active: Option<(u64, Stocked)>,
+}
+
+impl Study {
+    /// Has the track that plays next analysed from its two ends, if it
+    /// is not all here and what plays now no longer wants the link: so
+    /// that the join into it is planned though it is still coming in.
+    fn look_ahead(&self) {
+        let Ok(mut next) = self.next_up.try_lock() else { return };
+        let (Some(id), false) = *next else { return };
+        let track = self.streams.lock().ok().and_then(|streams| streams.get(&id).cloned());
+        let Some(track) = track else { return };
+        if !track.link_is_free() {
+            return;
+        }
+        next.1 = true;
+        if let Some(job) = track.ahead_analysis(id) {
+            self.submit(job);
+        }
+    }
+
+    fn next_is(&self, item: Option<&Value>) {
+        let id = item.filter(|item| item.get("path").is_none()).and_then(|item| item["id"].as_u64());
+        if let Ok(mut next) = self.next_up.lock() {
+            if next.0 != id {
+                *next = (id, false);
+            }
+        }
+        self.look_ahead();
+    }
+
+    /// `id` was played in a lesser quality.
+    fn want_better(&self, id: u64) {
+        let track = self.streams.lock().ok().and_then(|streams| streams.get(&id).cloned());
+        let (Some(track), Ok(mut better)) = (track, self.better.lock()) else { return };
+        if better.wanted.iter().any(|(wanted, _)| *wanted == id) || better.active.as_ref().is_some_and(|a| a.0 == id) {
+            return;
+        }
+        if better.wanted.len() >= 32 {
+            better.wanted.pop_front();
+        }
+        better.wanted.push_back((id, track));
+        drop(better);
+        self.fetch_better(None);
+    }
+
+    /// Starts on the next of them, if none is being fetched and things
+    /// allow. `kept`: this one is in the cache now.
+    fn fetch_better(&self, kept: Option<u64>) {
+        // Not waited for: starting a fetch can lead back here.
+        let Ok(mut better) = self.better.try_lock() else { return };
+        if kept.is_some() && better.active.as_ref().map(|a| a.0) == kept {
+            better.active = None;
+        }
+        if better.active.is_some() {
+            return;
+        }
+        while let Some((id, track)) = better.wanted.pop_front() {
+            match track.stockable() {
+                None => continue,
+                Some(false) => {
+                    better.wanted.push_front((id, track));
+                    return;
+                }
+                Some(true) => {
+                    if let Some(stocked) = track.stock(false) {
+                        better.active = Some((id, stocked));
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    fn submit(&self, job: AnalysisJob) {
+        if let Ok(analyzer) = self.analyzer.lock() {
+            analyzer.submit(job, Urgency::Soon);
+        }
+    }
+}
+
+/// What a file's analysis is kept under: it changes when the file does.
+fn file_key(path: &str) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    let stamp = meta.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok());
+    let full = std::fs::canonicalize(path).ok()?;
+    Some(format!("file:{}:{}:{}", full.display(), meta.len(), stamp.map_or(0, |d| d.as_nanos())))
+}
+
+pub struct Handle {
+    player: Player,
+    /// For choosing what to play through, when it is a device.
+    device: Option<rustyamp::device::DeviceControl>,
+    study: Arc<Study>,
+    studied: Option<JoinHandle<()>>,
+    cache: Arc<Namespace>,
+    /// Where what is learnt of each network is kept.
+    memory: Arc<Namespace>,
+    network: Network,
+    /// Tracks being fetched for later: see the "precache" command.
+    stocked: Vec<Stocked>,
+    /// The speed everything plays at, and where each track that has
+    /// been opened is in itself.
+    speed: SpeedControl,
+    places: Arc<Mutex<HashMap<u64, Place>>>,
+    /// The fades asked for: at another speed than 1 there are none.
+    fades: FadeSettings,
+    lasting: Value,
+    server: Option<Server>,
+    ears: Arc<Ears>,
+    events: Option<JoinHandle<()>>,
+    /// Tells the thread that plays to nowhere, if there is one, to end.
+    stopped: Arc<AtomicBool>,
+}
+
+fn text(value: &Value) -> Option<String> {
+    value.as_str().map(str::to_string)
+}
+
+fn headers(value: &Value) -> Vec<(String, String)> {
+    value
+        .as_object()
+        .map(|map| map.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect())
+        .unwrap_or_default()
+}
+
+/// What of the first configuration holds for every one after it.
+fn lasting(config: &Value) -> Value {
+    json!({"trusted_certificates": config["trusted_certificates"], "user_agent": config["user_agent"]})
+}
+
+fn server(
+    config: &Value,
+    lasting: &Value,
+    memory: &Arc<Namespace>,
+    network: &Network,
+    ears: &Arc<Ears>,
+) -> Result<Server, String> {
+    let mut config = if config.is_object() { config.clone() } else { json!({}) };
+    for key in ["trusted_certificates", "user_agent"] {
+        if config.get(key).is_none_or(Value::is_null) && !lasting[key].is_null() {
+            config[key] = lasting[key].clone();
+        }
+    }
+    let config = &config;
+    let jellyfin = config.get("jellyfin").filter(|j| j.is_object()).map(|j| Jellyfin {
+        server: text(&j["server"]).unwrap_or_default(),
+        token: text(&j["token"]).unwrap_or_default(),
+        client: text(&j["client"]).unwrap_or_else(|| "RustyAmp".into()),
+        device: text(&j["device"]).unwrap_or_else(|| "RustyAmp".into()),
+        device_id: text(&j["device_id"]).unwrap_or_else(|| "rustyamp".into()),
+        version: text(&j["version"]).unwrap_or_else(|| env!("CARGO_PKG_VERSION").into()),
+    });
+    // Without a token the application sends its own `Authorization`,
+    // among `headers`.
+    let mut all = jellyfin.as_ref().filter(|j| !j.token.is_empty()).map(Jellyfin::headers).unwrap_or_default();
+    all.extend(headers(&config["headers"]));
+    let mut options = NetOptions { headers: all, memory: Some(memory.clone()), ..NetOptions::default() };
+    for pem in config["trusted_certificates"].as_array().into_iter().flatten() {
+        options.trusted_pem.push(pem.as_str().ok_or("a certificate that is not text")?.as_bytes().to_vec());
+    }
+    if let Some(agent) = text(&config["user_agent"]) {
+        options.user_agent = agent;
+    }
+    let net = Net::new(options).map_err(|e| e.to_string())?;
+    net.set_network(network.clone());
+    let told = ears.clone();
+    net.on_budget(move |id| told.tell(json!({"event": "budget_spent", "network": id})));
+    let ladder = match config["ladder"].as_array() {
+        Some(rungs) => rungs.iter().filter_map(|r| r.as_u64()).map(|r| r as u32).collect(),
+        None => LADDER.to_vec(),
+    };
+    Ok(Server { net, jellyfin, ladder })
+}
+
+fn why(why: Why) -> &'static str {
+    match why {
+        Why::Start => "start",
+        Why::Slow => "slow",
+        Why::Limit => "limit",
+        Why::Room => "room",
+        Why::Failed => "failed",
+        Why::Seek => "seek",
+    }
+}
+
+impl Handle {
+    fn new(config: &Value) -> Result<Self, String> {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let mut device = None;
+        let output: Box<dyn Output> = match config["output"].as_str().unwrap_or("device") {
+            "device" => {
+                let output = rustyamp::device::DeviceOutput::open(output_choice(config))?;
+                device = Some(output.control());
+                Box::new(output)
+            }
+            // Plays to nowhere at the pace of time: for tests, and for
+            // machines without a sound device.
+            "null" => {
+                let (output, pull) = ManualOutput::new(48_000);
+                let stop = stopped.clone();
+                std::thread::Builder::new()
+                    .name("rustyamp-null".into())
+                    .spawn(move || {
+                        let mut block = vec![0.0f32; 4800 * 2];
+                        while !stop.load(Ordering::Acquire) {
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                            pull.fill(&mut block);
+                        }
+                    })
+                    .map_err(|e| e.to_string())?;
+                Box::new(output.paced())
+            }
+            other => return Err(format!("no output called {other}")),
+        };
+        let cache_dir = text(&config["cache_dir"]).map_or_else(|| std::env::temp_dir().join("rustyamp"), PathBuf::from);
+        let store = Store::new(cache_dir);
+        let cache = Arc::new(store.namespace("audio", 1, config["cache_bytes"].as_u64()));
+        let options = PlayerOptions { rate_matching: rate_matching(&config["rate_matching"])?, ..PlayerOptions::default() };
+        let mut player = Player::new(output, options).map_err(|e| e.to_string())?;
+        let ears = Arc::new(Ears::default());
+        let analyses = Arc::new(rustyamp::cache::analysis_namespace(&store, None));
+        let mut analyzer = Analyzer::new(player.rate(), Some(analyses));
+        let (found, sink, told) = (analyzer.take_events(), player.analysis_sink(), ears.clone());
+        let studied = std::thread::Builder::new()
+            .name("rustyamp-studied".into())
+            .spawn(move || {
+                while let Ok(event) = found.recv() {
+                    if let AnalyzerEvent::Done { id, analysis, .. } = event {
+                        sink.set_analysis(id, analysis);
+                        told.tell(json!({"event": "analysed", "id": id}));
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        let study = Arc::new(Study { analyzer: Mutex::new(analyzer), streams: Mutex::new(HashMap::new()), better: Mutex::default(), next_up: Mutex::default() });
+        let incoming = player.take_events();
+        let told = ears.clone();
+        let events = std::thread::Builder::new()
+            .name("rustyamp-events".into())
+            .spawn(move || {
+                while let Ok(event) = incoming.recv() {
+                    let event = match event {
+                        PlayerEvent::NowPlaying { id, .. } => json!({"event": "now_playing", "id": id}),
+                        PlayerEvent::Started { id, .. } => json!({"event": "started", "id": id}),
+                        PlayerEvent::Ended { id, .. } => json!({"event": "ended", "id": id}),
+                        PlayerEvent::TrackError { id, error, .. } => json!({
+                            "event": "error", "id": id,
+                            "kind": format!("{:?}", error.kind).to_lowercase(), "message": error.message,
+                        }),
+                        PlayerEvent::TrackDamaged { id, gaps, .. } => json!({"event": "damaged", "id": id, "gaps": gaps}),
+                        PlayerEvent::Buffering { waiting } => json!({"event": "buffering", "waiting": waiting}),
+                        PlayerEvent::QueueEnded => json!({"event": "queue_ended"}),
+                        PlayerEvent::OutputLost { message } => json!({"event": "output_lost", "message": message}),
+                        PlayerEvent::OutputRestored { .. } => json!({"event": "output_restored"}),
+                        // Ask "output" for what it is now.
+                        PlayerEvent::OutputMoved => json!({"event": "output_moved"}),
+                        PlayerEvent::JoinPlanned { plan, .. } => json!({"event": "join_planned", "overlap": plan.overlap}),
+                        PlayerEvent::RateChanged { .. } => continue,
+                    };
+                    told.tell(event);
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        let memory = Arc::new(store.namespace("net", 1, None));
+        let network = Network::default();
+        let server = if config.get("jellyfin").is_some() || config.get("headers").is_some() {
+            Some(server(config, &lasting(config), &memory, &network, &ears)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            player,
+            device,
+            study,
+            studied: Some(studied),
+            cache,
+            memory,
+            network,
+            stocked: Vec::new(),
+            speed: SpeedControl::new(),
+            places: Arc::default(),
+            fades: FadeSettings::default(),
+            server,
+            lasting: lasting(config),
+            ears,
+            events: Some(events),
+            stopped,
+        })
+    }
+
+    fn net(&mut self) -> Result<&Server, String> {
+        if self.server.is_none() {
+            self.server = Some(server(&Value::Null, &self.lasting, &self.memory, &self.network, &self.ears)?);
+        }
+        Ok(self.server.as_ref().expect("just made"))
+    }
+
+    /// Has `item` play at the speed set: its analysis is of the track
+    /// as it was made, and is asked for before this.
+    fn speeded(&self, mut item: QueueItem) -> QueueItem {
+        let (open, control, places, id) = (item.open.clone(), self.speed.clone(), self.places.clone(), item.id);
+        item.open = Arc::new(move |rate| {
+            let (source, place) = Speeded::new(open(rate)?, rate, control.clone());
+            if let Ok(mut places) = places.lock() {
+                if places.len() > 256 {
+                    let newest = places.keys().copied().max().unwrap_or(0);
+                    places.retain(|id, _| id + 128 > newest);
+                }
+                places.insert(id, place);
+            }
+            Ok(Box::new(source) as Box<dyn rustyamp::source::PcmSource>)
+        });
+        item
+    }
+
+    /// The frame of its track that the player's `frame` of `id` is.
+    fn track_frame(&self, id: u64, frame: u64) -> u64 {
+        let place = self.places.lock().ok().and_then(|places| places.get(&id).cloned());
+        place.map_or(frame, |place| place.track_frame(frame))
+    }
+
+    /// The fades asked for, or none while the speed is not 1: the joins
+    /// are planned from the tracks as they were made.
+    fn apply_fades(&self) {
+        let mut fades = self.fades;
+        if self.speed.get() != 1.0 {
+            fades.mode = FadeMode::Off;
+        }
+        self.player.set_fades(fades.sanitized());
+    }
+
+    fn item(&mut self, item: &Value) -> Result<QueueItem, String> {
+        let mut made = self.item_unleveled(item)?;
+        // What the caller knows of its loudness, for leveling.
+        let level = &item["level"];
+        if level.is_object() {
+            let number = |name: &str| level[name].as_f64().map(|v| v as f32);
+            made.level = LevelFacts {
+                fixed_gain_db: number("gain_db"),
+                track_gain_db: number("track_gain_db"),
+                album_gain_db: number("album_gain_db"),
+                track_peak: number("track_peak"),
+                album_peak: number("album_peak"),
+                ..made.level
+            };
+        }
+        // The rate it is stored at, for an output that follows it.
+        made.rate = item["rate"].as_u64().map(|rate| rate as u32).filter(|rate| (8_000..=768_000).contains(rate));
+        Ok(made)
+    }
+
+    fn item_unleveled(&mut self, item: &Value) -> Result<QueueItem, String> {
+        let id = item["id"].as_u64().ok_or("an item without an id")?;
+        if let Some(path) = item["path"].as_str() {
+            let item = QueueItem::file(id, path);
+            self.study.submit(AnalysisJob { id, open: item.open.clone(), key: file_key(path), ends: None });
+            return Ok(self.speeded(item));
+        }
+        let ears = self.ears.clone();
+        let study = Arc::downgrade(&self.study);
+        let options = StreamOptions {
+            listener: Some(Arc::new(move |event| {
+                ears.tell(match event {
+                    StreamEvent::Playing { variant, name, seconds, why: reason, cached } => {
+                        if variant > 0 && !cached {
+                            if let Some(study) = study.upgrade() {
+                                study.want_better(id);
+                            }
+                        }
+                        json!({
+                            "event": "quality", "id": id, "name": name, "why": why(reason), "seconds": seconds, "cached": cached,
+                        })
+                    }
+                    StreamEvent::Waiting { seconds } => json!({"event": "waiting", "id": id, "seconds": seconds}),
+                    StreamEvent::Kept { name, .. } => {
+                        // All of it is here: it can be analysed now.
+                        if let Some(study) = study.upgrade() {
+                            let track = study.streams.lock().ok().and_then(|streams| streams.get(&id).cloned());
+                            if let Some(job) = track.and_then(|track| track.analysis(id)) {
+                                study.submit(job);
+                            }
+                            study.fetch_better(Some(id));
+                            // What played is all here: the link is free.
+                            study.look_ahead();
+                        }
+                        json!({"event": "kept", "id": id, "name": name})
+                    }
+                });
+            })),
+            ..StreamOptions::default()
+        };
+        let cache = self.cache.clone();
+        let server = self.net()?;
+        let spec = if let Some(track) = item.get("jellyfin").filter(|t| t.is_object()) {
+            let jellyfin = server.jellyfin.as_ref().ok_or("a Jellyfin item, and no Jellyfin server configured")?;
+            let track = JellyfinTrack {
+                id: text(&track["id"]).ok_or("a Jellyfin item without its id")?,
+                seconds: track["seconds"].as_f64(),
+                bits_per_second: track["bits_per_second"].as_u64().map(|b| b as u32),
+                container: text(&track["container"]),
+                revision: text(&track["revision"]),
+            };
+            jellyfin.spec(&track, &server.ladder)
+        } else if let Some(url) = item["url"].as_str() {
+            StreamSpec {
+                variants: vec![Variant {
+                    name: "original".into(),
+                    bits_per_second: item["bits_per_second"].as_u64().unwrap_or(1_000_000) as u32,
+                    delivery: Delivery::File(Request { url: url.to_string(), headers: headers(&item["headers"]) }),
+                    extension: text(&item["extension"]),
+                    cache_key: text(&item["cache_key"]),
+                }],
+                seconds: item["seconds"].as_f64(),
+            }
+        } else {
+            return Err(format!("item {id} has neither a path, a Jellyfin id nor a URL"));
+        };
+        let track = StreamTrack::new(&server.net, &cache, spec, options);
+        let item = track.item(id);
+        if let Some(job) = track.analysis(id) {
+            self.study.submit(job);
+        }
+        if let Ok(mut streams) = self.study.streams.lock() {
+            streams.insert(id, track);
+        }
+        Ok(self.speeded(item))
+    }
+
+    /// Answers a question about the engine, as JSON.
+    fn query(&mut self, question: &Value) -> Result<Value, String> {
+        fn told(info: &rustyamp::device::OutputInfo) -> Value {
+            json!({
+                "id": info.id, "name": info.name, "system": info.system, "kind": info.kind,
+                "connection": info.connection, "default": info.is_default, "rate": info.rate,
+                "lowest_rate": info.rates.0, "highest_rate": info.rates.1, "exclusive": info.exclusive,
+                "through": info.through.as_deref().map(told),
+            })
+        }
+        match question["q"].as_str().ok_or("a question without a q")? {
+            // How often the engine and the output have woken, for
+            // seeing what a setting costs.
+            "stats" => {
+                let stats = self.player.stats();
+                Ok(json!({
+                    "engine_wakes": stats.engine_wakes, "blocks": stats.blocks, "plain_blocks": stats.plain_blocks,
+                    "decode_bursts": stats.decode_bursts, "output_pulls": stats.output.pulls,
+                    "underrun_frames": stats.output.underrun_frames,
+                    "latency_ms": stats.output.latency_frames * 1000 / u64::from(self.player.rate().max(1)),
+                }))
+            }
+            // "outputs" looks for what there is, which takes a moment:
+            // "output" says only what is in use.
+            which @ ("outputs" | "output") => {
+                let mut outputs = if which == "outputs" { rustyamp::device::outputs() } else { Vec::new() };
+                let current = self.device.as_ref().and_then(|device| device.current());
+                let choice = self.device.as_ref().map(|device| device.choice()).unwrap_or_default();
+                // A card played through directly cannot be seen by a
+                // look meanwhile: it is there all the same.
+                if let Some(current) = current.as_ref().filter(|_| which == "outputs") {
+                    if !current.is_default && !outputs.iter().any(|output| output.id == current.id) {
+                        outputs.push(current.clone());
+                    }
+                }
+                let mut answer = json!({
+                    "current": current.as_ref().map(told),
+                    "chosen": {"device": choice.device, "rate": choice.rate, "period_ms": choice.period_ms},
+                    "engine_rate": self.player.rate(),
+                });
+                if which == "outputs" {
+                    answer["outputs"] = outputs.iter().map(told).collect();
+                }
+                Ok(answer)
+            }
+            "usage" => {
+                let (networks, link) = match self.server.as_ref() {
+                    Some(server) => (server.net.usage(), server.net.meter().speed()),
+                    None => (Vec::new(), None),
+                };
+                let networks: Vec<Value> = networks
+                    .into_iter()
+                    .map(|n| {
+                        json!({
+                            "id": n.id, "bytes": n.bytes, "bits_per_second": n.bits_per_second,
+                            "budget_bytes": n.budget.as_ref().map(|b| b.bytes),
+                            "period": n.budget.as_ref().map(|b| b.period.clone()),
+                            "period_bytes": n.period_bytes,
+                        })
+                    })
+                    .collect();
+                let kept = self.cache.usage();
+                Ok(json!({
+                    "networks": networks,
+                    "link_bits_per_second": link.map(|speed| speed.bits_per_second),
+                    "http3_servers": self.server.as_ref().map(|server| server.net.http3_servers()).unwrap_or_default(),
+                    "cache_bytes": kept.bytes,
+                }))
+            }
+            other => Err(format!("no question called {other}")),
+        }
+    }
+
+    fn items(&mut self, list: &Value) -> Result<Vec<QueueItem>, String> {
+        list.as_array().ok_or("no items")?.iter().map(|item| self.item(item)).collect()
+    }
+
+    fn command(&mut self, command: &Value) -> Result<(), String> {
+        // A place in a track, as the player counts it: at twice the
+        // speed, half as many frames in.
+        let speed = self.speed.get();
+        let frames =
+            |ms: &Value, rate: u32| (ms.as_f64().unwrap_or(0.0).max(0.0) / 1000.0 * f64::from(rate) / speed) as u64;
+        match command["op"].as_str().ok_or("a command without an op")? {
+            "set_queue" => {
+                // Nothing of the old queue is waited for any more.
+                if let Ok(analyzer) = self.study.analyzer.lock() {
+                    analyzer.clear();
+                }
+                if let Ok(mut streams) = self.study.streams.lock() {
+                    streams.clear();
+                }
+                let items = self.items(&command["items"])?;
+                let index = command["index"].as_u64().unwrap_or(0) as usize;
+                let frame = frames(&command["position_ms"], self.player.rate());
+                self.player.set_queue(items, index, frame);
+                self.study.next_is(command["items"].get(index + 1));
+            }
+            "set_upcoming" => {
+                if let Ok(mut streams) = self.study.streams.lock() {
+                    // Enough to cover what may still be playing.
+                    if streams.len() > 64 {
+                        let newest = streams.keys().copied().max().unwrap_or(0);
+                        streams.retain(|id, _| id + 64 > newest);
+                    }
+                }
+                let items = self.items(&command["items"])?;
+                self.player.set_upcoming(items);
+                self.study.next_is(command["items"].get(0));
+            }
+            "precache" => {
+                // Those no longer asked for are let go; one that was
+                // well on its way is finished all the same.
+                let even_if_metered = command["even_if_metered"].as_bool().unwrap_or(false);
+                let mut stocked = Vec::new();
+                for item in command["items"].as_array().ok_or("no items")? {
+                    if item.get("path").is_some() {
+                        continue;
+                    }
+                    let id = item["id"].as_u64().ok_or("an item without an id")?;
+                    self.item(item)?;
+                    let track = self.study.streams.lock().ok().and_then(|streams| streams.get(&id).cloned());
+                    stocked.extend(track.and_then(|track| track.stock(even_if_metered)));
+                }
+                self.stocked = stocked;
+            }
+            "pause" => self.player.pause(),
+            "resume" => self.player.resume(),
+            "seek" => self.player.seek(frames(&command["position_ms"], self.player.rate())),
+            "next" => self.player.next(),
+            "stop" => self.player.stop(),
+            "ceiling" => {
+                self.net()?.net.set_ceiling(command["bits"].as_u64().map(|b| b as u32));
+                self.study.fetch_better(None);
+            }
+            "fades" => {
+                let mut fades = FadeSettings::default();
+                match command["mode"].as_str() {
+                    Some("sweet") => fades.mode = FadeMode::Sweet,
+                    Some("crossfade") => fades.mode = FadeMode::Crossfade,
+                    Some("off") => fades.mode = FadeMode::Off,
+                    Some(other) => return Err(format!("no fade mode called {other}")),
+                    None => {}
+                }
+                if let Some(secs) = command["max_fade_secs"].as_f64() {
+                    fades.max_fade_secs = secs as f32;
+                }
+                if let Some(secs) = command["crossfade_secs"].as_f64() {
+                    fades.crossfade_secs = secs as f32;
+                }
+                self.fades = fades;
+                self.apply_fades();
+            }
+            "leveling" => {
+                let mut leveling = Leveling::default();
+                leveling.mode = match command["mode"].as_str() {
+                    Some("off") | None => LevelMode::Off,
+                    Some("track") => LevelMode::Track,
+                    Some("album") => LevelMode::Album,
+                    Some(other) => return Err(format!("no leveling mode called {other}")),
+                };
+                if let Some(lufs) = command["target_lufs"].as_f64() {
+                    leveling.target_lufs = lufs as f32;
+                }
+                if let Some(db) = command["preamp_db"].as_f64() {
+                    leveling.preamp_db = db as f32;
+                }
+                if let Some(prevent) = command["prevent_clipping"].as_bool() {
+                    leveling.prevent_clipping = prevent;
+                }
+                if let Some(never) = command["never_boost"].as_bool() {
+                    leveling.never_boost = never;
+                }
+                self.player.set_leveling(leveling);
+            }
+            "equalizer" => {
+                let number = |value: &Value, what: &str| value.as_f64().map(|v| v as f32).ok_or(format!("a band without {what}"));
+                let mut bands = Vec::new();
+                if let Some(gains) = command["gains"].as_array() {
+                    // Ten gains, one for each octave from 31 Hz to 16 kHz.
+                    if gains.len() != GRAPHIC_FREQS.len() {
+                        return Err(format!("{} gains for {} bands", gains.len(), GRAPHIC_FREQS.len()));
+                    }
+                    for (freq, gain) in GRAPHIC_FREQS.iter().zip(gains) {
+                        bands.push(Band { kind: BandKind::Peak, freq: *freq, gain_db: number(gain, "a gain")?, q: GRAPHIC_Q });
+                    }
+                }
+                for band in command["bands"].as_array().into_iter().flatten() {
+                    let kind = match band["kind"].as_str() {
+                        Some("peak") | None => BandKind::Peak,
+                        Some("low_shelf") => BandKind::LowShelf,
+                        Some("high_shelf") => BandKind::HighShelf,
+                        Some(other) => return Err(format!("no kind of band called {other}")),
+                    };
+                    let (freq, gain_db) = (number(&band["hz"], "a frequency")?, number(&band["gain_db"], "a gain")?);
+                    let q = band["q"].as_f64().map_or(if kind == BandKind::Peak { 1.41 } else { 0.71 }, |q| q as f32);
+                    if !(freq.is_finite() && freq > 0.0 && gain_db.is_finite() && q.is_finite() && q > 0.0) {
+                        return Err(format!("a band at {freq} Hz of {gain_db} dB and Q {q}"));
+                    }
+                    bands.push(Band { kind, freq, gain_db: gain_db.clamp(-30.0, 30.0), q });
+                }
+                if bands.len() > 64 {
+                    return Err(format!("{} bands: 64 at most", bands.len()));
+                }
+                let preamp_db = (command["preamp_db"].as_f64().unwrap_or(0.0) as f32).clamp(-30.0, 30.0);
+                // With every band at nothing it is out of the path, its
+                // preamp too, as in the reference player.
+                let flat = bands.iter().all(|band| band.gain_db == 0.0);
+                let enabled = command["enabled"].as_bool().unwrap_or(true) && !flat;
+                self.player.set_equalizer(EqSettings { enabled, preamp_db, bands });
+            }
+            "output" => {
+                let device = self.device.as_ref().ok_or("the output is not a device")?;
+                device.choose(output_choice(command));
+                self.player.look_at_output();
+            }
+            "headroom" => self.player.set_headroom(command["db"].as_f64().ok_or("headroom: how many dB?")? as f32),
+            "limiter" => self.player.set_limiter(command["on"].as_bool().ok_or("limiter: on or off?")?),
+            "rate_matching" => self.player.set_rate_matching(rate_matching(&command["mode"])?),
+            "speed" => {
+                let speed = command["speed"].as_f64().ok_or("no speed")?;
+                if !(speed.is_finite() && speed > 0.0) {
+                    return Err(format!("a speed of {speed}"));
+                }
+                // Where the listener is, found before the change and
+                // gone to after it: what was read ahead at the old
+                // speed is let go, and the new one is heard at once.
+                let at = self.player.position().map(|p| self.track_frame(p.id, p.frame));
+                self.speed.set(speed);
+                self.apply_fades();
+                if let Some(at) = at {
+                    self.player.seek((at as f64 / self.speed.get()) as u64);
+                }
+            }
+            "configure" => {
+                // What the old one counted is written down for the new.
+                if let Some(old) = self.server.as_ref() {
+                    old.net.remember();
+                }
+                self.server = Some(server(command, &self.lasting, &self.memory, &self.network, &self.ears)?);
+            }
+            "network" => {
+                self.network = Network {
+                    id: text(&command["id"]),
+                    online: command["online"].as_bool().unwrap_or(true),
+                    metered: command["metered"].as_bool().unwrap_or(false),
+                    told_bits_per_second: command["bits"].as_f64(),
+                };
+                if let Some(server) = self.server.as_ref() {
+                    server.net.set_network(self.network.clone());
+                }
+                self.study.fetch_better(None);
+            }
+            "budget" => {
+                let id = text(&command["id"]).ok_or("a budget for no network")?;
+                let budget = match command["bytes"].as_u64() {
+                    Some(bytes) => Some(Budget { bytes, period: text(&command["period"]).unwrap_or_default() }),
+                    None => None,
+                };
+                self.net()?.net.set_budget(&id, budget);
+            }
+            other => return Err(format!("no command called {other}")),
+        }
+        Ok(())
+    }
+}
+
+/// "off", "start" or "track": see [`RateMatching`].
+fn rate_matching(mode: &Value) -> Result<RateMatching, String> {
+    match mode.as_str() {
+        None | Some("off") => Ok(RateMatching::Off),
+        Some("start") => Ok(RateMatching::OnStart),
+        Some("track") => Ok(RateMatching::EachTrack),
+        Some(other) => Err(format!("no way of matching rates called {other}")),
+    }
+}
+
+/// Which device to play through and how, as a configuration or an
+/// "output" command says it.
+fn output_choice(from: &Value) -> rustyamp::device::OutputChoice {
+    rustyamp::device::OutputChoice {
+        device: text(&from["device"]),
+        rate: from["rate"].as_u64().map(|rate| rate as u32).filter(|rate| *rate >= 8000),
+        period_ms: from["period_ms"].as_u64().map(|ms| ms as u32).filter(|ms| *ms > 0),
+    }
+}
+
+fn parse(json: *const c_char) -> Result<Value, String> {
+    if json.is_null() {
+        return Ok(Value::Null);
+    }
+    // SAFETY: the caller gives a string that ends in a zero byte.
+    let text = unsafe { CStr::from_ptr(json) }.to_str().map_err(|e| e.to_string())?;
+    serde_json::from_str(text).map_err(|e| e.to_string())
+}
+
+/// Starts an engine. `config` is JSON, or null for the defaults. Null
+/// comes back if it could not be started: see [`rustyamp_last_error`].
+///
+/// # Safety
+/// `config` is null or a string that ends in a zero byte.
+#[no_mangle]
+pub unsafe extern "C" fn rustyamp_new(config: *const c_char) -> *mut Handle {
+    let made = catch_unwind(|| parse(config).and_then(|config| Handle::new(&config)));
+    match made {
+        Ok(Ok(handle)) => Box::into_raw(Box::new(handle)),
+        Ok(Err(message)) => {
+            fail(message);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            fail("the engine could not be started");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Stops the engine and gives up everything it held. The listener is not
+/// called after this returns.
+///
+/// # Safety
+/// `handle` came from [`rustyamp_new`] and is not used again.
+#[no_mangle]
+pub unsafe extern "C" fn rustyamp_free(handle: *mut Handle) {
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: as the caller promises.
+    let mut handle = unsafe { Box::from_raw(handle) };
+    handle.ears.0.store(0, Ordering::Release);
+    handle.stopped.store(true, Ordering::Release);
+    let events = handle.events.take();
+    let studied = handle.studied.take();
+    if let Ok(mut streams) = handle.study.streams.lock() {
+        streams.clear();
+    }
+    let _ = catch_unwind(AssertUnwindSafe(move || {
+        drop(handle);
+        if let Some(studied) = studied {
+            let _ = studied.join();
+        }
+        // The player is gone, so its events have come to an end.
+        if let Some(events) = events {
+            let _ = events.join();
+        }
+    }));
+}
+
+/// Says where events go; null for nowhere.
+///
+/// # Safety
+/// `handle` came from [`rustyamp_new`].
+#[no_mangle]
+pub unsafe extern "C" fn rustyamp_set_listener(handle: *mut Handle, listener: Option<Listener>) {
+    // SAFETY: as the caller promises.
+    if let Some(handle) = unsafe { handle.as_ref() } {
+        handle.ears.0.store(listener.map_or(0, |l| l as usize), Ordering::Release);
+    }
+}
+
+/// Gives the engine a command, as JSON. 0 if it was taken, -1 if not:
+/// see [`rustyamp_last_error`].
+///
+/// # Safety
+/// `handle` came from [`rustyamp_new`]; `command` ends in a zero byte.
+#[no_mangle]
+pub unsafe extern "C" fn rustyamp_command(handle: *mut Handle, command: *const c_char) -> i32 {
+    // SAFETY: as the caller promises.
+    let Some(handle) = (unsafe { handle.as_mut() }) else {
+        fail("no engine");
+        return -1;
+    };
+    let done = catch_unwind(AssertUnwindSafe(|| parse(command).and_then(|command| handle.command(&command))));
+    match done {
+        Ok(Ok(())) => 0,
+        Ok(Err(message)) => {
+            fail(message);
+            -1
+        }
+        Err(_) => {
+            fail("the command failed");
+            -1
+        }
+    }
+}
+
+/// Asks the engine something, as JSON, and gives the answer as JSON: a
+/// string to hand back to [`rustyamp_free_string`]. Null if it could not
+/// be answered: see [`rustyamp_last_error`].
+///
+/// # Safety
+/// `handle` came from [`rustyamp_new`]; `question` ends in a zero byte.
+#[no_mangle]
+pub unsafe extern "C" fn rustyamp_query(handle: *mut Handle, question: *const c_char) -> *mut c_char {
+    // SAFETY: as the caller promises.
+    let Some(handle) = (unsafe { handle.as_mut() }) else {
+        fail("no engine");
+        return std::ptr::null_mut();
+    };
+    let done = catch_unwind(AssertUnwindSafe(|| parse(question).and_then(|question| handle.query(&question))));
+    match done {
+        Ok(Ok(answer)) => CString::new(answer.to_string()).map_or(std::ptr::null_mut(), CString::into_raw),
+        Ok(Err(message)) => {
+            fail(message);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            fail("the question failed");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Where playback is: 1 and `out` filled in, or 0 if nothing is playing.
+///
+/// # Safety
+/// `handle` came from [`rustyamp_new`]; `out` points at an [`RaPosition`].
+#[no_mangle]
+pub unsafe extern "C" fn rustyamp_position(handle: *const Handle, out: *mut RaPosition) -> i32 {
+    // SAFETY: as the caller promises.
+    let (Some(handle), Some(out)) = (unsafe { handle.as_ref() }, unsafe { out.as_mut() }) else { return 0 };
+    out.paused = i32::from(handle.player.is_paused());
+    match handle.player.position() {
+        Some(position) => {
+            out.id = position.id;
+            let frame = handle.track_frame(position.id, position.frame);
+            out.position_us = (frame as f64 / f64::from(position.rate.max(1)) * 1e6) as i64;
+            1
+        }
+        None => 0,
+    }
+}
+
+/// Sets the volume: 1.0 is the audio as it is, 0.0 silence.
+///
+/// # Safety
+/// `handle` came from [`rustyamp_new`].
+#[no_mangle]
+pub unsafe extern "C" fn rustyamp_set_volume(handle: *const Handle, volume: f32) {
+    // SAFETY: as the caller promises.
+    if let Some(handle) = unsafe { handle.as_ref() } {
+        handle.player.set_volume(volume);
+    }
+}
+
+/// What went wrong in the last call on this thread that said it failed.
+/// The string is this library's and stays good until the next call here.
+#[no_mangle]
+pub extern "C" fn rustyamp_last_error() -> *const c_char {
+    LAST_ERROR.with(|slot| slot.borrow().as_ptr())
+}
+
+/// Gives back a string the listener was handed.
+///
+/// # Safety
+/// `text` was given to the listener, and is not used again.
+#[no_mangle]
+pub unsafe extern "C" fn rustyamp_free_string(text: *mut c_char) {
+    if !text.is_null() {
+        // SAFETY: as the caller promises.
+        drop(unsafe { CString::from_raw(text) });
+    }
+}
+
+/// The version of the engine, as "0.1.0".
+#[no_mangle]
+pub extern "C" fn rustyamp_version() -> *const c_char {
+    concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast()
+}
+
+/// Android: the engine reaches the system through the Java side for two
+/// things, the certificates it trusts (so that ones the user installed
+/// count) and the audio devices. Both need the application's context,
+/// once, before the first engine is made.
+///
+/// The application has a class `org.rustyamp.RustyAmp` with
+/// `@JvmStatic external fun init(context: Context): Int`, loads this
+/// library (`System.loadLibrary("rustyamp")`) and calls it with its
+/// application context; 1 comes back if all is well. Its Gradle build
+/// has the `org.rustls:rustls-platform-verifier` component of the version
+/// `Cargo.lock` gives for `rustls-platform-verifier-android`.
+#[cfg(target_os = "android")]
+mod android {
+    use jni::objects::{JClass, JObject};
+    use jni::EnvUnowned;
+    use std::sync::Once;
+
+    static CONTEXT: Once = Once::new();
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_rustyamp_RustyAmp_init<'caller>(
+        mut env: EnvUnowned<'caller>,
+        _class: JClass<'caller>,
+        context: JObject<'caller>,
+    ) -> i32 {
+        let outcome = env.with_env(|env| -> Result<(), jni::errors::Error> {
+            let kept = env.new_global_ref(&context)?;
+            let vm = env.get_java_vm()?;
+            CONTEXT.call_once(|| {
+                // SAFETY: the virtual machine lives as long as the
+                // process, and the reference to the context is global
+                // and never given back; it is set once.
+                unsafe { ndk_context::initialize_android_context(vm.get_raw().cast(), kept.into_raw().cast()) };
+            });
+            rustls_platform_verifier::android::init_with_env(env, context)?;
+            Ok(())
+        });
+        i32::from(matches!(outcome.into_outcome(), jni::Outcome::Ok(())))
+    }
+}
