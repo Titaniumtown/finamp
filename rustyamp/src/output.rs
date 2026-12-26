@@ -65,6 +65,9 @@ pub(crate) struct Shared {
     /// Whether to look for a quiet moment, and whether there is one now.
     seek_quiet: AtomicBool,
     quiet_now: AtomicBool,
+    /// How long hardware that is handed audio far ahead took to begin,
+    /// the last time, in microseconds.
+    began_in: AtomicU64,
 }
 
 /// The engine's end of the output buffer.
@@ -178,6 +181,7 @@ pub fn buffer(rate: u32, buffer_secs: f32, wake_below_secs: f32, engine: Thread)
         rate,
         seek_quiet: AtomicBool::new(false),
         quiet_now: AtomicBool::new(false),
+        began_in: AtomicU64::new(100_000),
     });
     let feed = Feed { tx, shared: shared.clone(), fed: 0 };
     let steps = ((FADE_SECS * rate as f32) as u32).max(1);
@@ -364,6 +368,10 @@ impl Shared {
         }
     }
 
+    pub(crate) fn began_in(&self) -> Duration {
+        Duration::from_micros(self.began_in.load(Ordering::Relaxed))
+    }
+
     pub(crate) fn quiet_now(&self) -> bool {
         self.quiet_now.load(Ordering::Relaxed)
     }
@@ -449,6 +457,12 @@ impl Drain {
         self.shared.heard_by_clock()
     }
 
+    /// Hardware that is handed audio far ahead has begun, `took` after it
+    /// was asked to.
+    pub(crate) fn note_beginning(&self, took: Duration) {
+        self.shared.began_in.store(took.as_micros().min(1_000_000) as u64, Ordering::Relaxed);
+    }
+
     /// Paused, and silent already.
     pub(crate) fn be_paused(&mut self) {
         self.level = 0;
@@ -493,10 +507,35 @@ impl Drain {
         old + new
     }
 
+    /// How many of the frames that wait, up to `most`, are silent from the
+    /// next one on; and whether all that wait are.
+    pub(crate) fn silence_ahead(&mut self, most: usize) -> (usize, bool) {
+        let most = most * CHANNELS;
+        let mut old = vec![0.0; self.again.min(most)];
+        if !old.is_empty() {
+            self.past.copy(self.again, &mut old);
+        }
+        let new = (most - old.len()).min(self.rx.slots());
+        let ready = self.ready();
+        // Looked at and left there.
+        let Ok(chunk) = self.rx.read_chunk(new) else { return (0, false) };
+        let (first, second) = chunk.as_slices();
+        let silent = old.iter().chain(first).chain(second).take_while(|s| s.abs() <= NOTHING).count();
+        (silent / CHANNELS, silent == ready)
+    }
+
+    /// Passes over up to `frames` of silence that are next, to make up for
+    /// silence of that length that was heard while the output changed. What
+    /// comes after it still fades in before it is loud.
+    pub(crate) fn make_up(&mut self, frames: usize) {
+        let fade = self.fade_frames();
+        let (silent, _) = self.silence_ahead(frames + fade);
+        self.skip(silent.saturating_sub(fade).min(frames) * CHANNELS);
+        self.shared.taken.store(self.taken, Ordering::Release);
+    }
+
     /// Looks for a moment of silence in what is played.
     fn note_quiet(&mut self, out: &[f32], silent: bool) {
-        /// About -60 dB.
-        const NOTHING: f32 = 0.001;
         let loud = silent || out.iter().any(|s| s.abs() > NOTHING);
         self.quiet_for = if loud { 0 } else { self.quiet_for + out.len() / CHANNELS };
         // Long enough not to be a wave passing through zero.
@@ -702,6 +741,9 @@ impl Drain {
         out[at..].fill(0.0);
     }
 }
+
+/// What is no louder than this counts as silence: about -60 dB.
+const NOTHING: f32 = 0.001;
 
 /// Fades `out` from `at` towards `to`, both between 0 (silence) and 1
 /// (as it is), at a pace that takes `frames` for all the way. Returns

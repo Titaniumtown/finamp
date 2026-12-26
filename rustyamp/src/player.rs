@@ -35,8 +35,12 @@ const UNKNOWN_FRAMES: u64 = u64::MAX / 4;
 /// By when an output has changed how much it takes at a time: a few of
 /// the blocks it took before.
 const SHORTENS_WITHIN: Duration = Duration::from_millis(350);
-/// How long to look for a silent moment for a change that makes a gap.
+/// How long to look for a silent moment for a change that makes a gap, and
+/// for how long of that only for a silence that is longer than the gap.
 const QUIET_WITHIN: Duration = Duration::from_secs(60);
+const LONG_QUIET_WITHIN: Duration = Duration::from_secs(30);
+/// The same for a change that can wait for as long as it takes.
+const LONG_QUIET_IN_SIGHT: Duration = Duration::from_secs(5);
 /// While a source is behind, playback holds once less than this is left in
 /// the output buffer, and starts again when the source has this much ready.
 const HOLD_BELOW_SECS: f32 = 0.1;
@@ -776,6 +780,8 @@ struct Engine {
     power: PowerUse,
     /// The output has yet to be told that it is in sight again.
     to_shorten: bool,
+    /// When it came into sight.
+    sight_since: Instant,
     /// The output has audio handed over seconds ahead.
     far_ahead: bool,
     /// Since when it could be.
@@ -930,6 +936,7 @@ impl Engine {
             silent_since: None,
             power: PowerUse::default(),
             to_shorten: false,
+            sight_since: Instant::now(),
             far_ahead: false,
             calm_since: None,
             ahead_ready: None,
@@ -1609,7 +1616,7 @@ impl Engine {
             }
             Command::SetPower(power) => {
                 if power.in_sight && !self.power.in_sight {
-                    self.to_shorten = true;
+                    (self.to_shorten, self.sight_since) = (true, Instant::now());
                 } else if !power.in_sight && self.power.in_sight {
                     if std::mem::take(&mut self.to_shorten) {
                         self.feed.shared().seek_quiet(false);
@@ -2021,15 +2028,41 @@ impl Engine {
             if !shared.quiet_now() || self.starting || self.held_since.is_some() {
                 return;
             }
+            if self.sight_since.elapsed() < LONG_QUIET_IN_SIGHT && !self.is_quiet_for(SHORTENS_WITHIN) {
+                return;
+            }
+            let (since, latency) = (Instant::now(), shared.latency_frames());
             self.feed.set_hold(true);
             self.output.in_sight(true);
             thread::sleep(SHORTENS_WITHIN);
+            // What the output passed over was silence as well.
+            let passed = latency.saturating_sub(shared.latency_frames());
+            self.make_up(since.elapsed(), passed);
             self.feed.set_hold(false);
             shared.seek_quiet(false);
         } else {
             self.output.in_sight(true);
         }
         self.to_shorten = false;
+    }
+
+    /// Whether what comes next is silent for `gap`, as far as it is known.
+    fn is_quiet_for(&self, gap: Duration) -> bool {
+        let frames = (gap.as_secs_f64() * f64::from(self.rate)) as usize;
+        self.drain.lock().is_ok_and(|mut drain| {
+            let (silent, all) = drain.silence_ahead(frames);
+            silent >= frames || (all && silent > 0)
+        })
+    }
+
+    /// Takes the silence of a change that took `gap` out of the silence it
+    /// was made in, so that the music goes on when it would have. `played`:
+    /// frames of the track that were heard, or dropped, meanwhile.
+    fn make_up(&mut self, gap: Duration, played: u64) {
+        let frames = (gap.as_secs_f64() * f64::from(self.rate)) as u64;
+        if let Ok(mut drain) = self.drain.lock() {
+            drain.make_up(frames.saturating_sub(played) as usize);
+        }
     }
 
     /// Hands audio over seconds ahead, once it is allowed and nothing has
@@ -2062,11 +2095,18 @@ impl Engine {
         if !shared.quiet_now() && calm_for < self.options.ahead_after + QUIET_WITHIN {
             return;
         }
+        const TO_BE_SURE: Duration = Duration::from_millis(20);
+        let gap = TO_BE_SURE + shared.began_in();
+        if calm_for < self.options.ahead_after + LONG_QUIET_WITHIN && !self.is_quiet_for(gap) {
+            return;
+        }
         // What the output has is played out first.
+        let (since, latency) = (Instant::now(), shared.latency_frames());
         self.feed.set_hold(true);
         let has = Duration::from_secs_f64(shared.latency_frames() as f64 / f64::from(self.rate.max(1)));
-        thread::sleep(has.min(Duration::from_millis(400)) + Duration::from_millis(20));
+        thread::sleep(has.min(Duration::from_millis(400)) + TO_BE_SURE);
         self.output.stop();
+        self.make_up(since.elapsed() + shared.began_in(), latency);
         self.feed.set_hold(false);
         shared.seek_quiet(false);
         match self.output.start_far_ahead(self.drain.clone()) {

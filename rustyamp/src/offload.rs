@@ -102,6 +102,7 @@ impl Offload {
             rate,
             handed: 0,
             started: false,
+            asked: Some(Instant::now()),
         };
         let thread = thread::Builder::new()
             .name("rustyamp-offload".into())
@@ -142,6 +143,8 @@ struct Writer {
     /// Frames made ready for the track so far.
     handed: u64,
     started: bool,
+    /// When this was started, until it is known when the track began.
+    asked: Option<Instant>,
 }
 
 impl Writer {
@@ -203,8 +206,14 @@ impl Writer {
 
     /// Lets the engine know what is being heard, and that it moves on by
     /// itself.
-    fn tell_time(&self, heard: Option<u64>) {
+    fn tell_time(&mut self, heard: Option<u64>) {
         let Some(heard) = heard.filter(|_| self.started) else { return };
+        if heard > 0 {
+            if let (Some(asked), Ok(drain)) = (self.asked.take(), self.drain.lock()) {
+                let since = Duration::from_secs_f64(heard as f64 / f64::from(self.rate));
+                drain.note_beginning(asked.elapsed().saturating_sub(since));
+            }
+        }
         let frame = self.ledger.lock().map(|mut ledger| ledger.frame(heard));
         if let (Ok(frame), Ok(drain)) = (frame, self.drain.lock()) {
             drain.set_clock(Some((frame, Instant::now())));

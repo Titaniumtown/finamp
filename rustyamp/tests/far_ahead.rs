@@ -24,6 +24,19 @@ struct Room {
     skips: AtomicBool,
     lose: AtomicBool,
     unseen: AtomicBool,
+    /// How long the hardware takes to begin, and since when nothing plays:
+    /// that time is heard as silence.
+    begins_after: Mutex<Duration>,
+    stopped: Mutex<Option<Instant>>,
+}
+
+impl Room {
+    fn nothing_until(&self, now: Instant) {
+        if let Some(since) = self.stopped.lock().unwrap().take() {
+            let frames = (now.saturating_duration_since(since).as_secs_f64() * f64::from(RATE)) as usize;
+            self.heard.lock().unwrap().extend(std::iter::repeat_n(0.0, frames * CHANNELS));
+        }
+    }
 }
 
 /// Hardware with room for so many frames, playing at the pace of time.
@@ -35,7 +48,7 @@ struct Hardware {
 
 impl Hardware {
     fn played(state: &(Vec<f32>, Option<Instant>, bool)) -> usize {
-        let gone = state.1.map_or(0, |since| (since.elapsed().as_secs_f64() * f64::from(RATE)) as usize);
+        let gone = state.1.map_or(0, |since| (Instant::now().saturating_duration_since(since).as_secs_f64() * f64::from(RATE)) as usize);
         gone.min(state.0.len() / CHANNELS)
     }
 }
@@ -58,7 +71,9 @@ impl Track for Hardware {
         }
     }
     fn start(&self) -> Result<(), String> {
-        self.state.lock().unwrap().1 = Some(Instant::now());
+        let begins = Instant::now() + *self.room.begins_after.lock().unwrap();
+        self.room.nothing_until(begins);
+        self.state.lock().unwrap().1 = Some(begins);
         Ok(())
     }
     fn heard(&self) -> Option<u64> {
@@ -90,6 +105,7 @@ impl Output for Both {
         self.stop();
         self.stop = Arc::new(AtomicBool::new(false));
         let (room, stop) = (self.room.clone(), self.stop.clone());
+        room.nothing_until(Instant::now());
         self.thread = Some(std::thread::spawn(move || {
             let mut block = vec![0.0; 480 * CHANNELS];
             let mut due = Instant::now();
@@ -109,6 +125,7 @@ impl Output for Both {
         self.stop.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
             thread.join().unwrap();
+            *self.room.stopped.lock().unwrap() = Some(Instant::now());
         }
         self.ahead = None;
         self.room.ahead.store(false, Ordering::Release);
@@ -353,4 +370,65 @@ fn an_output_that_skips_is_left_alone_until_silence_or_a_pause() {
     assert!(room.unseen.load(Ordering::Acquire));
     player.pause();
     until("the change", || !room.unseen.load(Ordering::Acquire));
+}
+
+/// The longest silence between music, of what was heard from sample `from`
+/// on, in seconds. The track's own are a quarter of a second.
+fn longest_silence(heard: &[f32]) -> f64 {
+    let loud: Vec<usize> = heard.chunks(CHANNELS).enumerate().filter(|(_, f)| f[1] != 0.0).map(|(i, _)| i).collect();
+    loud.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0) as f64 / f64::from(RATE)
+}
+
+#[test]
+fn the_silence_it_goes_ahead_in_is_as_long_as_it_was() {
+    let (player, room) = setup();
+    *room.begins_after.lock().unwrap() = Duration::from_millis(90);
+    player.set_queue(vec![track(1, 60, 1.0)], 0, 0);
+    let (mut lengths, mut from) = (Vec::new(), 0);
+    for _ in 0..2 {
+        player.set_power(AWAY);
+        until("far ahead", || room.ahead.load(Ordering::Acquire));
+        std::thread::sleep(Duration::from_millis(700));
+        player.pause();
+        until("back", || !room.ahead.load(Ordering::Acquire));
+        let heard = room.heard.lock().unwrap();
+        lengths.push(longest_silence(&heard[from..]));
+        from = heard.len();
+        drop(heard);
+        room.stopped.lock().unwrap().take();
+        player.resume();
+    }
+    println!("{lengths:?}");
+    assert!((lengths[0] - 0.25).abs() < 0.06, "{lengths:?}");
+    assert!((lengths[1] - 0.25).abs() < 0.03, "how long it takes is known by now: {lengths:?}");
+}
+
+/// A second of music and a second of silence, over and over.
+struct Pausing(u64);
+
+impl PcmSource for Pausing {
+    fn read(&mut self, out: &mut [f32]) -> usize {
+        for frame in out.chunks_exact_mut(CHANNELS) {
+            frame.fill(if self.0 % 96_000 < 48_000 { 0.5 } else { 0.0 });
+            self.0 += 1;
+        }
+        out.len() / CHANNELS
+    }
+}
+
+#[test]
+fn a_silence_it_comes_into_sight_in_is_as_long_as_it_was() {
+    let (player, room) = setup();
+    room.skips.store(true, Ordering::Release);
+    let item = QueueItem::source(1, Arc::new(|_| Ok(Box::new(Pausing(0)) as Box<dyn PcmSource>)));
+    player.set_queue(vec![item], 0, 0);
+    player.set_power(HIDDEN);
+    std::thread::sleep(Duration::from_millis(50));
+    player.set_power(SEEN);
+    until("the change", || !room.unseen.load(Ordering::Acquire));
+    std::thread::sleep(Duration::from_millis(1_200));
+    let length = longest_silence(&room.heard.lock().unwrap());
+    println!("{length}");
+    // The rig loses 2048 frames without a word, as an output may.
+    assert!((0.94..1.03).contains(&length), "{length}");
 }
