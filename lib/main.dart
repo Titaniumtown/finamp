@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:ui';
 
+import 'package:finamp/services/app_visibility.dart';
 import 'package:app_links/app_links.dart';
 import 'package:audio_service/audio_service.dart';
 import 'package:background_downloader/background_downloader.dart';
@@ -386,13 +387,35 @@ Future<void> _setupProviders({bool integrationTesting = false}) async {
   await startNetworkAutomation();
   GetIt.instance<JellyfinApiHelper>().setUpSettingsListener();
 
-  unawaited(
-    Stream<void>.periodic(Duration(seconds: 1)).forEach((_) {
-      if (!SchedulerBinding.instance.framesEnabled) {
-        (providerScopeKey.currentContext as InheritedElement?)?.build();
-      }
-    }),
-  );
+  _refreshProvidersOutOfSight(container);
+}
+
+/// Riverpod refreshes providers when Flutter draws, which it does not do while the app is out of sight. What is due
+/// then is done as it comes up.
+void _refreshProvidersOutOfSight(ProviderContainer container) {
+  void refresh(void Function()? task) {
+    if (SchedulerBinding.instance.framesEnabled) return;
+    final scope = providerScopeKey.currentContext as InheritedElement?;
+    if (scope != null) {
+      // Riverpod left the task with the scope, whose build does it.
+      scope.build();
+    } else {
+      task?.call();
+    }
+  }
+
+  // Riverpod has no public way to hear of this.
+  // ignore: invalid_use_of_internal_member
+  container.scheduler.flutterVsyncs.add((task) {
+    if (providerScopeKey.currentContext == null) {
+      // Nothing is on screen yet that would do it.
+      Future(task);
+    } else if (!SchedulerBinding.instance.framesEnabled) {
+      Future(() => refresh(task));
+    }
+  });
+  // What was waiting for a frame that now does not come.
+  AppVisibility.instance.addListener(() => Future(() => refresh(null)));
 }
 
 Future<void> _setupOSIntegration(List<String> commandLineArgs) async {

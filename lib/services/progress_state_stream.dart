@@ -1,3 +1,4 @@
+import 'package:finamp/services/playback_position.dart';
 import 'package:audio_service/audio_service.dart';
 import 'package:get_it/get_it.dart';
 import 'package:rxdart/rxdart.dart';
@@ -14,12 +15,16 @@ class ProgressState {
 
 /// Encapsulate all the different data we're interested in into a single
 /// stream so we don't have to nest StreamBuilders.
-Stream<ProgressState> get progressStateStream {
+///
+/// See [playbackPositionStream] for how often it comes, and [step].
+Stream<ProgressState> get progressStateStream => progressStateStreamBy();
+
+Stream<ProgressState> progressStateStreamBy({Duration? step}) {
   final audioHandler = GetIt.instance<MusicPlayerBackgroundTask>();
   return Rx.combineLatest3<MediaItem?, PlaybackState, Duration, ProgressState>(
     audioHandler.mediaItem,
     audioHandler.playbackState,
-    AudioService.position.startWith(audioHandler.playbackState.value.position),
+    playbackPositionStream(step: step).startWith(audioHandler.playbackState.value.position),
     (mediaItem, playbackState, position) => ProgressState(mediaItem, playbackState, position),
   );
 }

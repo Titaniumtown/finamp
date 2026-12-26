@@ -51,74 +51,76 @@ class _ProgressSliderState extends State<ProgressSlider> {
             textDirection: TextDirection.ltr,
             // The slider can refresh up to 60 times per second, so we wrap it in a
             // RepaintBoundary to avoid more areas being repainted than necessary
-            child: SliderTheme(
-              data: SliderThemeData(trackHeight: 3.5, trackShape: CustomTrackShape()),
-              child: StreamBuilder<ProgressState>(
-                initialData: progressState,
-                stream: progressStateStream,
-                builder: (context, snapshot) {
-                  if (snapshot.data?.mediaItem == null) {
-                    // If nothing is playing or the AudioService isn't connected, return a
-                    // greyed out slider with some fake numbers. We also do this if
-                    // currentPosition is null, which sometimes happens when the app is
-                    // closed and reopened.
-                    return widget.showPlaceholder
-                        ? Column(
-                            children: [
-                              SizedBox(
-                                height: 24.0,
-                                child: Stack(
-                                  children: [
-                                    Slider(
-                                      value: 0,
-                                      max: 1,
-                                      onChanged: null,
-                                      autofocus: false,
-                                      focusNode: FocusNode(skipTraversal: true, canRequestFocus: false),
-                                    ),
-                                  ],
+            child: RepaintBoundary(
+              child: SliderTheme(
+                data: SliderThemeData(trackHeight: 3.5, trackShape: CustomTrackShape()),
+                child: StreamBuilder<ProgressState>(
+                  initialData: progressState,
+                  stream: progressStateStream,
+                  builder: (context, snapshot) {
+                    if (snapshot.data?.mediaItem == null) {
+                      // If nothing is playing or the AudioService isn't connected, return a
+                      // greyed out slider with some fake numbers. We also do this if
+                      // currentPosition is null, which sometimes happens when the app is
+                      // closed and reopened.
+                      return widget.showPlaceholder
+                          ? Column(
+                              children: [
+                                SizedBox(
+                                  height: 24.0,
+                                  child: Stack(
+                                    children: [
+                                      Slider(
+                                        value: 0,
+                                        max: 1,
+                                        onChanged: null,
+                                        autofocus: false,
+                                        focusNode: FocusNode(skipTraversal: true, canRequestFocus: false),
+                                      ),
+                                    ],
+                                  ),
                                 ),
-                              ),
-                              if (widget.showDuration) const _ProgressSliderDuration(position: Duration()),
-                            ],
-                          )
-                        : const SizedBox.shrink();
-                  } else if (snapshot.hasData) {
-                    return Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        SizedBox(
-                          height: 24.0,
-                          child: Stack(
-                            children: [
-                              // Slider displaying playback progress.
-                              _PlaybackProgressSlider(
-                                allowSeeking: widget.allowSeeking,
-                                playbackState: snapshot.data!.playbackState,
-                                position: snapshot.data!.position,
-                                mediaItem: snapshot.data!.mediaItem,
-                                onDrag: (value) => setState(() {
-                                  _dragValue = value;
-                                }),
-                              ),
-                            ],
+                                if (widget.showDuration) const _ProgressSliderDuration(position: Duration()),
+                              ],
+                            )
+                          : const SizedBox.shrink();
+                    } else if (snapshot.hasData) {
+                      return Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          SizedBox(
+                            height: 24.0,
+                            child: Stack(
+                              children: [
+                                // Slider displaying playback progress.
+                                _PlaybackProgressSlider(
+                                  allowSeeking: widget.allowSeeking,
+                                  playbackState: snapshot.data!.playbackState,
+                                  position: snapshot.data!.position,
+                                  mediaItem: snapshot.data!.mediaItem,
+                                  onDrag: (value) => setState(() {
+                                    _dragValue = value;
+                                  }),
+                                ),
+                              ],
+                            ),
                           ),
-                        ),
-                        if (widget.showDuration)
-                          _ProgressSliderDuration(
-                            position: _dragValue == null
-                                ? snapshot.data!.position
-                                : Duration(microseconds: _dragValue!.toInt()),
-                            itemDuration: snapshot.data!.mediaItem?.duration,
-                          ),
-                      ],
-                    );
-                  } else {
-                    return const Text(
-                      "Snapshot doesn't have data and MediaItem isn't null and AudioService is connected?",
-                    );
-                  }
-                },
+                          if (widget.showDuration)
+                            _ProgressSliderDuration(
+                              position: _dragValue == null
+                                  ? snapshot.data!.position
+                                  : Duration(microseconds: _dragValue!.toInt()),
+                              itemDuration: snapshot.data!.mediaItem?.duration,
+                            ),
+                        ],
+                      );
+                    } else {
+                      return const Text(
+                        "Snapshot doesn't have data and MediaItem isn't null and AudioService is connected?",
+                      );
+                    }
+                  },
+                ),
               ),
             ),
           ),

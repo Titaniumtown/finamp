@@ -548,7 +548,17 @@ class PlaybackHistoryService {
     }
   }
 
+  DateTime? _pausedSince;
+
   Future<void> _reportPeriodicSessionStatus() async {
+    if (_audioService.playbackState.value.playing) {
+      _pausedSince = null;
+    } else {
+      // Nothing changes while paused. The server is reminded for a while, then left to forget the session, rather than
+      // waking the radio through the night. It hears of it again when playback goes on.
+      _pausedSince ??= DateTime.now();
+      if (DateTime.now().difference(_pausedSince!) > const Duration(minutes: 10)) return;
+    }
     await _updatePlaybackInfo();
   }
 

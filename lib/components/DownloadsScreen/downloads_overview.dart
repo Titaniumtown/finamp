@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:finamp/services/app_visibility.dart';
 import 'package:auto_size_text/auto_size_text.dart';
 import 'package:finamp/l10n/app_localizations.dart';
 import 'package:flutter/material.dart';
@@ -11,23 +12,35 @@ import '../global_snackbar.dart';
 
 const double downloadsOverviewCardLoadingHeight = 120;
 
-class DownloadsOverview extends StatelessWidget {
+class DownloadsOverview extends StatefulWidget {
   const DownloadsOverview({super.key});
 
   @override
-  Widget build(BuildContext context) {
-    final downloadsService = GetIt.instance<DownloadsService>();
+  State<DownloadsOverview> createState() => _DownloadsOverviewState();
+}
 
+class _DownloadsOverviewState extends State<DownloadsOverview> {
+  final downloadsService = GetIt.instance<DownloadsService>();
+  late final Timer _timer;
+
+  @override
+  void initState() {
+    super.initState();
     downloadsService.updateDownloadCounts();
     downloadsService.restartDownloads();
-    Timer.periodic(const Duration(seconds: 4), (timer) {
-      if (context.mounted) {
-        downloadsService.updateDownloadCounts();
-      } else {
-        timer.cancel();
-      }
+    _timer = Timer.periodic(const Duration(seconds: 4), (_) {
+      if (AppVisibility.instance.value) downloadsService.updateDownloadCounts();
     });
+  }
 
+  @override
+  void dispose() {
+    _timer.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
     // This is refreshed once every 4 seconds by above timer
     return StreamBuilder<Map<String, int>>(
       stream: downloadsService.downloadCountsStream,

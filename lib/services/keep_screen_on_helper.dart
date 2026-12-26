@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:battery_plus/battery_plus.dart';
 import 'package:finamp/models/finamp_models.dart';
 import 'package:finamp/screens/lyrics_screen.dart';
@@ -32,19 +34,31 @@ class KeepScreenOnHelper {
       }
     });
 
-    // Subscribe to battery state change events
-    var battery = Battery();
-    BatteryState prevBattState = BatteryState.unknown;
-    battery.onBatteryStateChanged.listen((BatteryState state) {
-      if (prevBattState != state) {
-        prevBattState = state;
-        setCondition(batteryState: state);
-      }
-    });
-
     final container = GetIt.instance<ProviderContainer>();
-    container.listen(finampSettingsProvider.keepScreenOnOption, (_, _) => setKeepScreenOn);
-    container.listen(finampSettingsProvider.keepScreenOnWhilePluggedIn, (_, _) => setKeepScreenOn);
+    container.listen(finampSettingsProvider.keepScreenOnOption, (_, _) => _followSettings());
+    container.listen(finampSettingsProvider.keepScreenOnWhilePluggedIn, (_, _) => _followSettings());
+    _followSettings();
+  }
+
+  StreamSubscription<BatteryState>? _battery;
+
+  /// Listens to the battery only while a setting depends on it: it has something to say every few seconds.
+  void _followSettings() {
+    final settings = FinampSettingsHelper.finampSettings;
+    final needed = settings.keepScreenOnWhilePluggedIn && settings.keepScreenOnOption != KeepScreenOnOption.disabled;
+    if (needed && _battery == null) {
+      BatteryState? previous;
+      _battery = Battery().onBatteryStateChanged.listen((state) {
+        if (previous != state) {
+          previous = state;
+          setCondition(batteryState: state);
+        }
+      });
+    } else if (!needed) {
+      _battery?.cancel();
+      _battery = null;
+    }
+    setKeepScreenOn();
   }
 
   void setKeepScreenOn() {

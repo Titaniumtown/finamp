@@ -138,7 +138,7 @@ use std::cell::RefCell;
 use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -152,7 +152,7 @@ use rustyamp::speed::{Place, SpeedControl, Speeded};
 use rustyamp::net::jellyfin::{Jellyfin, JellyfinTrack, LADDER};
 use rustyamp::net::stream::{Delivery, Stocked, StreamEvent, StreamOptions, StreamSpec, StreamTrack, Variant, Why};
 use rustyamp::net::{Budget, Net, NetOptions, Network, Request};
-use rustyamp::output::{ManualOutput, Output};
+use rustyamp::output::{NullOutput, Output};
 use rustyamp::sparkle::SparkleSettings;
 use rustyamp::player::{Player, PlayerEvent, PlayerOptions, QueueItem, RateMatching};
 use rustyamp::store::{Namespace, Store};
@@ -340,8 +340,6 @@ pub struct Handle {
     server: Option<Server>,
     ears: Arc<Ears>,
     events: Option<JoinHandle<()>>,
-    /// Tells the thread that plays to nowhere, if there is one, to end.
-    stopped: Arc<AtomicBool>,
 }
 
 fn text(value: &Value) -> Option<String> {
@@ -417,7 +415,6 @@ fn why(why: Why) -> &'static str {
 
 impl Handle {
     fn new(config: &Value) -> Result<Self, String> {
-        let stopped = Arc::new(AtomicBool::new(false));
         let mut device = None;
         let output: Box<dyn Output> = match config["output"].as_str().unwrap_or("device") {
             "device" => {
@@ -427,21 +424,7 @@ impl Handle {
             }
             // Plays to nowhere at the pace of time: for tests, and for
             // machines without a sound device.
-            "null" => {
-                let (output, pull) = ManualOutput::new(48_000);
-                let stop = stopped.clone();
-                std::thread::Builder::new()
-                    .name("rustyamp-null".into())
-                    .spawn(move || {
-                        let mut block = vec![0.0f32; 4800 * 2];
-                        while !stop.load(Ordering::Acquire) {
-                            std::thread::sleep(std::time::Duration::from_millis(100));
-                            pull.fill(&mut block);
-                        }
-                    })
-                    .map_err(|e| e.to_string())?;
-                Box::new(output.paced())
-            }
+            "null" => Box::new(NullOutput::new(48_000, 4800)),
             other => return Err(format!("no output called {other}")),
         };
         let cache_dir = text(&config["cache_dir"]).map_or_else(|| std::env::temp_dir().join("rustyamp"), PathBuf::from);
@@ -518,7 +501,6 @@ impl Handle {
             lasting: lasting(config),
             ears,
             events: Some(events),
-            stopped,
         })
     }
 
@@ -1082,7 +1064,6 @@ pub unsafe extern "C" fn rustyamp_free(handle: *mut Handle) {
     // SAFETY: as the caller promises.
     let mut handle = unsafe { Box::from_raw(handle) };
     handle.ears.0.store(0, Ordering::Release);
-    handle.stopped.store(true, Ordering::Release);
     let events = handle.events.take();
     let studied = handle.studied.take();
     if let Ok(mut streams) = handle.study.streams.lock() {

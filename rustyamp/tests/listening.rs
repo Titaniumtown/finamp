@@ -60,6 +60,23 @@ fn tone(id: u64, channel: usize, secs: u64, speed: &SpeedControl) -> QueueItem {
     item
 }
 
+/// A player that lets go of its output after a moment of silence, and
+/// waits for it to do so, or not to.
+fn resting_player() -> (Player, ManualPull) {
+    let (output, pull) = ManualOutput::new(RATE);
+    let options = PlayerOptions { rest_after: Some(Duration::from_millis(150)), ..Default::default() };
+    (Player::new(Box::new(output.paced()), options).expect("starts"), pull)
+}
+
+fn becomes(out: &ManualPull, open: bool) -> bool {
+    let mut block = vec![0.0f32; 480 * CHANNELS];
+    (0..200).any(|_| {
+        out.fill(&mut block);
+        std::thread::sleep(Duration::from_millis(5));
+        out.is_open() == open
+    })
+}
+
 fn player() -> (Player, ManualPull) {
     let (output, pull) = ManualOutput::new(RATE);
     (Player::new(Box::new(output), PlayerOptions::default()).expect("starts"), pull)
@@ -301,4 +318,75 @@ fn with_the_enhancer_on_the_last_of_the_queue_is_still_heard() {
     let last = audio.chunks(CHANNELS).rposition(|f| f[0].abs() > 1e-4).expect("sounds");
     // 0.75 ms late, and nothing cut off for that.
     assert!(last + 1 >= 2 * RATE as usize + 30, "ends at {last}");
+}
+
+#[test]
+fn a_paused_player_lets_go_of_the_output_and_plays_on_from_there() {
+    let control = SpeedControl::new();
+    let (player, out) = resting_player();
+    player.set_pause_fades(0.02, 0.02);
+    player.set_queue(vec![tone(1, 0, 60, &control), tone(2, 1, 60, &control)], 0, 0);
+    assert!(becomes(&out, true));
+    pull(&out, 24_000);
+    player.pause();
+    assert!(becomes(&out, false), "closed while paused");
+    let paused_at = player.position().expect("plays").frame;
+    player.resume();
+    assert!(becomes(&out, true), "open again");
+    let audio = pull(&out, 9_600);
+    let first = audio.chunks(CHANNELS).position(|f| f[0].abs() > 1e-3).expect("sounds");
+    let now = player.position().expect("plays").frame;
+    assert!(first < 4_800 && now > paused_at && now < paused_at + 14_400, "from {paused_at} to {now}, after {first}");
+}
+
+#[test]
+fn a_skip_while_the_output_is_closed_is_reported_and_heard() {
+    let control = SpeedControl::new();
+    let (player, out) = resting_player();
+    player.set_queue(vec![tone(1, 0, 60, &control), tone(2, 1, 60, &control)], 0, 0);
+    pull(&out, 24_000);
+    player.pause();
+    assert!(becomes(&out, false));
+    player.set_queue(vec![tone(3, 1, 60, &control)], 0, 10 * u64::from(RATE));
+    let shown = (0..200).any(|_| {
+        std::thread::sleep(Duration::from_millis(5));
+        player.position().is_some_and(|at| at.id == 3 && at.frame == 10 * u64::from(RATE))
+    });
+    assert!(shown, "the new track shows while paused: {:?}", player.position());
+    assert!(!out.is_open(), "and nothing is opened for that");
+    player.resume();
+    assert!(becomes(&out, true));
+    let audio = pull(&out, 9_600);
+    assert!(heard(&audio, 1).1 > 0.1 && audio.chunks(CHANNELS).all(|f| f[0] == 0.0), "only the new track is heard");
+}
+
+#[test]
+fn the_output_is_closed_after_the_queue_and_open_for_the_next() {
+    let control = SpeedControl::new();
+    let (player, out) = resting_player();
+    assert!(becomes(&out, false), "closed before anything plays");
+    player.set_queue(vec![tone(1, 0, 1, &control)], 0, 0);
+    assert!(becomes(&out, true));
+    pull(&out, RATE as usize + 4_800);
+    assert!(player.events().try_iter().count() > 0);
+    assert!(becomes(&out, false), "closed after the last track");
+    player.set_queue(vec![tone(2, 1, 5, &control)], 0, 0);
+    assert!(becomes(&out, true));
+    let audio = pull(&out, 24_000);
+    assert!(heard(&audio, 1).1 > 0.3);
+}
+
+#[test]
+fn the_output_follows_a_device_of_another_rate_while_closed() {
+    let control = SpeedControl::new();
+    let (player, out) = resting_player();
+    player.set_queue(vec![tone(1, 0, 60, &control)], 0, 0);
+    pull(&out, 24_000);
+    player.pause();
+    assert!(becomes(&out, false));
+    out.device_at(44_100);
+    player.resume();
+    assert!(becomes(&out, true));
+    pull(&out, 4_800);
+    assert_eq!(player.signal().expect("plays").rate, 44_100);
 }

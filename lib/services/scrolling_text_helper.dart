@@ -23,16 +23,20 @@ class ScrollingTextHelper extends StatelessWidget {
 
     return SizedBox(
       height: 20.0, // Fixed height for single line
-      child: Marquee(
-        key: id,
-        text: text,
-        style: effectiveStyle,
-        scrollAxis: Axis.horizontal,
-        crossAxisAlignment: CrossAxisAlignment.center,
-        blankSpace: 60.0,
-        velocity: 40.0,
-        pauseAfterRound: const Duration(seconds: 1),
-        startAfter: const Duration(seconds: 1),
+      child: RepaintBoundary(
+        child: Marquee(
+          key: id,
+          text: text,
+          style: effectiveStyle,
+          scrollAxis: Axis.horizontal,
+          crossAxisAlignment: CrossAxisAlignment.center,
+          blankSpace: 60.0,
+          velocity: 40.0,
+          pauseAfterRound: const Duration(seconds: 1),
+          startAfter: const Duration(seconds: 1),
+          // Scrolling redraws the screen at its full rate: enough to read it, and no more.
+          numberOfRounds: 3,
+        ),
       ),
     );
   }

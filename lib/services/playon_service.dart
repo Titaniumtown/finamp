@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math';
 
 import 'package:finamp/components/global_snackbar.dart';
@@ -7,7 +8,9 @@ import 'package:finamp/models/finamp_models.dart';
 import 'package:finamp/models/jellyfin_models.dart';
 import 'package:finamp/screens/music_screen.dart';
 import 'package:finamp/screens/settings_screen.dart';
+import 'package:finamp/services/app_visibility.dart';
 import 'package:finamp/services/favorite_provider.dart';
+import 'package:finamp/services/network_manager.dart';
 import 'package:finamp/services/queue_service.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -83,8 +86,18 @@ class PlayOnService {
     // Try reconnecting once again when the user begins interacting again, if still disconnected
     AppLifecycleListener(
       onRestart: () {},
-      onHide: () {},
+      onHide: () {
+        _restTimer?.cancel();
+        _restTimer = Timer(const Duration(seconds: 30), _restIfDue);
+      },
       onShow: () {
+        _restTimer?.cancel();
+        if (_rested) {
+          _rested = false;
+          _playOnServiceLogger.info("App visible again, reconnecting.");
+          startListener();
+          return;
+        }
         if (socketState == SocketState.disconnected && FinampSettingsHelper.finampSettings.enablePlayon) {
           _playOnServiceLogger.info("App in foreground and visible, attempting to reconnect.");
           _startReconnectionLoop();
@@ -96,7 +109,30 @@ class PlayOnService {
     await startListener();
   }
 
+  Timer? _restTimer;
+  bool _rested = false;
+
+  /// Whether the connection would cost more than it is worth: each message that keeps it open wakes the phone's mobile
+  /// radio, which then stays on for seconds, twice a minute. So it is given up on mobile data while the app is out of
+  /// sight, unless another device is controlling playback, and taken up when the app is looked at again.
+  bool get _restIsDue =>
+      !AppVisibility.instance.value &&
+      !isControlled &&
+      GetIt.instance<ProviderContainer>().read(networkConnectivityProvider).value == FinampConnectivityState.cellular;
+
+  void _restIfDue() {
+    if (!_restIsDue || socketState == SocketState.disconnected) return;
+    _playOnServiceLogger.info("Out of sight on mobile data, closing PlayOn listener until the app is visible");
+    _rested = true;
+    closeListener();
+  }
+
   Future<void> startListener() async {
+    if (_restIsDue && (Platform.isAndroid || Platform.isIOS)) {
+      _rested = true;
+      return;
+    }
+    _rested = false;
     abortConnect = false;
     try {
       if (!FinampSettingsHelper.finampSettings.isOffline &&
@@ -349,6 +385,7 @@ class PlayOnService {
                   _playOnServiceLogger.info("Mark remote controlling as stale");
                   isControlled = false;
                   _isControlledSubscription?.cancel();
+                  _restIfDue();
                 });
             switch (request['Data']['Command']) {
               case "Stop":

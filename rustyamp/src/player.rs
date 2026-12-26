@@ -124,6 +124,10 @@ pub struct PlayerOptions {
     /// at which the engine wakes to render more.
     pub output_buffer_secs: f32,
     pub output_refill_secs: f32,
+    /// How long the output is kept open with nothing to hear, paused or
+    /// at the end of the queue. Opening it again takes a moment, so not
+    /// at once. `None` keeps it open.
+    pub rest_after: Option<Duration>,
     pub limiter: bool,
     pub rate_matching: RateMatching,
 }
@@ -155,6 +159,7 @@ impl Default for PlayerOptions {
             ahead: AheadOptions::default(),
             output_buffer_secs: 1.0,
             output_refill_secs: 0.5,
+            rest_after: Some(Duration::from_secs(5)),
             limiter: true,
             rate_matching: RateMatching::Off,
         }
@@ -686,6 +691,10 @@ struct Engine {
     drain: SharedDrain,
     feed: Feed,
     mixer: QueueMixer,
+    /// See [`PlayerOptions::rest_after`]: whether the output has been let
+    /// go of, and since when there has been nothing to hear.
+    resting: bool,
+    silent_since: Option<Instant>,
     limiter: Limiter,
     /// Whether the limiter holds anything down: see [`Player::set_limiter`].
     limiting: bool,
@@ -829,6 +838,8 @@ impl Engine {
             pause_fades: (0.0, 0.0),
             fade: (1.0, 0.0),
             join: None,
+            resting: false,
+            silent_since: None,
         };
         engine.output.start(engine.drain.clone())?;
         Ok(engine)
@@ -1824,6 +1835,7 @@ impl Engine {
             self.feed.set_finished(true);
         }
         let started = self.output.start(self.drain.clone());
+        (self.resting, self.silent_since) = (false, None);
         self.emit(PlayerEvent::RateChanged { rate });
         started
     }
@@ -1835,14 +1847,66 @@ impl Engine {
         }
     }
 
+    /// Lets go of the output while there is nothing to hear, and takes
+    /// it up again when there is: an open output has the system mix
+    /// silence and keeps the sound hardware awake, for as long as the
+    /// program lives. Returns how long it can still be kept.
+    fn rest(&mut self, commanded: bool) -> Option<Duration> {
+        // The end of the queue may still wait to be heard.
+        let played_out = self.idle && self.feed.live_level() == 0;
+        let silent = played_out || self.paused;
+        if !silent || self.output_lost {
+            self.silent_since = None;
+            if std::mem::take(&mut self.resting) {
+                // What there is to play through may have changed since.
+                let rate = self.output.look_again();
+                let started = if rate != self.rate {
+                    self.rebuild_for_rate(rate)
+                } else {
+                    if let Ok(mut drain) = self.drain.lock() {
+                        drain.start_from_silence();
+                    }
+                    self.output.start(self.drain.clone())
+                };
+                self.settle(started, rate);
+            }
+            return None;
+        }
+        if self.resting {
+            if commanded {
+                // A jump leaves what was waiting to be dropped by the
+                // taker, and reports on what is heard wait for that.
+                // There is no taker now, and nothing to hear.
+                if let Ok(mut drain) = self.drain.lock() {
+                    drain.fill(&mut [0.0; 16 * CHANNELS]);
+                }
+            }
+            return None;
+        }
+        let since = *self.silent_since.get_or_insert_with(Instant::now);
+        let left = self.options.rest_after?.saturating_sub(since.elapsed());
+        if left.is_zero() {
+            if !played_out && !self.feed.shared().is_quiet() {
+                // Still fading out.
+                return Some(Duration::from_millis(500));
+            }
+            self.output.stop();
+            self.resting = true;
+            return None;
+        }
+        Some(left)
+    }
+
     fn run(&mut self) {
         loop {
             self.status.engine_wakes.fetch_add(1, Ordering::Relaxed);
             self.release();
+            let mut commanded = false;
             loop {
                 let command = self.status.commands.lock().ok().and_then(|mut q| q.pop_front());
                 match command {
                     Some(command) => {
+                        commanded = true;
                         if !self.apply(command) {
                             self.output.stop();
                             return;
@@ -1871,6 +1935,7 @@ impl Engine {
                         if let Ok(mut drain) = self.drain.lock() {
                             drain.start_from_silence();
                         }
+                        (self.resting, self.silent_since) = (false, None);
                         self.output.start(self.drain.clone())
                     };
                     if sounding && self.held_since.is_none() {
@@ -1889,6 +1954,7 @@ impl Engine {
                         if let Ok(mut drain) = self.drain.lock() {
                             drain.start_from_silence();
                         }
+                        (self.resting, self.silent_since) = (false, None);
                         self.output.start(self.drain.clone())
                     };
                     match started {
@@ -1902,6 +1968,7 @@ impl Engine {
                 Some(OutputChange::Lost(message)) => self.lost(message),
                 None => {}
             }
+            let rest = self.rest(commanded);
             let sleep = self.render();
             self.release();
             if let Some(index) = self.switch_now.take() {
@@ -1913,6 +1980,7 @@ impl Engine {
                 }
             }
             let sleep = self.next_report().map_or(sleep, |until| sleep.min(until));
+            let sleep = rest.map_or(sleep, |left| sleep.min(left));
             // A command that arrived meanwhile has already unparked us.
             thread::park_timeout(sleep);
         }

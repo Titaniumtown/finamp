@@ -33,19 +33,23 @@ class OneLineMarqueeHelper extends ConsumerWidget {
         if (isOverflowing) {
           return SizedBox(
             height: height,
-            child: Marquee(
-              key: key,
-              text: text,
-              style: style,
-              scrollAxis: Axis.horizontal,
-              blankSpace: 20.0,
-              velocity: 50.0,
-              pauseAfterRound: const Duration(seconds: 3),
-              accelerationDuration: const Duration(seconds: 1),
-              accelerationCurve: Curves.linear,
-              decelerationDuration: const Duration(milliseconds: 500),
-              decelerationCurve: Curves.easeOut,
-              textDirection: TextDirection.ltr,
+            child: RepaintBoundary(
+              child: Marquee(
+                key: key,
+                text: text,
+                style: style,
+                scrollAxis: Axis.horizontal,
+                blankSpace: 20.0,
+                velocity: 50.0,
+                pauseAfterRound: const Duration(seconds: 3),
+                // Scrolling redraws the screen at its full rate: enough to read it, and no more.
+                numberOfRounds: 3,
+                accelerationDuration: const Duration(seconds: 1),
+                accelerationCurve: Curves.linear,
+                decelerationDuration: const Duration(milliseconds: 500),
+                decelerationCurve: Curves.easeOut,
+                textDirection: TextDirection.ltr,
+              ),
             ),
           );
         } else {

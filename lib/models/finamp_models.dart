@@ -29,6 +29,7 @@ import 'package:window_manager/window_manager.dart';
 
 import '../builders/annotations.dart';
 import '../components/MusicScreen/sort_and_filter_row.dart';
+import '../services/app_visibility.dart';
 import '../services/finamp_settings_helper.dart';
 import '../services/rustyamp/rustyamp_just_audio.dart';
 import 'jellyfin_models.dart';
@@ -3707,26 +3708,40 @@ class SleepTimer {
     );
 
     if (secondsLength > 0) {
-      _timer = Timer.periodic(const Duration(seconds: 1), (t) async {
-        final secondsLeft = remainingDuration.inSeconds;
-
-        remainingNotifier.value = secondsLeft + tracksLength;
-
-        if (secondsLeft <= 0) {
-          t.cancel();
-          _timer = null;
-          if (tracksLength > 0) {
-            sleepTimerLogger.info("Sleep timer duration finished, switching to track count ($tracksLength)");
-            _tracksRemaining = tracksLength;
-          } else {
-            sleepTimerLogger.info("Sleep timer duration finished");
-            await _callback!();
-          }
-        }
-      });
+      AppVisibility.instance.addListener(_countDown);
+      _schedule();
     } else {
       sleepTimerLogger.info("Sleep timer has no duration phase, starting directly with track count ($tracksLength)");
       _tracksRemaining = tracksLength;
+    }
+  }
+
+  /// Counts the seconds while they can be seen, and otherwise waits for the end in one go.
+  void _schedule() {
+    final wait = AppVisibility.instance.value ? const Duration(seconds: 1) : remainingDuration;
+    _timer = Timer(wait > Duration.zero ? wait : Duration.zero, _countDown);
+  }
+
+  void _countDown() {
+    if (_timer == null) return;
+    _timer!.cancel();
+    final secondsLeft = remainingDuration.inSeconds;
+
+    if (secondsLeft > 0) {
+      remainingNotifier.value = secondsLeft + tracksLength;
+      _schedule();
+      return;
+    }
+    _timer = null;
+    AppVisibility.instance.removeListener(_countDown);
+    if (tracksLength > 0) {
+      sleepTimerLogger.info("Sleep timer duration finished, switching to track count ($tracksLength)");
+      _tracksRemaining = tracksLength;
+    }
+    remainingNotifier.value = tracksLength;
+    if (tracksLength <= 0) {
+      sleepTimerLogger.info("Sleep timer duration finished");
+      _callback!();
     }
   }
 
@@ -3774,6 +3789,7 @@ class SleepTimer {
     _startTime = null;
     _timer?.cancel();
     _timer = null;
+    AppVisibility.instance.removeListener(_countDown);
     _tracksRemaining = null;
     remainingNotifier.value = 0;
     sleepTimerLogger.info(

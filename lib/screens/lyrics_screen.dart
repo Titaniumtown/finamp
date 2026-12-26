@@ -155,6 +155,9 @@ class LyricsView extends ConsumerStatefulWidget {
   ConsumerState createState() => _LyricsViewState();
 }
 
+/// How closely the lyrics follow the music.
+const lyricsStep = Duration(milliseconds: 200);
+
 class _LyricsViewState extends ConsumerState<LyricsView> with WidgetsBindingObserver {
   late AutoScrollController autoScrollController;
   StreamSubscription<ProgressState>? progressStateStreamSubscription;
@@ -185,7 +188,7 @@ class _LyricsViewState extends ConsumerState<LyricsView> with WidgetsBindingObse
       }
     });
 
-    progressStateStreamSubscription = progressStateStream.listen((state) {
+    progressStateStreamSubscription = progressStateStreamBy(step: lyricsStep).listen((state) {
       final currentMicros = state.position.inMicroseconds;
 
       if (!_isSynchronizedLyrics || !_isVisible || !mounted) {
@@ -564,7 +567,9 @@ class _LyricLineTextState extends ConsumerState<_LyricLineText> {
       cueStream?.cancel();
       if (widget._useCues) {
         _updateTextFromCues(GetIt.instance<MusicPlayerBackgroundTask>().playbackState.value.position.inMicroseconds);
-        cueStream = progressStateStream.listen((state) => _updateTextFromCues(state.position.inMicroseconds));
+        cueStream = progressStateStreamBy(
+          step: lyricsStep,
+        ).listen((state) => _updateTextFromCues(state.position.inMicroseconds));
       } else {
         _updateTextWithoutCues();
       }

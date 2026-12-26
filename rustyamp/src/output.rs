@@ -559,6 +559,12 @@ pub trait Output: Send {
         None
     }
 
+    /// Looks at what there is to play through now, before an output that
+    /// was stopped for a while is started again. Returns the rate.
+    fn look_again(&mut self) -> u32 {
+        self.rate()
+    }
+
     /// The rate the output would run at if asked for `wanted`, a track's
     /// own rate: that rate where it can be had, the output's own where
     /// not. `None` asks what it runs at when nothing is asked of it.
@@ -721,6 +727,11 @@ impl ManualPull {
         if let Ok(mut h) = self.happenings.lock() {
             h.push_back(Happening::Lost(message.to_string()));
         }
+    }
+
+    /// Whether the engine has the output open.
+    pub fn is_open(&self) -> bool {
+        self.drain.lock().is_ok_and(|slot| slot.is_some())
     }
 
     /// Stands in for a device appearing, or the system's choice of device

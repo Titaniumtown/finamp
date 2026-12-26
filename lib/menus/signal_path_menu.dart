@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:finamp/services/app_visibility.dart';
 import 'package:finamp/components/themed_bottom_sheet.dart';
 import 'package:finamp/l10n/app_localizations.dart';
 import 'package:finamp/services/queue_service.dart';
@@ -104,9 +105,7 @@ List<SignalStep> signalSteps(Map<String, dynamic> signal, AppLocalizations l10n)
     ]);
   }
   if (join is Map) {
-    step(Icons.merge_type, l10n.signalPathNext, [
-      l10n.signalPathFade(number(join["seconds"]).toStringAsFixed(1)),
-    ]);
+    step(Icons.merge_type, l10n.signalPathNext, [l10n.signalPathFade(number(join["seconds"]).toStringAsFixed(1))]);
   }
   return steps;
 }
@@ -120,10 +119,9 @@ class SignalPath extends StatefulWidget {
 
 class _SignalPathState extends State<SignalPath> {
   Map<String, dynamic>? _signal = RustyAmpJustAudio.signal();
-  late final Timer _look = Timer.periodic(
-    const Duration(seconds: 1),
-    (_) => setState(() => _signal = RustyAmpJustAudio.signal()),
-  );
+  late final Timer _look = Timer.periodic(const Duration(seconds: 1), (_) {
+    if (AppVisibility.instance.value) setState(() => _signal = RustyAmpJustAudio.signal());
+  });
 
   @override
   void initState() {

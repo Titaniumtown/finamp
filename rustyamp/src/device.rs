@@ -206,6 +206,15 @@ impl Output for DeviceOutput {
         self.ask(|tx| Request::Start(drain, asked, tx))?
     }
 
+    fn look_again(&mut self) -> u32 {
+        match self.probe() {
+            Ok(format) => self.format = format,
+            // Taken up again when there is one: see [`Output::poll`].
+            Err(_) => self.lost = true,
+        }
+        self.format.rate
+    }
+
     fn rate_if_asked(&mut self, wanted: Option<u32>) -> u32 {
         if let Some((_, rate)) = self.gives.iter().find(|(asked, _)| *asked == wanted) {
             return *rate;

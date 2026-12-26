@@ -311,7 +311,12 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
     void useRustyAmp() {
       _audioServiceBackgroundTaskLogger.info("Using the RustyAmp audio engine");
       RustyAmpJustAudio.registerWith(
-        config: {"cache_dir": rustyAmpCacheDirectory, "user_agent": "Finamp"},
+        config: {
+          "cache_dir": rustyAmpCacheDirectory,
+          "user_agent": "Finamp",
+          // "null" plays to nowhere: see tool/battery.
+          "output": ?Platform.environment["RUSTYAMP_OUTPUT"],
+        },
         server: () {
           final userHelper = GetIt.instance<FinampUserHelper>();
           final settings = FinampSettingsHelper.finampSettings;
@@ -334,9 +339,7 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
               "enabled": settings.rustyAmpEqualizerEnabled,
               "preamp_db": settings.rustyAmpEqualizerPreamp,
               if (settings.rustyAmpEqualizerParametric)
-                "bands": [
-                  for (final band in EqualizerBand.decode(settings.rustyAmpEqualizerBands)) band.forEngine(),
-                ]
+                "bands": [for (final band in EqualizerBand.decode(settings.rustyAmpEqualizerBands)) band.forEngine()]
               else
                 "gains": EqualizerSettingsScreen.gainsOf(settings),
             },
@@ -401,7 +404,8 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
     }
 
     final rustyAmpAvailable = RustyAmpJustAudio.isAvailable;
-    if (rustyAmpAvailable && FinampSettingsHelper.finampSettings.useRustyAmp) {
+    if (rustyAmpAvailable &&
+        (FinampSettingsHelper.finampSettings.useRustyAmp || Platform.environment.containsKey("RUSTYAMP_OUTPUT"))) {
       useRustyAmp();
     } else if (Platform.isWindows || Platform.isLinux) {
       _audioServiceBackgroundTaskLogger.info("Initializing media-kit for Windows/Linux");
@@ -626,22 +630,19 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
     });
 
     // trigger sleep timer early if we're almost at the end of the final track
-    _player.positionStream.listen((position) {
-      if (sleepTimer?.remainingTracks == 1 &&
-          ((mediaItem.value?.duration ?? Duration.zero) - position).inMilliseconds / _player.speed <=
-              // even if fade out is disabled, we stop a bit early to avoid advancing to the next track
-              max(
-                Duration(milliseconds: 500).inMilliseconds,
-                SleepTimer.fadeDuration.inMilliseconds,
-              )) {
-        _audioServiceBackgroundTaskLogger.info(
-          "Sleep timer: triggering early end of final track "
-          "(remaining position: ${((mediaItem.value?.duration ?? Duration.zero) - position).inMilliseconds}ms, "
-          "threshold: ${max(Duration(milliseconds: 500).inMilliseconds, SleepTimer.fadeDuration.inMilliseconds)}ms)",
-        );
-        sleepTimer?.onTrackCompleted(trackEndedNormally: true, track: mediaItem.value);
-      }
+    void look() {
+      _finalTrackTimer?.cancel();
+      // A moment later, when the track and the position in it are known to belong together.
+      if (sleepTimer != null) _finalTrackTimer = Timer(const Duration(milliseconds: 250), _awaitEndOfFinalTrack);
+    }
+
+    ValueNotifier<int>? watched;
+    _timer.addListener(() {
+      watched?.removeListener(look);
+      watched = sleepTimer?.remainingNotifier?..addListener(look);
+      look();
     });
+    playbackState.listen((_) => look());
 
     // Special processing for state transitions.
     _player.processingStateStream.listen((event) async {
@@ -1345,8 +1346,7 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
       // Not to be leveled at all: said outright, or the engine would go by its own measurement.
       return {"gain_db": min(0.0, settings.volumeNormalizationIOSBaseGain)};
     }
-    final byAlbum =
-        mode == VolumeNormalizationMode.albumBased || (mode == VolumeNormalizationMode.hybrid && inAlbum);
+    final byAlbum = mode == VolumeNormalizationMode.albumBased || (mode == VolumeNormalizationMode.hybrid && inAlbum);
     if (settings.volumeNormalizationActive &&
         byAlbum &&
         baseItem.albumNormalizationGain == null &&
@@ -1419,6 +1419,31 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
     _timer.value = null;
     // stop playback reporting, since the playback is not expected to resume in the near future
     GetIt.instance<PlaybackHistoryService>().reportPlaybackStopped();
+  }
+
+  Timer? _finalTrackTimer;
+
+  /// Waits, while the last track of the sleep timer plays, for the moment it has to act: a little before the end, even
+  /// if fade out is disabled, to avoid advancing to the next track.
+  void _awaitEndOfFinalTrack() {
+    _finalTrackTimer?.cancel();
+    final track = mediaItem.value;
+    final duration = track?.duration;
+    if (sleepTimer?.remainingTracks != 1 || !_player.playing || duration == null) return;
+    final fade = SleepTimer.fadeDuration;
+    final threshold = fade > const Duration(milliseconds: 500) ? fade : const Duration(milliseconds: 500);
+    final left = (duration - _player.position) * (1 / _player.speed);
+    if (left > threshold) {
+      if (_player.processingState == ProcessingState.ready) {
+        _finalTrackTimer = Timer(left - threshold, _awaitEndOfFinalTrack);
+      }
+      return;
+    }
+    _audioServiceBackgroundTaskLogger.info(
+      "Sleep timer: triggering early end of final track "
+      "(remaining: ${left.inMilliseconds}ms, threshold: ${threshold.inMilliseconds}ms)",
+    );
+    sleepTimer?.onTrackCompleted(trackEndedNormally: true, track: track);
   }
 
   /// Runs while the RustyAmp engine fades out for the sleep timer, and is kept until playback goes on.
