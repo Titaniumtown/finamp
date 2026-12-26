@@ -41,6 +41,23 @@ class RustyAmpJustAudio extends JustAudioPlatform {
     }
   }
 
+  static Map<String, dynamic> _power = {"in_sight": true, "offload": false};
+
+  /// Says how much the engine may put off to save power. While the app is
+  /// not [inSight] the output takes more audio at a time. With [offload],
+  /// it may then be handed seconds ahead to hardware that plays it by
+  /// itself, on the Android devices that have it.
+  static void setPower({required bool inSight, required bool offload}) {
+    if (_power["in_sight"] == inSight && _power["offload"] == offload) return;
+    _power = {"in_sight": inSight, "offload": offload};
+    final platform = JustAudioPlatform.instance;
+    if (platform is RustyAmpJustAudio) {
+      for (final player in platform._players.values) {
+        player._engine.command({"op": "power", ..._power});
+      }
+    }
+  }
+
   /// What is known of a track's loudness, as the engine's `level` has it
   /// (`track_gain_db`, or `gain_db` for a gain to use as it is); null
   /// when nothing is known. Given what the app attached to the track
@@ -169,6 +186,7 @@ class RustyAmpJustAudio extends JustAudioPlatform {
     }
     _logger.info("RustyAmp ${engine.version} started for player ${request.id}");
     engine.command({"op": "network", ..._network});
+    engine.command({"op": "power", ..._power});
     return _players[request.id] = RustyAmpPlayer(request.id, engine, _server);
   }
 
@@ -482,9 +500,7 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
   bool? _albumsSent;
 
   void _sendAlbums() {
-    final albums = isAlbumsInOrder(
-      _order.map((index) => _playlist[index].place),
-    );
+    final albums = isAlbumsInOrder(_order.map((index) => _playlist[index].place));
     if (albums == _albumsSent) return;
     _albumsSent = albums;
     _engine.command({"op": "albums", "on": albums});

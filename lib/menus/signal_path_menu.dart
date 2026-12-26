@@ -102,6 +102,14 @@ List<SignalStep> signalSteps(Map<String, dynamic> signal, AppLocalizations l10n)
       "${output["system"]}",
       kilohertz(signal["engine_rate"]),
       if (output["exclusive"] == true) l10n.signalPathExclusive,
+      // How Android really plays it, which need not be how it was asked to.
+      switch (signal["plays"]) {
+        "offload" => l10n.signalPathOffload,
+        "power_saving" => l10n.signalPathPowerSaving,
+        "low_latency" => l10n.signalPathLowLatency,
+        "normal" => l10n.signalPathNormalMixer,
+        _ => null,
+      },
     ]);
   }
   if (join is Map) {

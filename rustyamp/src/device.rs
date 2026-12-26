@@ -78,15 +78,42 @@ pub struct OutputInfo {
     pub through: Option<Box<OutputInfo>>,
 }
 
+/// How much audio is taken at a time where the listener has not said, and
+/// the sound system can change it while playing: enough for a change to be
+/// heard at once, and while out of sight as much as makes sense.
+const SEEN_MS: u32 = 50;
+const UNSEEN_MS: u32 = 170;
+
+/// A stream, by whichever way it plays.
+enum Playing {
+    System(#[allow(dead_code)] Stream),
+    #[cfg(target_os = "android")]
+    Android(#[allow(dead_code)] crate::aaudio::Mixed),
+    #[cfg(target_os = "android")]
+    Ahead(#[allow(dead_code)] crate::offload::Offload),
+}
+
 /// A way to change what a [`DeviceOutput`] plays through while it plays.
 #[derive(Clone)]
 pub struct DeviceControl {
     choice: Arc<Mutex<OutputChoice>>,
     changed: Arc<AtomicBool>,
     now: Arc<Mutex<Option<OutputInfo>>>,
+    way: Arc<Mutex<&'static str>>,
 }
 
 impl DeviceControl {
+    /// How the system plays it, where it says so (Android): "offload"
+    /// (handed to the hardware seconds ahead), "power_saving", "normal"
+    /// or "low_latency". Empty elsewhere and while nothing is open.
+    pub fn way(&self) -> &'static str {
+        *self.way.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn plays(&self, way: &'static str) {
+        *self.way.lock().unwrap_or_else(|p| p.into_inner()) = way;
+    }
+
     /// Takes effect at the engine's next look at its output: playback
     /// carries on from where the listener was.
     pub fn choose(&self, choice: OutputChoice) {
@@ -114,6 +141,10 @@ enum Request {
     Probe(Option<u32>, bool, Sender<Result<(DeviceFormat, OutputInfo), String>>),
     Start(SharedDrain, Option<u32>, Sender<Result<(), String>>),
     Stop(Sender<()>),
+    InSight(bool),
+    /// Open what audio can be handed ahead to, beside what plays.
+    ReadyAhead(Option<u32>, Sender<bool>),
+    StartAhead(SharedDrain, Sender<Result<(), String>>),
     Quit,
 }
 
@@ -144,6 +175,7 @@ impl DeviceOutput {
             choice: Arc::new(Mutex::new(choice)),
             changed: Arc::new(AtomicBool::new(false)),
             now: Arc::default(),
+            way: Arc::default(),
         };
         let for_thread = control.clone();
         let thread = thread::Builder::new()
@@ -213,6 +245,26 @@ impl Output for DeviceOutput {
             Err(_) => self.lost = true,
         }
         self.format.rate
+    }
+
+    fn in_sight(&mut self, seen: bool) {
+        let _ = self.requests.send(Request::InSight(seen));
+    }
+
+    /// PipeWire (1.6, any player's stream) drops some audio when the blocks
+    /// get shorter.
+    fn skips_into_sight(&self) -> bool {
+        self.control.choice().period_ms.is_none()
+            && self.control.current().is_some_and(|info| info.system == "PipeWire")
+    }
+
+    fn ready_far_ahead(&mut self) -> bool {
+        let asked = self.asked;
+        self.ask(|tx| Request::ReadyAhead(asked, tx)).unwrap_or(false)
+    }
+
+    fn start_far_ahead(&mut self, drain: SharedDrain) -> Result<(), String> {
+        self.ask(|tx| Request::StartAhead(drain, tx))?
     }
 
     fn rate_if_asked(&mut self, wanted: Option<u32>) -> u32 {
@@ -495,6 +547,7 @@ fn pick(
     choice: &OutputChoice,
     asked: Option<u32>,
     seen: &mut Option<Seen>,
+    in_sight: bool,
 ) -> Result<(cpal::Device, StreamConfig, SampleFormat, OutputInfo), String> {
     let chosen = choice.device.as_ref().and_then(|id| {
         let id: cpal::DeviceId = id.parse().ok()?;
@@ -543,7 +596,10 @@ fn pick(
         return Err(format!("output sample format {format:?} is not supported"));
     }
     let mut config = supported.config();
-    if let Some(ms) = choice.period_ms {
+    // What PipeWire gives by itself suits games more than music.
+    let adjusts = device.id().is_ok_and(|id| id.host().name() == "PipeWire");
+    let by_itself = adjusts.then_some(if in_sight { SEEN_MS } else { UNSEEN_MS });
+    if let Some(ms) = choice.period_ms.or(by_itself) {
         let frames = (u64::from(config.sample_rate) * u64::from(ms.clamp(1, 2000)) / 1000).max(16) as u32;
         let frames = match *supported.buffer_size() {
             SupportedBufferSize::Range { min, max } => frames.clamp(min, max.max(min)),
@@ -557,12 +613,15 @@ fn pick(
 }
 
 fn device_thread(inbox: Receiver<Request>, trouble: Sender<(ErrorKind, String)>, control: DeviceControl) {
-    let mut stream: Option<Stream> = None;
+    let mut stream: Option<Playing> = None;
     let mut seen: Option<Seen> = None;
+    let mut in_sight = true;
+    #[cfg(target_os = "android")]
+    let mut ahead: Option<(crate::aaudio::Ahead, u32)> = None;
     while let Ok(request) = inbox.recv() {
         match request {
             Request::Probe(asked, route, reply) => {
-                let found = pick(&control.choice(), asked, &mut seen).map(|(device, config, format, mut info)| {
+                let found = pick(&control.choice(), asked, &mut seen, in_sight).map(|(device, config, format, mut info)| {
                     if route && info.is_default {
                         info.through = through(&device);
                     }
@@ -577,7 +636,31 @@ fn device_thread(inbox: Receiver<Request>, trouble: Sender<(ErrorKind, String)>,
             }
             Request::Start(drain, asked, reply) => {
                 drop(stream.take());
-                let started = pick(&control.choice(), asked, &mut seen).and_then(|(device, config, format, _)| {
+                control.plays("");
+                #[cfg(target_os = "android")]
+                {
+                    ahead = None;
+                }
+                let started = pick(&control.choice(), asked, &mut seen, in_sight).and_then(|(device, config, format, _info)| {
+                    #[cfg(target_os = "android")]
+                    {
+                        let period = match config.buffer_size {
+                            BufferSize::Fixed(frames) => Some(frames),
+                            BufferSize::Default => None,
+                        };
+                        let number = crate::aaudio::number(&_info.id);
+                        let opened = crate::aaudio::Mixed::open(
+                            number,
+                            config.sample_rate,
+                            period,
+                            drain.clone(),
+                            trouble.clone(),
+                        );
+                        if let Ok(opened) = opened {
+                            control.plays(opened.way());
+                            return Ok(Playing::Android(opened));
+                        }
+                    }
                     let open = |config: StreamConfig| match format {
                         SampleFormat::F32 => build::<f32>(&device, config, drain.clone(), trouble.clone()),
                         SampleFormat::I16 => build::<i16>(&device, config, drain.clone(), trouble.clone()),
@@ -591,16 +674,62 @@ fn device_thread(inbox: Receiver<Request>, trouble: Sender<(ErrorKind, String)>,
                         open(StreamConfig { buffer_size: BufferSize::Default, ..config })
                     })?;
                     stream.play().map_err(|e| e.to_string())?;
-                    Ok(stream)
+                    Ok(Playing::System(stream))
                 });
                 let _ = reply.send(started.map(|s| stream = Some(s)));
             }
             Request::Stop(reply) => {
                 drop(stream.take());
+                control.plays("");
                 let _ = reply.send(());
+            }
+            Request::InSight(seen_now) => {
+                in_sight = seen_now;
+                #[cfg(target_os = "linux")]
+                if let (Some(Playing::System(stream)), None) = (&stream, control.choice().period_ms) {
+                    adjust(stream, &control, if in_sight { SEEN_MS } else { UNSEEN_MS });
+                }
+            }
+            Request::ReadyAhead(_asked, reply) => {
+                #[cfg(target_os = "android")]
+                {
+                    ahead = pick(&control.choice(), _asked, &mut seen, in_sight).ok().and_then(|(_, config, _, info)| {
+                        let opened = crate::aaudio::Ahead::open(crate::aaudio::number(&info.id), config.sample_rate).ok()?;
+                        Some((opened, config.sample_rate))
+                    });
+                    let _ = reply.send(ahead.is_some());
+                }
+                #[cfg(not(target_os = "android"))]
+                let _ = reply.send(false);
+            }
+            Request::StartAhead(_drain, reply) => {
+                #[cfg(target_os = "android")]
+                {
+                    drop(stream.take());
+                    let started = ahead.take().ok_or_else(|| "nothing was made ready".to_string()).and_then(|(track, rate)| {
+                        let teller = crate::aaudio::trouble_teller(_drain.clone(), trouble.clone());
+                        crate::offload::Offload::start(crate::aaudio::shared(track), _drain, rate, teller)
+                    });
+                    let _ = reply.send(started.map(|playing| {
+                        control.plays("offload");
+                        stream = Some(Playing::Ahead(playing));
+                    }));
+                }
+                #[cfg(not(target_os = "android"))]
+                let _ = reply.send(Err("not on this system".into()));
             }
             Request::Quit => break,
         }
+    }
+}
+
+/// Has a stream that plays through PipeWire take `ms` at a time from now
+/// on. Going to more makes no gap; for less see `skips_into_sight`.
+#[cfg(target_os = "linux")]
+fn adjust(stream: &Stream, control: &DeviceControl, ms: u32) {
+    if let cpal::platform::StreamInner::PipeWire(stream) = stream.as_inner() {
+        let rate = control.current().map_or(48_000, |info| info.rate);
+        stream.set_latency(rate * ms / 1000, rate);
     }
 }
 

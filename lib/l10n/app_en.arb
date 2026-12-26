@@ -3326,6 +3326,22 @@
     "@signalPathExclusive": {
         "description": "The output bypasses the system's mixer."
     },
+    "signalPathOffload": "Offloaded to hardware",
+    "@signalPathOffload": {
+        "description": "The sound hardware plays audio it was handed seconds ahead."
+    },
+    "signalPathPowerSaving": "Power-saving mode",
+    "@signalPathPowerSaving": {
+        "description": "The output uses Android's mixer that wakes the processor least often."
+    },
+    "signalPathNormalMixer": "Normal mode",
+    "@signalPathNormalMixer": {
+        "description": "The output uses Android's ordinary mixer, not the power-saving one."
+    },
+    "signalPathLowLatency": "Low-latency mode",
+    "@signalPathLowLatency": {
+        "description": "The output uses Android's low-latency mixer."
+    },
     "signalPathNext": "Into the Next Track",
     "@signalPathNext": {
         "description": "The planned transition."
@@ -3551,6 +3567,10 @@
     "forceAudioOffloadingOnAndroidSubtitle": "Offload audio processing to hardware, if supported by the device.",
     "@forceAudioOffloadingOnAndroidSubtitle": {
         "description": "Subtitle for the setting that controls audio offloading on Android."
+    },
+    "rustyAmpOffloadSubtitle": "While Finamp is in the background, hand audio to the sound hardware several seconds ahead to save battery. Needs Android 16 and a device that supports it. Other devices play as usual.",
+    "@rustyAmpOffloadSubtitle": {
+        "description": "Subtitle for the setting that controls audio offloading on Android, when the RustyAmp engine is in use."
     },
     "explicit": "Explicit",
     "@explicit": {

@@ -43,9 +43,7 @@ class RustyAmpOutputProfiles {
     RustyAmpJustAudio.outputChanged.addListener(refresh);
     FinampSettingsHelper.finampSettingsListener.addListener(_settingsChanged);
     if (Platform.isAndroid) {
-      unawaited(
-        AudioSession.instance.then((session) => session.devicesChangedEventStream.listen((_) => refresh())),
-      );
+      unawaited(AudioSession.instance.then((session) => session.devicesChangedEventStream.listen((_) => refresh())));
     }
     refresh();
   }

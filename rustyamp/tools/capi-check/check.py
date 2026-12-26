@@ -135,6 +135,9 @@ ok = (command(handle, op="leveling", mode="track", preamp_db=-2) == 0
       and command(handle, op="level", id=1) == -1
       and command(handle, op="headroom", db=-3) == 0
       and command(handle, op="headroom") == -1
+      and command(handle, op="power", in_sight=False, offload=True) == 0
+      and command(handle, op="power", in_sight=True) == 0
+      and command(handle, op="power") == -1
       and command(handle, op="leveling", mode="album", preamp_db=4, never_boost=True) == 0
       and command(handle, op="limiter", on=False) == 0
       and command(handle, op="limiter") == -1)

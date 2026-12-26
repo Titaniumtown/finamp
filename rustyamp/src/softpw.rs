@@ -76,6 +76,7 @@ soft! {
     pw_properties_free pw_properties_new pw_properties_set pw_proxy_destroy pw_proxy_get_type
     pw_stream_add_listener pw_stream_connect pw_stream_dequeue_buffer pw_stream_destroy
     pw_stream_disconnect pw_stream_get_time_n pw_stream_new pw_stream_queue_buffer pw_stream_set_active
+    pw_stream_update_properties
 }
 
 extern "C" {

@@ -32,6 +32,11 @@ use crate::CHANNELS;
 const BLOCK_FRAMES: usize = 1024;
 /// A track's length when nothing says what it is.
 const UNKNOWN_FRAMES: u64 = u64::MAX / 4;
+/// By when an output has changed how much it takes at a time: a few of
+/// the blocks it took before.
+const SHORTENS_WITHIN: Duration = Duration::from_millis(350);
+/// How long to look for a silent moment for a change that makes a gap.
+const QUIET_WITHIN: Duration = Duration::from_secs(60);
 /// While a source is behind, playback holds once less than this is left in
 /// the output buffer, and starts again when the source has this much ready.
 const HOLD_BELOW_SECS: f32 = 0.1;
@@ -128,6 +133,9 @@ pub struct PlayerOptions {
     /// at the end of the queue. Opening it again takes a moment, so not
     /// at once. `None` keeps it open.
     pub rest_after: Option<Duration>,
+    /// How long playback goes undisturbed before audio is handed over
+    /// far ahead, where that is allowed: see [`Player::set_power`].
+    pub ahead_after: Duration,
     pub limiter: bool,
     pub rate_matching: RateMatching,
 }
@@ -160,6 +168,7 @@ impl Default for PlayerOptions {
             output_buffer_secs: 1.0,
             output_refill_secs: 0.5,
             rest_after: Some(Duration::from_secs(5)),
+            ahead_after: Duration::from_secs(10),
             limiter: true,
             rate_matching: RateMatching::Off,
         }
@@ -309,8 +318,55 @@ enum Command {
     SetHeadroom(f32),
     SetRateMatching(RateMatching),
     SetAnalysis(u64, Arc<TrackAnalysis>),
+    SetPower(PowerUse),
+    /// The volume was changed.
+    Volume,
     SetUpcoming(Vec<QueueItem>),
     Shutdown,
+}
+
+/// How much may be put off to save power: see [`Player::set_power`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PowerUse {
+    /// The listener has the application in sight.
+    pub in_sight: bool,
+    /// Audio may be handed seconds ahead to hardware that plays it by
+    /// itself, where there is such hardware, while out of sight.
+    pub far_ahead: bool,
+}
+
+impl Default for PowerUse {
+    fn default() -> Self {
+        Self { in_sight: true, far_ahead: false }
+    }
+}
+
+impl Command {
+    /// Whether the command changes what should be heard now, so that
+    /// audio handed over ahead has to be taken back.
+    fn is_heard_now(&self, in_sight: bool) -> bool {
+        match self {
+            Command::SetQueue { .. }
+            | Command::Pause
+            | Command::Resume
+            | Command::Seek(_)
+            | Command::Next
+            | Command::Jump(_)
+            | Command::Audition(_)
+            | Command::Stop
+            | Command::SetSpeed(..)
+            | Command::Fade(..)
+            | Command::Volume
+            | Command::Shutdown => true,
+            // Heard seconds later, unless somebody is trying them out.
+            Command::SetEqualizer(_)
+            | Command::SetSparkle(_)
+            | Command::SetLimiter(_)
+            | Command::SetHeadroom(_)
+            | Command::SetLeveling(_) => in_sight,
+            _ => false,
+        }
+    }
 }
 
 /// A point where the shown track or its position jumped: from output frame
@@ -485,7 +541,18 @@ impl Player {
         self.status.volume.store(volume.to_bits(), Ordering::Release);
         if let Some(output) = self.status.output.lock().ok().and_then(|o| o.clone()) {
             output.set_volume(volume);
+            if output.is_far_ahead() {
+                self.send(Command::Volume);
+            }
         }
+    }
+
+    /// Says how much may be put off to save power. Out of sight, the
+    /// output takes more audio at a time where it can, and may have it
+    /// handed over seconds ahead. Pausing, seeking and skipping stay
+    /// immediate.
+    pub fn set_power(&self, power: PowerUse) {
+        self.send(Command::SetPower(power));
     }
 
     pub fn volume(&self) -> f32 {
@@ -695,6 +762,16 @@ struct Engine {
     /// go of, and since when there has been nothing to hear.
     resting: bool,
     silent_since: Option<Instant>,
+    power: PowerUse,
+    /// The output has yet to be told that it is in sight again.
+    to_shorten: bool,
+    /// The output has audio handed over seconds ahead.
+    far_ahead: bool,
+    /// Since when it could be.
+    calm_since: Option<Instant>,
+    /// Whether the output is ready for it, once asked: `false` where it
+    /// cannot be had.
+    ahead_ready: Option<bool>,
     limiter: Limiter,
     /// Whether the limiter holds anything down: see [`Player::set_limiter`].
     limiting: bool,
@@ -840,6 +917,11 @@ impl Engine {
             join: None,
             resting: false,
             silent_since: None,
+            power: PowerUse::default(),
+            to_shorten: false,
+            far_ahead: false,
+            calm_since: None,
+            ahead_ready: None,
         };
         engine.output.start(engine.drain.clone())?;
         Ok(engine)
@@ -1260,6 +1342,9 @@ impl Engine {
     }
 
     fn apply(&mut self, command: Command) -> bool {
+        if command.is_heard_now(self.power.in_sight) {
+            self.come_back(matches!(command, Command::Pause));
+        }
         // Whether the next track is to wait for a change of rate is
         // worked out again with what the command leaves.
         self.switch_after = None;
@@ -1507,6 +1592,22 @@ impl Engine {
                     self.line_up();
                 }
             }
+            Command::SetPower(power) => {
+                if power.in_sight && !self.power.in_sight {
+                    self.to_shorten = true;
+                } else if !power.in_sight && self.power.in_sight {
+                    if std::mem::take(&mut self.to_shorten) {
+                        self.feed.shared().seek_quiet(false);
+                    } else {
+                        self.output.in_sight(false);
+                    }
+                }
+                self.power = power;
+                if !power.far_ahead {
+                    self.come_back(false);
+                }
+            }
+            Command::Volume => {}
             Command::Shutdown => return false,
         }
         if self.idle {
@@ -1715,7 +1816,9 @@ impl Engine {
             };
             if self.mixer.starved(need) {
                 // What a jump has left to be dropped is not there to play.
-                let running_dry = self.feed.live_level() < (HOLD_BELOW_SECS * rate) as usize;
+                let shared = self.feed.shared();
+                let handed = if shared.is_far_ahead() { shared.latency_frames() as usize } else { 0 };
+                let running_dry = self.feed.live_level() + handed < (HOLD_BELOW_SECS * rate) as usize;
                 if self.realtime && !self.starting && running_dry {
                     if self.held_since.is_none() {
                         self.held_since = Some(Instant::now());
@@ -1835,7 +1938,7 @@ impl Engine {
             self.feed.set_finished(true);
         }
         let started = self.output.start(self.drain.clone());
-        (self.resting, self.silent_since) = (false, None);
+        self.has_started_anew();
         self.emit(PlayerEvent::RateChanged { rate });
         started
     }
@@ -1847,13 +1950,112 @@ impl Engine {
         }
     }
 
+    /// The output plays in the ordinary way, from now.
+    fn has_started_anew(&mut self) {
+        (self.resting, self.silent_since) = (false, None);
+        (self.far_ahead, self.calm_since, self.ahead_ready) = (false, None, None);
+        self.feed.shared().seek_quiet(false);
+    }
+
+    /// Tells the output that it is in sight again. Where that makes it skip
+    /// some audio, this waits for the music to be silent, and holds the
+    /// music back meanwhile: the silence gets a little longer and nothing
+    /// is lost. Until then the output stays as it is.
+    fn come_into_sight(&mut self) {
+        if !self.to_shorten {
+            return;
+        }
+        let silent = self.paused || self.idle || self.resting;
+        if !silent && self.output.skips_into_sight() {
+            let shared = self.feed.shared();
+            shared.seek_quiet(true);
+            if !shared.quiet_now() || self.starting || self.held_since.is_some() {
+                return;
+            }
+            self.feed.set_hold(true);
+            self.output.in_sight(true);
+            thread::sleep(SHORTENS_WITHIN);
+            self.feed.set_hold(false);
+            shared.seek_quiet(false);
+        } else {
+            self.output.in_sight(true);
+        }
+        self.to_shorten = false;
+    }
+
+    /// Hands audio over seconds ahead, once it is allowed and nothing has
+    /// been asked for in a while. The change makes a short gap, so it is
+    /// made where the music is silent, if there is such a place soon.
+    fn go_far_ahead(&mut self) {
+        let shared = self.feed.shared();
+        let calm = self.power.far_ahead
+            && !self.power.in_sight
+            && !(self.paused || self.idle || self.starting || self.resting || self.output_lost)
+            && self.held_since.is_none()
+            && self.fade.0 >= 1.0;
+        if !calm || self.far_ahead || self.ahead_ready == Some(false) {
+            if self.calm_since.take().is_some() {
+                shared.seek_quiet(false);
+            }
+            return;
+        }
+        let calm_for = self.calm_since.get_or_insert_with(Instant::now).elapsed();
+        if calm_for < self.options.ahead_after {
+            return;
+        }
+        if self.ahead_ready.is_none() {
+            self.ahead_ready = Some(self.output.ready_far_ahead());
+        }
+        if self.ahead_ready == Some(false) {
+            return;
+        }
+        shared.seek_quiet(true);
+        if !shared.quiet_now() && calm_for < self.options.ahead_after + QUIET_WITHIN {
+            return;
+        }
+        // What the output has is played out first.
+        self.feed.set_hold(true);
+        let has = Duration::from_secs_f64(shared.latency_frames() as f64 / f64::from(self.rate.max(1)));
+        thread::sleep(has.min(Duration::from_millis(400)) + Duration::from_millis(20));
+        self.output.stop();
+        self.feed.set_hold(false);
+        shared.seek_quiet(false);
+        match self.output.start_far_ahead(self.drain.clone()) {
+            Ok(()) => self.far_ahead = true,
+            Err(_) => {
+                self.ahead_ready = Some(false);
+                let started = self.output.start(self.drain.clone());
+                self.settle(started, self.rate);
+            }
+        }
+    }
+
+    /// Takes back what was handed over ahead and has not been heard.
+    /// [`Engine::rest`] starts the output again if there is anything to
+    /// hear. Either way it is a while before it goes far ahead again.
+    fn come_back(&mut self, to_pause: bool) {
+        self.calm_since = None;
+        if !self.far_ahead {
+            return;
+        }
+        self.output.stop();
+        self.has_started_anew();
+        self.resting = true;
+        if to_pause {
+            if let Ok(mut drain) = self.drain.lock() {
+                drain.be_paused();
+            }
+        }
+    }
+
     /// Lets go of the output while there is nothing to hear, and takes
     /// it up again when there is: an open output has the system mix
     /// silence and keeps the sound hardware awake, for as long as the
     /// program lives. Returns how long it can still be kept.
     fn rest(&mut self, commanded: bool) -> Option<Duration> {
         // The end of the queue may still wait to be heard.
-        let played_out = self.idle && self.feed.live_level() == 0;
+        let handed = self.far_ahead && self.feed.shared().latency_frames() > 0;
+        let played_out = self.idle && self.feed.live_level() == 0 && !handed;
         let silent = played_out || self.paused;
         if !silent || self.output_lost {
             self.silent_since = None;
@@ -1891,6 +2093,7 @@ impl Engine {
                 return Some(Duration::from_millis(500));
             }
             self.output.stop();
+            self.has_started_anew();
             self.resting = true;
             return None;
         }
@@ -1935,7 +2138,7 @@ impl Engine {
                         if let Ok(mut drain) = self.drain.lock() {
                             drain.start_from_silence();
                         }
-                        (self.resting, self.silent_since) = (false, None);
+                        self.has_started_anew();
                         self.output.start(self.drain.clone())
                     };
                     if sounding && self.held_since.is_none() {
@@ -1954,7 +2157,7 @@ impl Engine {
                         if let Ok(mut drain) = self.drain.lock() {
                             drain.start_from_silence();
                         }
-                        (self.resting, self.silent_since) = (false, None);
+                        self.has_started_anew();
                         self.output.start(self.drain.clone())
                     };
                     match started {
@@ -1969,6 +2172,8 @@ impl Engine {
                 None => {}
             }
             let rest = self.rest(commanded);
+            self.go_far_ahead();
+            self.come_into_sight();
             let sleep = self.render();
             self.release();
             if let Some(index) = self.switch_now.take() {

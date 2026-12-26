@@ -5,6 +5,7 @@ import 'dart:math';
 
 import 'package:audio_service/audio_service.dart';
 import 'package:audio_session/audio_session.dart';
+import 'package:finamp/services/app_visibility.dart';
 import 'package:finamp/components/global_snackbar.dart';
 import 'package:finamp/l10n/app_localizations.dart';
 import 'package:finamp/models/finamp_models.dart';
@@ -386,6 +387,14 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
       );
       // The engine follows its settings as they are changed.
       FinampSettingsHelper.finampSettingsListener.addListener(() => RustyAmpJustAudio.refresh(tracks: false));
+      // Out of sight, and with audio offloading allowed, it saves more power.
+      void power() => RustyAmpJustAudio.setPower(
+        inSight: AppVisibility.instance.value,
+        offload: FinampSettingsHelper.finampSettings.forceAudioOffloadingOnAndroid,
+      );
+      power();
+      AppVisibility.instance.addListener(power);
+      FinampSettingsHelper.finampSettingsListener.addListener(power);
       // The equalizer keeps its settings apart for each output, if asked to.
       RustyAmpOutputProfiles.start();
       RustyAmpJustAudio.levelOf = _rustyAmpLevelOf;

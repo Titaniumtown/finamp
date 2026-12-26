@@ -55,6 +55,15 @@ pub(crate) struct Shared {
     /// The output gives silence because it was paused, and its fade is
     /// over.
     quiet: AtomicBool,
+    /// While audio is handed over far ahead (see [`crate::offload`]): the
+    /// frame heard, and when, if playback has begun. It moves on by itself
+    /// from there. `clocked` says whether this holds, and not the delay.
+    clocked: AtomicBool,
+    clock: Mutex<(u64, Option<Instant>)>,
+    rate: u32,
+    /// Whether to look for a quiet moment, and whether there is one now.
+    seek_quiet: AtomicBool,
+    quiet_now: AtomicBool,
 }
 
 /// The engine's end of the output buffer.
@@ -91,6 +100,46 @@ pub struct Drain {
     start_waits: bool,
     /// The same for the other fade: see [`Shared::fade_to`].
     fade_at: f32,
+    /// What was taken last, for giving it back: see [`Drain::remember`].
+    past: Past,
+    /// How many samples at the end of `past` were given back, and are
+    /// taken again before anything new.
+    again: usize,
+    /// Frames that have passed without anything to hear.
+    quiet_for: usize,
+}
+
+/// The last samples taken, the oldest overwritten first.
+#[derive(Default)]
+struct Past {
+    ring: Vec<f32>,
+    /// Whether what is taken is kept at the moment.
+    keeping: bool,
+    /// Where the next sample goes.
+    end: usize,
+    held: usize,
+}
+
+impl Past {
+    fn push(&mut self, audio: &[f32]) {
+        let size = self.ring.len();
+        let audio = &audio[audio.len().saturating_sub(size)..];
+        let first = audio.len().min(size - self.end);
+        self.ring[self.end..self.end + first].copy_from_slice(&audio[..first]);
+        self.ring[..audio.len() - first].copy_from_slice(&audio[first..]);
+        self.end = (self.end + audio.len()) % size.max(1);
+        self.held = (self.held + audio.len()).min(size);
+    }
+
+    /// Copies out what begins `back` samples before the end.
+    fn copy(&self, back: usize, out: &mut [f32]) {
+        let size = self.ring.len();
+        let from = (self.end + size - back) % size;
+        let first = out.len().min(size - from);
+        out[..first].copy_from_slice(&self.ring[from..from + first]);
+        let rest = out.len() - first;
+        out[first..].copy_from_slice(&self.ring[..rest]);
+    }
 }
 
 /// A drain that survives the output being rebuilt, for instance when the
@@ -123,6 +172,11 @@ pub fn buffer(rate: u32, buffer_secs: f32, wake_below_secs: f32, engine: Thread)
         fade_to: AtomicU32::new(1f32.to_bits()),
         fade_frames: AtomicU32::new(0),
         quiet: AtomicBool::new(false),
+        clocked: AtomicBool::new(false),
+        clock: Mutex::new((0, None)),
+        rate,
+        seek_quiet: AtomicBool::new(false),
+        quiet_now: AtomicBool::new(false),
     });
     let feed = Feed { tx, shared: shared.clone(), fed: 0 };
     let steps = ((FADE_SECS * rate as f32) as u32).max(1);
@@ -143,6 +197,9 @@ pub fn buffer(rate: u32, buffer_secs: f32, wake_below_secs: f32, engine: Thread)
         pause_at: None,
         start_waits: false,
         fade_at: 1.0,
+        past: Past::default(),
+        again: 0,
+        quiet_for: 0,
     };
     (feed, drain)
 }
@@ -222,7 +279,7 @@ impl Feed {
         OutputStats {
             underrun_frames: self.shared.underrun_frames.load(Ordering::Relaxed),
             pulls: self.shared.pulls.load(Ordering::Relaxed),
-            latency_frames: self.shared.latency_frames.load(Ordering::Relaxed),
+            latency_frames: self.shared.latency_frames(),
         }
     }
 
@@ -278,15 +335,43 @@ impl Shared {
         self.flush_boundary.load(Ordering::Acquire) / CHANNELS as u64
     }
 
+    /// How far what is heard is behind what has been taken.
     pub(crate) fn latency_frames(&self) -> u64 {
+        if self.is_far_ahead() {
+            return self.taken_frames().saturating_sub(self.heard_by_clock());
+        }
         self.latency_frames.load(Ordering::Relaxed)
+    }
+
+    /// Audio is being handed over seconds ahead of what is heard.
+    pub(crate) fn is_far_ahead(&self) -> bool {
+        self.clocked.load(Ordering::Acquire)
+    }
+
+    fn heard_by_clock(&self) -> u64 {
+        let (frame, since) = *self.clock.lock().unwrap_or_else(|p| p.into_inner());
+        let moved = since.map_or(0, |since| (since.elapsed().as_secs_f64() * f64::from(self.rate)) as u64);
+        (frame + moved).min(self.taken_frames())
+    }
+
+    /// Has the output look for a moment of silence, and wake the engine
+    /// when it comes.
+    pub(crate) fn seek_quiet(&self, on: bool) {
+        self.seek_quiet.store(on, Ordering::Relaxed);
+        if !on {
+            self.quiet_now.store(false, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn quiet_now(&self) -> bool {
+        self.quiet_now.load(Ordering::Relaxed)
     }
 
     pub(crate) fn stats(&self) -> OutputStats {
         OutputStats {
             underrun_frames: self.underrun_frames.load(Ordering::Relaxed),
             pulls: self.pulls.load(Ordering::Relaxed),
-            latency_frames: self.latency_frames.load(Ordering::Relaxed),
+            latency_frames: self.latency_frames(),
         }
     }
 }
@@ -312,7 +397,112 @@ impl Drain {
 
     /// Frames that can be taken right now.
     pub fn available(&self) -> usize {
-        self.rx.slots() / CHANNELS
+        self.ready() / CHANNELS
+    }
+
+    /// Frames taken so far, played or dropped.
+    pub fn taken_frames(&self) -> u64 {
+        self.taken / CHANNELS as u64
+    }
+
+    /// From now on keeps the last `frames` taken, so that they can be
+    /// given back. Allocates: not for a real-time callback.
+    pub fn remember(&mut self, frames: usize) {
+        let mut waiting = vec![0.0; self.again];
+        if self.again > 0 {
+            self.past.copy(self.again, &mut waiting);
+        }
+        let size = (frames * CHANNELS).max(waiting.len());
+        self.past = Past { ring: vec![0.0; size], keeping: true, end: 0, held: 0 };
+        self.past.push(&waiting);
+    }
+
+    /// Gives back everything taken from `frame` on, as far as it was
+    /// kept: it is taken again next, before anything new. For an output
+    /// that has let go of audio before it was heard. Nothing more is kept
+    /// after this.
+    pub fn rewind_to(&mut self, frame: u64) {
+        let kept = self.past.held - self.again;
+        let back = self.taken.saturating_sub(frame * CHANNELS as u64).min(kept as u64);
+        self.past.keeping = false;
+        self.again += back as usize;
+        self.taken -= back;
+        self.shared.taken.store(self.taken, Ordering::Release);
+        self.shared.latency_frames.store(0, Ordering::Relaxed);
+        self.shared.clocked.store(false, Ordering::Release);
+    }
+
+    /// Says which frame is heard, and when that was, in place of a delay:
+    /// for an output that takes audio seconds ahead. `None`: playback has
+    /// not begun, and what is heard stays where it is.
+    pub fn set_clock(&self, heard: Option<(u64, Instant)>) {
+        let clock = heard.map_or_else(
+            || (self.taken_frames().saturating_sub(self.shared.latency_frames()), None),
+            |(frame, at)| (frame, Some(at)),
+        );
+        *self.shared.clock.lock().unwrap_or_else(|p| p.into_inner()) = clock;
+        self.shared.clocked.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn heard_by_clock(&self) -> u64 {
+        self.shared.heard_by_clock()
+    }
+
+    /// Paused, and silent already.
+    pub(crate) fn be_paused(&mut self) {
+        self.level = 0;
+        self.pause_at = Some(0.0);
+    }
+
+    /// Samples that can be taken right now.
+    fn ready(&self) -> usize {
+        self.again + self.rx.slots()
+    }
+
+    /// Takes samples, as many as there are up to the length of `out`:
+    /// what was given back first.
+    fn take(&mut self, out: &mut [f32]) -> usize {
+        let old = self.again.min(out.len());
+        if old > 0 {
+            self.past.copy(self.again, &mut out[..old]);
+            self.again -= old;
+        }
+        let (got, _) = self.rx.pop_partial_slice(&mut out[old..]);
+        let n = got.len();
+        if self.past.keeping {
+            self.past.push(&out[old..old + n]);
+        }
+        self.taken += (old + n) as u64;
+        old + n
+    }
+
+    /// Passes over `n` samples, or as many as there are.
+    fn skip(&mut self, n: usize) -> usize {
+        let old = self.again.min(n);
+        self.again -= old;
+        let new = (n - old).min(self.rx.slots());
+        if let Ok(chunk) = self.rx.read_chunk(new) {
+            chunk.commit_all();
+        }
+        if new > 0 {
+            // What is kept has to be what came right before.
+            (self.past.end, self.past.held) = (0, 0);
+        }
+        self.taken += (old + new) as u64;
+        old + new
+    }
+
+    /// Looks for a moment of silence in what is played.
+    fn note_quiet(&mut self, out: &[f32], silent: bool) {
+        /// About -60 dB.
+        const NOTHING: f32 = 0.001;
+        let loud = silent || out.iter().any(|s| s.abs() > NOTHING);
+        self.quiet_for = if loud { 0 } else { self.quiet_for + out.len() / CHANNELS };
+        // Long enough not to be a wave passing through zero.
+        let quiet = self.quiet_for >= 5 * self.steps as usize;
+        if self.shared.quiet_now.swap(quiet, Ordering::Relaxed) != quiet && quiet {
+            self.engine.unpark();
+        }
     }
 
     /// Makes the next audio fade in from silence: for an output that is
@@ -392,12 +582,10 @@ impl Drain {
         // Enough for this call and a fade after it? If not, and more audio
         // is meant to come, the engine has fallen behind: what is left is
         // faded away, so that running dry is a dip and not a click.
-        let enough = self.rx.slots() >= out.len() + self.fade_frames() * CHANNELS || shared.silence_expected();
+        let enough = self.ready() >= out.len() + self.fade_frames() * CHANNELS || shared.silence_expected();
         if self.level == self.steps && !silent && !self.dropping && enough {
             // The usual case: a plain copy, nothing touched.
-            let (got, _) = self.rx.pop_partial_slice(out);
-            let n = got.len();
-            self.taken += n as u64;
+            let n = self.take(out);
             if n < out.len() {
                 out[n..].fill(0.0);
                 if !shared.silence_expected() {
@@ -428,6 +616,9 @@ impl Drain {
         let fade_to = f32::from_bits(shared.fade_to.load(Ordering::Acquire));
         self.fade_at = glide(out, self.fade_at, fade_to, shared.fade_frames.load(Ordering::Relaxed));
 
+        if shared.seek_quiet.load(Ordering::Relaxed) {
+            self.note_quiet(out, silent);
+        }
         shared.taken.store(self.taken, Ordering::Release);
         // Ask for more when running low, but not when there is none to be
         // had: the engine wakes itself when that changes.
@@ -447,9 +638,7 @@ impl Drain {
         let scale = 1.0 / self.steps as f32;
         if (silent || self.dropping) && self.level > 0 {
             let frames = (self.level as usize).min(out.len() / CHANNELS);
-            let (got, _) = self.rx.pop_partial_slice(&mut out[..frames * CHANNELS]);
-            let n = got.len();
-            self.taken += n as u64;
+            let n = self.take(&mut out[..frames * CHANNELS]);
             for frame in out[..n].chunks_exact_mut(CHANNELS) {
                 self.level -= 1;
                 let gain = self.level as f32 * scale;
@@ -463,12 +652,9 @@ impl Drain {
         }
         if self.level == 0 && self.dropping {
             while self.taken < self.drop_until {
-                let n = ((self.drop_until - self.taken) as usize).min(self.rx.slots());
-                match self.rx.read_chunk(n) {
-                    Ok(chunk) if n > 0 => chunk.commit_all(),
-                    _ => break,
+                if self.skip((self.drop_until - self.taken) as usize) == 0 {
+                    break;
                 }
-                self.taken += n as u64;
             }
             // What was fed before the request is always in the buffer, so
             // this is complete. There is room for the new audio now.
@@ -486,16 +672,14 @@ impl Drain {
         if !silent && !self.dropping && at < out.len() {
             // What is there now; anything added while this runs waits for
             // the next call.
-            let there = self.rx.slots() / CHANNELS;
+            let there = self.available();
             let want = (out.len() - at) / CHANNELS;
             // With too little left, and more meant to come, the level
             // goes down with it: it reaches silence on the last frame. A
             // fade-in under way from silence is left to finish.
             let short = there < want + self.steps as usize && !self.shared.silence_expected();
             let guard = short && (self.drying || self.level == self.steps);
-            let (got, _) = self.rx.pop_partial_slice(&mut out[at..at + want.min(there) * CHANNELS]);
-            let n = got.len();
-            self.taken += n as u64;
+            let n = self.take(&mut out[at..at + want.min(there) * CHANNELS]);
             for (i, frame) in out[at..at + n].chunks_exact_mut(CHANNELS).enumerate() {
                 let left = if guard { (there - i - 1).min(self.steps as usize) as u32 } else { self.steps };
                 if self.level > left {
@@ -563,6 +747,30 @@ pub trait Output: Send {
     /// was stopped for a while is started again. Returns the rate.
     fn look_again(&mut self) -> u32 {
         self.rate()
+    }
+
+    /// Whether the listener has the application in sight. Out of sight, a
+    /// change of volume or a pause may be heard a little later if that
+    /// lets the processor sleep. Going out of sight makes no gap.
+    fn in_sight(&mut self, _seen: bool) {}
+
+    /// Whether some audio is lost when a playing output is told that it is
+    /// in sight again. The player then tells it while the music is silent.
+    fn skips_into_sight(&self) -> bool {
+        false
+    }
+
+    /// Gets ready to hand audio over seconds ahead, to hardware that plays
+    /// it by itself; what plays now carries on. False where that is not
+    /// to be had.
+    fn ready_far_ahead(&mut self) -> bool {
+        false
+    }
+
+    /// Goes on in the way made ready. Stopping, by [`Output::stop`], gives
+    /// back to the drain what has not been heard.
+    fn start_far_ahead(&mut self, _drain: SharedDrain) -> Result<(), String> {
+        Err("this output does not play ahead".into())
     }
 
     /// The rate the output would run at if asked for `wanted`, a track's

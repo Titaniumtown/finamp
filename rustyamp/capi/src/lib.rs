@@ -52,6 +52,13 @@
 //! how much audio it takes at a time: more saves power, less makes a
 //! change heard sooner; each left out means the system's own; playback
 //! carries on; the configuration takes the same three),
+//! `{"op": "power", "in_sight": false, "offload": true}` (whether the
+//! listener has the application in sight: out of sight, the output takes
+//! more audio at a time where it can, and goes back to less at the next
+//! silent moment or pause where the change would be heard; and whether
+//! finished audio may then be handed seconds ahead to hardware that plays
+//! it by itself, on Android 16 where there is such hardware; pausing and
+//! skipping stay immediate),
 //! `{"op": "rate_matching", "mode": "off" | "start" | "track"}` (whether
 //! the output is asked to run at the rate of what is played, so that
 //! nothing converts it: where playback begins, or as well wherever one
@@ -90,8 +97,9 @@
 //! "mixed_down", "speed", "smart_speed", "voice_boost", "gain_db",
 //! "gain_from", "headroom_db", "equalizer": {"bands", "preamp_db"}, "sparkle",
 //! "limiter", "limited_db", "join": {"kind", "seconds"}, "volume",
-//! "untouched", "output": {…}}` (`untouched`: no sample is changed
-//! before the output has it); `{"q": "stats"}` gives counts of how often the engine has
+//! "untouched", "output": {…}, "plays"}` (`untouched`: no sample is
+//! changed before the output has it; `plays`, on Android: "offload",
+//! "power_saving", "normal" or "low_latency", as the system said); `{"q": "stats"}` gives counts of how often the engine has
 //! woken and the output has taken audio (`engine_wakes`,
 //! `output_pulls`), `underrun_frames` and the output's `latency_ms`;
 //! `{"q": "output"}` gives the `current`, `chosen` and
@@ -154,7 +162,7 @@ use rustyamp::net::stream::{Delivery, Stocked, StreamEvent, StreamOptions, Strea
 use rustyamp::net::{Budget, Net, NetOptions, Network, Request};
 use rustyamp::output::{NullOutput, Output};
 use rustyamp::sparkle::SparkleSettings;
-use rustyamp::player::{Player, PlayerEvent, PlayerOptions, QueueItem, RateMatching};
+use rustyamp::player::{Player, PlayerEvent, PlayerOptions, PowerUse, QueueItem, RateMatching};
 use rustyamp::store::{Namespace, Store};
 use serde_json::{json, Value};
 
@@ -710,6 +718,7 @@ impl Handle {
                     "join": signal.join.map(|(kind, seconds)| json!({"kind": kind, "seconds": seconds})),
                     "volume": volume, "untouched": untouched,
                     "output": self.device.as_ref().and_then(|d| d.current()).as_ref().map(told),
+                    "plays": self.device.as_ref().map(|d| d.way()).filter(|way| !way.is_empty()),
                 }))
             }
             // "outputs" looks for what there is, which takes a moment:
@@ -922,6 +931,13 @@ impl Handle {
                 let device = self.device.as_ref().ok_or("the output is not a device")?;
                 device.choose(output_choice(command));
                 self.player.look_at_output();
+            }
+            "power" => {
+                let flag = |name: &str| command[name].as_bool();
+                self.player.set_power(PowerUse {
+                    in_sight: flag("in_sight").ok_or("power: is the application in sight?")?,
+                    far_ahead: flag("offload").unwrap_or(false),
+                });
             }
             "headroom" => self.player.set_headroom(command["db"].as_f64().ok_or("headroom: how many dB?")? as f32),
             "limiter" => self.player.set_limiter(command["on"].as_bool().ok_or("limiter: on or off?")?),

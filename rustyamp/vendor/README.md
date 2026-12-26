@@ -7,8 +7,19 @@ builds the engine as its own dependency. Each keeps its own licence.
 
 | Folder | What it is | Why it is here |
 | --- | --- | --- |
+| `cpal` | The audio device library, 0.18.2 (Apache-2.0), with one addition | Lets the sound system wake less often while nobody looks |
 | `symphonia-codec-aac` | Symphonia's AAC decoder, 0.6.1 (MPL-2.0), with one change | Decodes up to eight channels, where the original refuses more than two |
 | `fdk-aac-decoder` | The decoder half of Fraunhofer's FDK AAC library, 3.0.0 (its own licence, `fdk/NOTICE`), with a build script and declarations of ours | For HE-AAC and for AAC in 6.1 and 7.1. The crate that builds it carries an older copy, builds the encoder too, and does not build for Android |
+
+## cpal
+
+Every change is marked with a comment that starts `RustyAmp:`. There is
+one: a PipeWire stream can be asked to take more or less audio at a time
+while it plays (`Stream::set_latency`). The examples and what only they
+need are left out.
+
+To move to a newer release: copy the new release's `src`, `build.rs` and
+`Cargo.toml` over it and make the marked changes again.
 
 ## symphonia-codec-aac
 

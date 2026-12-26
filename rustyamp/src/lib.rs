@@ -1,6 +1,8 @@
 //! RustyAmp, an audio engine: decoding, a queue mixer with planned transitions,
 //! signal processing, and output.
 
+#[cfg(all(feature = "device", target_os = "android"))]
+mod aaudio;
 pub mod ahead;
 pub mod analysis;
 pub mod analyzer;
@@ -20,6 +22,7 @@ pub mod kernels;
 pub mod leveling;
 #[cfg(feature = "net")]
 pub mod net;
+pub mod offload;
 pub mod output;
 pub mod player;
 pub mod sparkle;

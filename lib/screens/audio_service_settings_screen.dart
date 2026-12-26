@@ -388,7 +388,9 @@ class RustyAmpOutputPeriodListTile extends ConsumerWidget {
           for (final choice in choices)
             DropdownMenuItem(
               value: choice,
-              child: Text(choice == 0 ? l10n.rustyAmpOutputPeriodSystem : l10n.rustyAmpOutputPeriodMilliseconds(choice)),
+              child: Text(
+                choice == 0 ? l10n.rustyAmpOutputPeriodSystem : l10n.rustyAmpOutputPeriodMilliseconds(choice),
+              ),
             ),
         ],
       ),
@@ -679,7 +681,11 @@ class ForceAudioOffloadingOnAndroidToggle extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     return SwitchListTile.adaptive(
       title: Text(AppLocalizations.of(context)!.forceAudioOffloadingOnAndroidTitle),
-      subtitle: Text(AppLocalizations.of(context)!.forceAudioOffloadingOnAndroidSubtitle),
+      subtitle: Text(
+        RustyAmpJustAudio.isActive
+            ? AppLocalizations.of(context)!.rustyAmpOffloadSubtitle
+            : AppLocalizations.of(context)!.forceAudioOffloadingOnAndroidSubtitle,
+      ),
       value: ref.watch(finampSettingsProvider.forceAudioOffloadingOnAndroid),
       onChanged: (newValue) async {
         FinampSetters.setForceAudioOffloadingOnAndroid(newValue);

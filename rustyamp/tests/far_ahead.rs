@@ -1,0 +1,356 @@
+//! Audio handed over seconds ahead, to hardware that plays it by itself:
+//! nothing is lost or heard twice on the way in and out, and pausing and
+//! skipping stay immediate.
+
+use rustyamp::offload::{Offload, Track};
+use rustyamp::output::{Output, SharedDrain};
+use rustyamp::player::{Player, PlayerEvent, PlayerOptions, PowerUse, QueueItem};
+use rustyamp::source::PcmSource;
+use rustyamp::CHANNELS;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const RATE: u32 = 48_000;
+
+/// Every sample heard, whichever way it was played, and what was going on.
+#[derive(Default)]
+struct Room {
+    heard: Mutex<Vec<f32>>,
+    ahead: AtomicBool,
+    refuses: AtomicBool,
+    opened: AtomicUsize,
+    /// Loses a block when told that it is in sight again, as PipeWire does.
+    skips: AtomicBool,
+    lose: AtomicBool,
+    unseen: AtomicBool,
+}
+
+/// Hardware with room for so many frames, playing at the pace of time.
+struct Hardware {
+    room: Arc<Room>,
+    holds: usize,
+    state: Mutex<(Vec<f32>, Option<Instant>, bool)>,
+}
+
+impl Hardware {
+    fn played(state: &(Vec<f32>, Option<Instant>, bool)) -> usize {
+        let gone = state.1.map_or(0, |since| (since.elapsed().as_secs_f64() * f64::from(RATE)) as usize);
+        gone.min(state.0.len() / CHANNELS)
+    }
+}
+
+impl Track for Hardware {
+    fn write(&self, audio: &[f32], wait: bool) -> Result<usize, String> {
+        loop {
+            let mut state = self.state.lock().unwrap();
+            if state.2 {
+                return Ok(0);
+            }
+            let free = self.holds - (state.0.len() / CHANNELS - Self::played(&state));
+            let n = free.min(audio.len() / CHANNELS);
+            if n > 0 || !wait {
+                state.0.extend_from_slice(&audio[..n * CHANNELS]);
+                return Ok(n);
+            }
+            drop(state);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    fn start(&self) -> Result<(), String> {
+        self.state.lock().unwrap().1 = Some(Instant::now());
+        Ok(())
+    }
+    fn heard(&self) -> Option<u64> {
+        let state = self.state.lock().unwrap();
+        state.1.map(|_| Self::played(&state) as u64)
+    }
+    fn halt(&self) {
+        let mut state = self.state.lock().unwrap();
+        if !std::mem::replace(&mut state.2, true) {
+            let n = Self::played(&state) * CHANNELS;
+            self.room.heard.lock().unwrap().extend_from_slice(&state.0[..n]);
+        }
+    }
+}
+
+/// An output with both ways of playing.
+struct Both {
+    room: Arc<Room>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    ahead: Option<Offload>,
+}
+
+impl Output for Both {
+    fn rate(&self) -> u32 {
+        RATE
+    }
+    fn start(&mut self, drain: SharedDrain) -> Result<(), String> {
+        self.stop();
+        self.stop = Arc::new(AtomicBool::new(false));
+        let (room, stop) = (self.room.clone(), self.stop.clone());
+        self.thread = Some(std::thread::spawn(move || {
+            let mut block = vec![0.0; 480 * CHANNELS];
+            let mut due = Instant::now();
+            while !stop.load(Ordering::Acquire) {
+                if room.lose.swap(false, Ordering::AcqRel) {
+                    drain.lock().unwrap().fill(&mut [0.0; 2048 * CHANNELS]);
+                }
+                drain.lock().unwrap().fill(&mut block);
+                room.heard.lock().unwrap().extend_from_slice(&block);
+                due += Duration::from_millis(10);
+                std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            }
+        }));
+        Ok(())
+    }
+    fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            thread.join().unwrap();
+        }
+        self.ahead = None;
+        self.room.ahead.store(false, Ordering::Release);
+    }
+    fn in_sight(&mut self, seen: bool) {
+        self.room.unseen.store(!seen, Ordering::Release);
+        self.room.lose.store(seen && self.skips_into_sight(), Ordering::Release);
+    }
+    fn skips_into_sight(&self) -> bool {
+        self.room.skips.load(Ordering::Acquire)
+    }
+    fn ready_far_ahead(&mut self) -> bool {
+        self.room.opened.fetch_add(1, Ordering::AcqRel);
+        !self.room.refuses.load(Ordering::Acquire)
+    }
+    fn start_far_ahead(&mut self, drain: SharedDrain) -> Result<(), String> {
+        let track = Hardware { room: self.room.clone(), holds: 4 * RATE as usize, state: Mutex::default() };
+        self.ahead = Some(Offload::start(Arc::new(track), drain, RATE, |message| panic!("{message}"))?);
+        self.room.ahead.store(true, Ordering::Release);
+        Ok(())
+    }
+}
+
+/// Says in every sample which frame it is, with a silence of a quarter
+/// second after each second.
+struct Counting {
+    at: u64,
+    end: u64,
+    sign: f32,
+}
+
+impl PcmSource for Counting {
+    fn read(&mut self, out: &mut [f32]) -> usize {
+        let n = (out.len() / CHANNELS).min((self.end - self.at) as usize);
+        for frame in out[..n * CHANNELS].chunks_exact_mut(CHANNELS) {
+            let silent = self.at % 60_000 >= 48_000;
+            frame[0] = if silent { 0.0 } else { self.sign * (0.1 + self.at as f32 / 8_388_608.0) };
+            // Tells what has been faded from what has not.
+            frame[1] = if silent { 0.0 } else { self.sign * 0.5 };
+            self.at += 1;
+        }
+        n
+    }
+    fn seek(&mut self, frame: u64) -> bool {
+        self.at = frame.min(self.end);
+        true
+    }
+}
+
+fn track(id: u64, secs: u64, sign: f32) -> QueueItem {
+    let end = secs * u64::from(RATE);
+    QueueItem::source(id, Arc::new(move |_| Ok(Box::new(Counting { at: 0, end, sign }) as Box<dyn PcmSource>)))
+}
+
+fn setup() -> (Player, Arc<Room>) {
+    let room = Arc::new(Room::default());
+    let output = Both { room: room.clone(), stop: Arc::default(), thread: None, ahead: None };
+    let options = PlayerOptions {
+        ahead_after: Duration::from_millis(200),
+        rest_after: Some(Duration::from_millis(300)),
+        limiter: false,
+        ..Default::default()
+    };
+    (Player::new(Box::new(output), options).expect("starts"), room)
+}
+
+fn until(what: &str, mut test: impl FnMut() -> bool) {
+    let since = Instant::now();
+    while !test() {
+        assert!(since.elapsed() < Duration::from_secs(8), "waited for {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+const AWAY: PowerUse = PowerUse { in_sight: false, far_ahead: true };
+
+/// The frames of the track that were heard at full level, in order.
+fn frames(audio: &[f32]) -> Vec<u64> {
+    let said = |s: f32| ((s.abs() - 0.1) * 8_388_608.0).round() as u64;
+    audio.chunks(CHANNELS).filter(|f| f[1].abs() == 0.5).map(|f| said(f[0])).collect()
+}
+
+/// That the counting goes on, with nothing repeated and with nothing
+/// missing but what is faded (a few milliseconds each time) or silent.
+fn check_whole(heard: &[u64]) {
+    for pair in heard.windows(2) {
+        let step = pair[1] as i64 - pair[0] as i64;
+        // The silences are 12 000 frames; a fade each side is 1 200.
+        assert!(step == 1 || (1..=13_300).contains(&step), "from {} to {}", pair[0], pair[1]);
+        let silent = pair[0] % 60_000 >= 46_700 || pair[1] % 60_000 <= 1_300;
+        assert!(step <= 1_300 || silent, "{step} frames missing at {}", pair[0]);
+    }
+}
+
+#[test]
+fn nothing_is_lost_or_repeated_on_the_way_in_and_out() {
+    let (player, room) = setup();
+    player.set_queue(vec![track(1, 60, 1.0)], 0, 0);
+    player.set_power(AWAY);
+    until("far ahead", || room.ahead.load(Ordering::Acquire));
+    std::thread::sleep(Duration::from_millis(1500));
+    // Four seconds are handed over, and the position is what is heard.
+    let before = player.position().expect("plays").frame;
+    std::thread::sleep(Duration::from_millis(500));
+    let moved = player.position().expect("plays").frame - before;
+    assert!((21_000..28_000).contains(&moved), "moved on by {moved}");
+    assert!(player.stats().output.latency_frames > 2 * u64::from(RATE), "{:?}", player.stats());
+
+    player.pause();
+    until("back", || !room.ahead.load(Ordering::Acquire));
+    let paused_at = player.position().expect("plays").frame;
+    assert!((before + moved..before + moved + 9_600).contains(&paused_at), "paused at {paused_at}, was {before}+{moved}");
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(player.position().expect("plays").frame, paused_at, "it stays there");
+    player.resume();
+    std::thread::sleep(Duration::from_millis(700));
+    let heard = frames(&room.heard.lock().unwrap());
+    check_whole(&heard);
+    assert_eq!(player.stats().output.underrun_frames, 0);
+}
+
+#[test]
+fn it_goes_ahead_where_the_music_is_silent() {
+    let (player, room) = setup();
+    player.set_queue(vec![track(1, 60, 1.0)], 0, 0);
+    player.set_power(AWAY);
+    until("far ahead", || room.ahead.load(Ordering::Acquire));
+    let at = *frames(&room.heard.lock().unwrap()).last().unwrap();
+    assert!((46_700..48_000).contains(&(at % 60_000)), "went ahead at {at}");
+}
+
+#[test]
+fn a_skip_is_heard_at_once() {
+    let (player, room) = setup();
+    player.set_queue(vec![track(1, 60, 1.0), track(2, 60, -1.0)], 0, 0);
+    player.set_power(AWAY);
+    until("far ahead", || room.ahead.load(Ordering::Acquire));
+    std::thread::sleep(Duration::from_millis(500));
+    player.next();
+    let asked = Instant::now();
+    until("the next track", || room.heard.lock().unwrap().iter().any(|s| *s < -0.05));
+    assert!(asked.elapsed() < Duration::from_millis(400), "took {:?}", asked.elapsed());
+    std::thread::sleep(Duration::from_millis(300));
+    let heard = room.heard.lock().unwrap();
+    let turn = heard.iter().position(|s| *s < 0.0).unwrap();
+    assert!(heard[turn..].iter().all(|s| *s <= 0.0), "the old track is not heard again");
+    assert_eq!(player.position().map(|p| p.id), Some(2));
+}
+
+#[test]
+fn the_queue_is_played_to_its_end() {
+    let (player, room) = setup();
+    player.set_queue(vec![track(1, 3, 1.0), track(2, 3, -1.0)], 0, 0);
+    player.set_power(AWAY);
+    let began = Instant::now();
+    let mut started = Vec::new();
+    until("the end", || {
+        for event in player.events().try_iter() {
+            match event {
+                PlayerEvent::Started { id, .. } => started.push((id, began.elapsed().as_secs_f32())),
+                PlayerEvent::QueueEnded => return true,
+                _ => {}
+            }
+        }
+        false
+    });
+    assert_eq!(started.iter().map(|s| s.0).collect::<Vec<_>>(), [1, 2]);
+    assert!((2.8..3.6).contains(&started[1].1), "said when it is heard: {started:?}");
+    until("rest", || !room.ahead.load(Ordering::Acquire));
+    let heard = room.heard.lock().unwrap();
+    let second: Vec<f32> = heard.iter().copied().filter(|s| *s < 0.0).collect();
+    let second = frames(&second);
+    check_whole(&second);
+    // Its last half second is one of the silences' neighbours: see Counting.
+    assert!(*second.last().unwrap() > 3 * 48_000 - 1_300, "to {:?}", second.last());
+}
+
+#[test]
+fn without_such_hardware_it_asks_once_and_plays_on() {
+    let (player, room) = setup();
+    room.refuses.store(true, Ordering::Release);
+    player.set_queue(vec![track(1, 60, 1.0)], 0, 0);
+    player.set_power(AWAY);
+    std::thread::sleep(Duration::from_millis(2_800));
+    assert_eq!(room.opened.load(Ordering::Acquire), 1);
+    let heard = frames(&room.heard.lock().unwrap());
+    check_whole(&heard);
+    assert!(heard.len() > 90_000, "{}", heard.len());
+}
+
+#[test]
+fn it_is_not_done_in_sight_or_when_not_allowed() {
+    let (player, room) = setup();
+    player.set_queue(vec![track(1, 60, 1.0)], 0, 0);
+    player.set_power(PowerUse { in_sight: true, far_ahead: true });
+    std::thread::sleep(Duration::from_millis(700));
+    player.set_power(PowerUse { in_sight: false, far_ahead: false });
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(room.opened.load(Ordering::Acquire), 0);
+    // A look at the application alone changes nothing; the equalizer does.
+    player.set_power(AWAY);
+    until("far ahead", || room.ahead.load(Ordering::Acquire));
+    player.set_power(PowerUse { in_sight: true, far_ahead: true });
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(room.ahead.load(Ordering::Acquire));
+    player.set_volume(0.5);
+    until("back", || !room.ahead.load(Ordering::Acquire));
+}
+
+const HIDDEN: PowerUse = PowerUse { in_sight: false, far_ahead: false };
+
+const SEEN: PowerUse = PowerUse { in_sight: true, far_ahead: false };
+
+#[test]
+fn an_output_that_skips_is_told_in_a_silence_and_nothing_is_lost() {
+    let (player, room) = setup();
+    room.skips.store(true, Ordering::Release);
+    player.set_queue(vec![track(1, 60, 1.0)], 0, 0);
+    std::thread::sleep(Duration::from_millis(200));
+    player.set_power(HIDDEN);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(room.unseen.load(Ordering::Acquire), "going out of sight waits for nothing");
+    player.set_power(SEEN);
+    until("the change", || !room.unseen.load(Ordering::Acquire));
+    let at = *frames(&room.heard.lock().unwrap()).last().unwrap();
+    assert!((46_700..48_000).contains(&(at % 60_000)), "changed at {at}");
+    std::thread::sleep(Duration::from_millis(1_100));
+    let heard = frames(&room.heard.lock().unwrap());
+    check_whole(&heard);
+    assert!(heard.windows(2).any(|p| p[0] == 47_999 && p[1] == 60_000), "no sample is missing around it");
+}
+
+#[test]
+fn an_output_that_skips_is_left_alone_until_silence_or_a_pause() {
+    let (player, room) = setup();
+    room.skips.store(true, Ordering::Release);
+    player.set_queue(vec![track(1, 60, 1.0)], 0, 0);
+    player.set_power(HIDDEN);
+    std::thread::sleep(Duration::from_millis(200));
+    player.set_power(SEEN);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(room.unseen.load(Ordering::Acquire));
+    player.pause();
+    until("the change", || !room.unseen.load(Ordering::Acquire));
+}

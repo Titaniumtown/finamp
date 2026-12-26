@@ -52,7 +52,10 @@ void main() {
     // Only pictures need real letters.
     final fonts = Platform.environment["RUSTYAMP_SCREENS_FONTS"];
     if (fonts == null) return;
-    for (final (family, file) in const [("Roboto", "Roboto-Regular.ttf"), ("MaterialIcons", "MaterialIcons-Regular.otf")]) {
+    for (final (family, file) in const [
+      ("Roboto", "Roboto-Regular.ttf"),
+      ("MaterialIcons", "MaterialIcons-Regular.otf"),
+    ]) {
       final bytes = File("$fonts/$file").readAsBytesSync();
       await (FontLoader(family)..addFont(Future.value(ByteData.sublistView(bytes)))).load();
     }
@@ -154,6 +157,10 @@ void main() {
       "Speakers",
       "Into the Next Track",
     ]);
+    // On Android, the way the system really plays it is said.
+    expect(signalSteps({...plain, "plays": "offload"}, l10n).last.detail, endsWith("Offloaded to hardware"));
+    expect(signalSteps({...plain, "plays": "normal"}, l10n).last.detail, endsWith("Normal mode"));
+    expect(signalSteps(plain, l10n).last.detail, "PipeWire · 44.1 kHz");
     // Nothing the engine might leave out breaks it.
     expect(signalSteps({}, l10n), isNotEmpty);
   });
