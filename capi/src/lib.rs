@@ -844,6 +844,7 @@ impl Handle {
             "output" => {
                 let device = self.device.as_ref().ok_or("the output is not a device")?;
                 device.choose(output_choice(command));
+                self.player.look_at_output();
             }
             "headroom" => self.player.set_headroom(command["db"].as_f64().ok_or("headroom: how many dB?")? as f32),
             "limiter" => self.player.set_limiter(command["on"].as_bool().ok_or("limiter: on or off?")?),

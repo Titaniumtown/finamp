@@ -475,6 +475,13 @@ impl Player {
         self.send(Command::SetLimiter(on));
     }
 
+    /// Has the engine look at its output now and not at its next turn:
+    /// for when another output has been chosen through the device's
+    /// control.
+    pub fn look_at_output(&self) {
+        self.engine.unpark();
+    }
+
     /// Whether the output follows the rate of what is played: see
     /// [`RateMatching`]. A change is taken up where the next track
     /// begins by itself; turned off, the output goes back to its own
