@@ -3,7 +3,7 @@
 //! terms, the checks, the bass swap and the label of the plan.
 
 use super::context::Context;
-use super::timeline::Timeline;
+use super::timeline::{out_db, Timeline};
 use super::util::*;
 use super::{Input, Settings};
 use crate::sweeter::types::{Fade, Plan, Side};
@@ -43,6 +43,9 @@ pub(super) struct Env<'a> {
 #[derive(Default)]
 pub(super) struct Scratch {
     mix_pow: Vec<f32>,
+    mix_db: Vec<f32>,
+    /// Running sum of `mix_pow`.
+    prefix: Vec<f64>,
     quiet_in: Vec<bool>,
     bass_out: Vec<f32>,
     bass_in: Vec<f32>,
@@ -203,6 +206,7 @@ pub(super) fn evaluate(
     plan.checks.beat_gap_scale = if out_per > 0.0 { out_per } else { 0.0 };
 
     scratch.mix_pow.clear();
+    scratch.mix_db.clear();
     scratch.quiet_in.clear();
     scratch.bass_out.clear();
     scratch.bass_in.clear();
@@ -231,32 +235,16 @@ pub(super) fn evaluate(
     let mut last_out_beat = -1e9f32;
     let mut first_in_beat = 1e9f32;
 
-    for f in tl.first..=tl.last {
+    let outgoing = tl.faded(ctx, &plan, Side::Outgoing);
+    let incoming = tl.faded(ctx, &plan, Side::Incoming);
+    for (at, f) in (tl.first..=tl.last).enumerate() {
         let t = f as f32 * HOP;
         let o = n - f;
-        let g_out = plan.gain_at(Side::Outgoing, t);
-        let g_in = plan.gain_at(Side::Incoming, t);
-        let (g_out2, g_in2) = (g_out * g_out, g_in * g_in);
-        let out_p = out_at(&ctx.out_pow, o);
-        let in_p = in_at(&ctx.in_pow, f);
-        let p_out = g_out2 * out_p;
-        let p_in = g_in2 * in_p;
-        let db_out = db_floor(p_out);
-        let db_in = db_floor(p_in);
-
+        let (g_out2, g_in2) = (outgoing.gain2[at], incoming.gain2[at]);
+        let (p_out, p_in) = (outgoing.pow[at], incoming.pow[at]);
+        let (db_out, db_in) = (outgoing.db[at], incoming.db[at]);
         // Is either track carrying an audible beat here?
-        let r_out = out_at(&ctx.out_rhythm, o);
-        let a_out = if r_out <= 0.0 || p_out <= 0.0 {
-            0.0
-        } else {
-            r_out * clamp01((db_out - ctx.out_loud_db + 20.0) / 20.0)
-        };
-        let r_in = in_at(&ctx.in_rhythm, f);
-        let a_in = if r_in <= 0.0 || p_in <= 0.0 {
-            0.0
-        } else {
-            r_in * clamp01((db_in - ctx.in_loud_db + 20.0) / 20.0)
-        };
+        let (a_out, a_in) = (outgoing.beat[at], incoming.beat[at]);
         let beat = a_out.max(a_in);
         hole_sum += (0.6 - beat).max(0.0) * HOP / 0.6;
         if rhythmic {
@@ -272,6 +260,9 @@ pub(super) fn evaluate(
         if f < -60 || f > n + 60 {
             continue;
         }
+
+        let out_p = out_at(&ctx.out_pow, o);
+        let in_p = in_at(&ctx.in_pow, f);
 
         // Give up when this evaluation can no longer win.
         if cost_bound <= f32::MAX && (f & 7) == 0 {
@@ -331,13 +322,21 @@ pub(super) fn evaluate(
         if t_half.is_none() && share >= 0.5 {
             t_half = Some(t);
         }
-        let mix_db = db_floor(sum);
+        let mix_db = if sum == p_out {
+            db_out
+        } else if sum == p_in {
+            db_in
+        } else {
+            db_floor(sum)
+        };
         scratch.mix_pow.push(sum);
+        scratch.mix_db.push(mix_db);
         scratch.quiet_in.push(in_overlap && g_out2 < 0.9 && in_p < 0.25 * ref_in);
 
         // Silence.
-        let alt_db =
-            db_floor(out_at(&ctx.out_fast_pow, o) * g_out2 + in_at(&ctx.in_fast_pow, f) * g_in2);
+        let alt = out_at(&ctx.out_fast_pow, o) * g_out2 + in_at(&ctx.in_fast_pow, f) * g_in2;
+        // How far it is above silence makes no difference.
+        let alt_db = if alt > ctx.heard_pow { f32::INFINITY } else { db_floor(alt) };
         gap_run = if mix_db.min(alt_db) < floor_db { gap_run + HOP } else { 0.0 };
         plan.checks.gap = plan.checks.gap.max(gap_run);
 
@@ -406,7 +405,7 @@ pub(super) fn evaluate(
 
         // A solid incoming voice held down or muted.
         if f >= 0
-            && (in_floor > 0.0 || g_in <= 0.0)
+            && (in_floor > 0.0 || incoming.gain[at] <= 0.0)
             && g_in2 < 0.25
             && v_in >= 0.95
             && (intro < 0.5 || in_at(&ctx.in_bass_entered, f) >= 0.5)
@@ -424,7 +423,7 @@ pub(super) fn evaluate(
         let mut cover = 0.0;
         let mut ducked = duck;
         if out_p > 0.0 && p_in > 0.0 {
-            let c = clamp01((db_in - db_floor(out_p)) / 10.0);
+            let c = clamp01((db_in - out_db(ctx, o)) / 10.0);
             cover = (1.0 - (1.0 - long) * calm) * c;
             ducked = duck * (1.0 - cover);
         }
@@ -470,7 +469,8 @@ pub(super) fn evaluate(
     let mix = &scratch.mix_pow;
     if mix.len() > 60 {
         let thr = ctx.out_loud_db.min(ctx.in_loud_db) - 8.0;
-        let mut prefix = Vec::with_capacity(mix.len() + 1);
+        let prefix = &mut scratch.prefix;
+        prefix.clear();
         let mut acc = 0.0f64;
         prefix.push(acc);
         for &p in mix {
@@ -479,13 +479,19 @@ pub(super) fn evaluate(
         }
         let mut dip_run = 0.0f32;
         for i in 0..=mix.len() - 61 {
-            let before = db_floor(((prefix[i + 20] - prefix[i]) / 20.0) as f32);
+            let before = ((prefix[i + 20] - prefix[i]) / 20.0) as f32;
+            let counts = s.w_momentary_dip > 0.0 && scratch.quiet_in[i + 30];
+            // Nowhere near 12 dB (a factor of 15.8) below what came before.
+            if !counts && 15.0 * (mix[i + 30] + EPS) > before + EPS {
+                dip_run = 0.0;
+                continue;
+            }
             let after = db_floor(((prefix[i + 61] - prefix[i + 41]) / 20.0) as f32);
-            let reference = before.min(after);
-            let mid = db_floor(mix[i + 30]);
+            let reference = db_floor(before).min(after);
+            let mid = scratch.mix_db[i + 30];
             dip_run = if reference >= thr && mid < reference - 12.0 { dip_run + HOP } else { 0.0 };
             plan.checks.gap = plan.checks.gap.max(dip_run);
-            if s.w_momentary_dip > 0.0 && scratch.quiet_in[i + 30] && reference >= thr {
+            if counts && reference >= thr {
                 level_hole += HOP * s.w_momentary_dip * ((reference - mid) - 3.0).max(0.0) / 6.0;
             }
         }

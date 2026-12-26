@@ -129,17 +129,20 @@ impl Decoder {
             out.clear();
             return None;
         }
+        // What the packet says it holds, where that can be right: the library
+        // refuses one that holds more than there is room for.
+        let room = packet_frames(packet).map_or(MAX_PACKET_FRAMES, |frames| frames as usize);
         let target = if self.downmix.is_none() { &mut *out } else { &mut self.wide };
         target.clear();
-        target.resize(MAX_PACKET_FRAMES * self.width, 0.0);
-        // Safety: the buffer holds the longest packet for this many channels.
+        target.resize(room * self.width, 0.0);
+        // Safety: the buffer holds `room` frames for this many channels.
         let frames = unsafe {
             sys::opus_multistream_decode_float(
                 self.state,
                 packet.as_ptr(),
                 packet.len() as i32,
                 target.as_mut_ptr(),
-                MAX_PACKET_FRAMES as c_int,
+                room as c_int,
                 0,
             )
         };
@@ -164,7 +167,6 @@ impl Drop for Decoder {
     }
 }
 
-/// The version of the Opus library in use.
 /// How many frames (at 48 kHz) a packet holds, from its first bytes,
 /// without decoding it. `None` for a packet that cannot be right.
 pub fn packet_frames(packet: &[u8]) -> Option<u64> {
@@ -185,6 +187,7 @@ pub fn packet_frames(packet: &[u8]) -> Option<u64> {
     (count > 0 && frames <= 5760).then_some(frames)
 }
 
+/// The version of the Opus library in use.
 pub fn library_version() -> String {
     // Safety: the library returns a static, terminated string.
     unsafe { std::ffi::CStr::from_ptr(sys::opus_get_version_string()) }.to_string_lossy().into_owned()

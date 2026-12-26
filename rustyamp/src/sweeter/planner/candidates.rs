@@ -1,9 +1,10 @@
 //! Decides which moves are worth trying for a pair of tracks, plans each
 //! one, and orders the results.
 
-use super::context::{self, bass_arrival, Context};
+use super::context::{bass_arrival, Context};
 use super::cost;
 use super::refine::{finish, struck_beats};
+use super::retime::Views;
 use super::search::{entry_length, plan_scoped, tempo_ratio, Scope};
 use super::util::*;
 use super::{usable, Input, Settings};
@@ -335,10 +336,27 @@ fn scopes(settings: &Settings, input: &Input, ctx: &Context) -> Vec<(Scope, bool
 /// Plans every applicable move, refines each plan, and puts the preferred
 /// one first. The rest stay in priority order.
 pub(super) fn candidates(settings: &Settings, input: &Input) -> Vec<Plan> {
+    let views = Views::new(settings, input);
+    let mut plans = unfinished(&views);
+    plans.iter_mut().for_each(|p| finish(&views, p));
+    plans
+}
+
+/// The preferred one of [`candidates`], without refining the others.
+pub(super) fn preferred(views: &Views) -> Option<Plan> {
+    let mut first = unfinished(views).into_iter().next()?;
+    finish(views, &mut first);
+    Some(first)
+}
+
+/// The candidates before they are refined, which changes neither what they
+/// cost nor which checks they pass.
+fn unfinished(views: &Views) -> Vec<Plan> {
+    let (settings, input) = (views.settings, &views.input);
     if !usable(input) {
         return Vec::new();
     }
-    let ctx = context::build(settings, input);
+    let ctx = views.recorded();
     let both_beat = {
         let (t, h) = (&input.outgoing.tail, &input.incoming.head);
         t.beat_period > 0.0
@@ -347,8 +365,8 @@ pub(super) fn candidates(settings: &Settings, input: &Input) -> Vec<Plan> {
             && h.beat_confidence >= 0.2
     };
     let mut plans: Vec<Plan> = Vec::new();
-    for (scope, allow_stretch) in scopes(settings, input, &ctx) {
-        let mut p = plan_scoped(settings, input, &scope, allow_stretch);
+    for (scope, allow_stretch) in scopes(settings, input, ctx) {
+        let mut p = plan_scoped(views, &scope, allow_stretch);
         if p.kind == "none" || p.kind.is_empty() || !cost::total(settings, &p).is_finite() {
             continue;
         }
@@ -363,7 +381,7 @@ pub(super) fn candidates(settings: &Settings, input: &Input) -> Vec<Plan> {
         {
             let mut shaped = scope.clone();
             shaped.in_style = 3;
-            let alt = plan_scoped(settings, input, &shaped, allow_stretch);
+            let alt = plan_scoped(views, &shaped, allow_stretch);
             if alt.kind != "none"
                 && alt.in_fade.length > 0.0
                 && alt.checks.failures() <= p.checks.failures()
@@ -372,7 +390,6 @@ pub(super) fn candidates(settings: &Settings, input: &Input) -> Vec<Plan> {
                 p = alt;
             }
         }
-        finish(settings, input, &mut p);
         plans.push(p);
     }
 

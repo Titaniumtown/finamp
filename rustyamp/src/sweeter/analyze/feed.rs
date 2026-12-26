@@ -7,6 +7,8 @@ use crate::sweeter::types::{TrackEdges, ANALYSIS_RATE};
 
 /// Entries of the kernel table per input sample.
 const TABLE_STEPS: usize = 512;
+/// Outputs worked out side by side.
+const TOGETHER: usize = 8;
 
 /// Converts interleaved stereo at any sample rate to mono at 11025 Hz.
 ///
@@ -19,6 +21,10 @@ pub struct Downsampler {
     step: f64,
     /// Kernel half-width in input samples.
     half: usize,
+    /// The kernel from its centre outwards, by how far between two inputs
+    /// an output falls first: row `r` holds the weights at `r / 512`, `1 +
+    /// r / 512`, `2 + r / 512`... inputs from the centre, so that those for
+    /// one output lie side by side. Two rows more than there are steps.
     table: Vec<f32>,
     /// Mono input not yet fully consumed.
     pending: Vec<f32>,
@@ -33,6 +39,8 @@ pub struct Downsampler {
     /// when the step is a whole number (44.1, 88.2 and 22.05 kHz, the
     /// usual case), where every output does. Empty otherwise.
     whole: Vec<f32>,
+    /// Room to work in.
+    products: Vec<f32>,
 }
 
 impl Downsampler {
@@ -50,6 +58,7 @@ impl Downsampler {
                 pos: 0.0,
                 carry: None,
                 whole: Vec::new(),
+                products: Vec::new(),
             };
         }
         let in_rate = in_rate as f64;
@@ -62,7 +71,7 @@ impl Downsampler {
         };
         let size = half * TABLE_STEPS + 2;
         let pi = std::f64::consts::PI;
-        let table = (0..size)
+        let kernel: Vec<f32> = (0..size)
             .map(|i| {
                 let x = i as f64 / TABLE_STEPS as f64;
                 let sinc = if x != 0.0 {
@@ -80,11 +89,16 @@ impl Downsampler {
                 (window * sinc) as f32
             })
             .collect();
+        let table = (0..TABLE_STEPS + 2)
+            .flat_map(|row| (0..=half).map(move |tap| (row, tap)))
+            .map(|(row, tap)| kernel.get(tap * TABLE_STEPS + row).copied().unwrap_or(0.0))
+            .collect();
         let step = in_rate / out_rate;
-        let mut made = Self { step, half, table, pending: Vec::new(), base: 0, pos: 0.0, carry: None, whole: Vec::new() };
+        let mut made = Self { step, half, table, pending: Vec::new(), base: 0, pos: 0.0, carry: None, whole: Vec::new(), products: Vec::new() };
         if step.fract() == 0.0 {
-            let half = half as i64;
-            made.whole = (-half..=half).map(|j| made.weight(0.0, j).unwrap_or(0.0)).collect();
+            let mut whole = vec![0.0; 2 * half + 1];
+            made.weigh(0.0, -(half as i64), &vec![1.0; 2 * half + 1], &mut whole);
+            made.whole = whole;
         }
         made
     }
@@ -96,13 +110,33 @@ impl Downsampler {
         self
     }
 
-    /// The kernel's weight for input `j` in an output at `pos`.
-    #[inline]
-    fn weight(&self, pos: f64, j: i64) -> Option<f32> {
-        let d = (pos - j as f64).abs() * TABLE_STEPS as f64;
-        let idx = d as usize;
-        (idx + 1 < self.table.len())
-            .then(|| self.table[idx] + (self.table[idx + 1] - self.table[idx]) * (d - idx as f64) as f32)
+    /// Multiplies `inputs`, the first of which is input `lo`, by their
+    /// weights in an output at `pos`. All are within reach of the kernel.
+    fn weigh(&self, pos: f64, lo: i64, inputs: &[f32], out: &mut [f32]) {
+        let (taps, below) = (self.half + 1, pos.floor());
+        let upto = ((below as i64 - lo + 1).max(0) as usize).min(inputs.len());
+        // The two rows on either side of where the output falls, and how
+        // far it is from the first. The same for every input on one side.
+        let rows = |away: f64| {
+            let at = away * TABLE_STEPS as f64;
+            let row = at as usize;
+            let two = &self.table[row * taps..(row + 2) * taps];
+            (two.split_at(taps), (at - row as f64) as f32)
+        };
+        let ((near, far), f) = rows(pos - below);
+        let first = (below as i64 - lo) as usize;
+        let from = (first + 1).saturating_sub(upto);
+        let sides = near[from..].iter().zip(&far[from..]);
+        for ((o, x), (a, b)) in out[..upto].iter_mut().zip(&inputs[..upto]).rev().zip(sides) {
+            *o = x * (a + (b - a) * f);
+        }
+        let above = pos.ceil().max(below + 1.0);
+        let ((near, far), f) = rows(above - pos);
+        let from = (lo - above as i64).max(0) as usize;
+        let sides = near[from..].iter().zip(&far[from..]);
+        for ((o, x), (a, b)) in out[upto..].iter_mut().zip(&inputs[upto..]).zip(sides) {
+            *o = x * (a + (b - a) * f);
+        }
     }
 
     /// Feeds interleaved stereo samples and appends the mono 11025 Hz
@@ -146,35 +180,60 @@ impl Downsampler {
     fn produce(&mut self, out: &mut Vec<f32>, flush: bool) {
         let end = self.base + self.pending.len() as i64;
         let half = self.half as f64;
+        // The products of input and weight for several outputs, which are
+        // then added up side by side. Each sum is made in the order of the
+        // input, so that how many there are makes no difference to it.
+        let room = 2 * self.half + 2;
+        let mut products = std::mem::take(&mut self.products);
+        products.resize(TOGETHER * room, 0.0);
         loop {
-            // Outside a flush an output waits for its full right-hand side.
-            let needed = if flush { self.pos } else { self.pos + half };
-            if end as f64 <= needed {
-                break;
-            }
-            let lo = ((self.pos - half).ceil() as i64).max(self.base);
-            let hi = ((self.pos + half).floor() as i64).min(end - 1);
-            let mut acc = 0.0f32;
-            if !self.whole.is_empty() && lo <= hi {
-                // The weights are the same for every output: no need to
-                // work them out again. Added up in the same order, so the
-                // result is the same to the last bit.
-                let first = self.pos as i64 - self.half as i64;
-                let inputs = &self.pending[(lo - self.base) as usize..=(hi - self.base) as usize];
-                let weights = &self.whole[(lo - first) as usize..=(hi - first) as usize];
-                for (x, k) in inputs.iter().zip(weights) {
-                    acc += x * k;
+            let (mut n, mut longest) = (0, 0);
+            while n < TOGETHER {
+                // Outside a flush an output waits for its full right-hand side.
+                let needed = if flush { self.pos } else { self.pos + half };
+                if end as f64 <= needed {
+                    break;
                 }
-            } else {
-                for j in lo..=hi {
-                    if let Some(k) = self.weight(self.pos, j) {
-                        acc += self.pending[(j - self.base) as usize] * k;
+                let lo = ((self.pos - half).ceil() as i64).max(self.base);
+                let hi = ((self.pos + half).floor() as i64).min(end - 1);
+                let inputs = &self.pending[(lo - self.base) as usize..(hi + 1 - self.base) as usize];
+                let into = &mut products[n * room..(n + 1) * room];
+                let (into, rest) = into.split_at_mut(inputs.len());
+                if self.whole.is_empty() {
+                    self.weigh(self.pos, lo, inputs, into);
+                } else {
+                    // The weights are the same for every output.
+                    let first = self.pos as i64 - self.half as i64;
+                    let weights = &self.whole[(lo - first) as usize..][..inputs.len()];
+                    for ((o, x), k) in into.iter_mut().zip(inputs).zip(weights) {
+                        *o = x * k;
                     }
                 }
+                rest.fill(0.0);
+                longest = longest.max(inputs.len());
+                self.pos += self.step;
+                n += 1;
             }
-            out.push(acc);
-            self.pos += self.step;
+            let mut lanes = products.chunks_exact(room);
+            let [a, b, c, d, e, f, g, h]: [&[f32]; TOGETHER] =
+                std::array::from_fn(|_| &lanes.next().unwrap_or_default()[..longest]);
+            let mut sums = [0.0f32; TOGETHER];
+            for i in 0..longest {
+                sums[0] += a[i];
+                sums[1] += b[i];
+                sums[2] += c[i];
+                sums[3] += d[i];
+                sums[4] += e[i];
+                sums[5] += f[i];
+                sums[6] += g[i];
+                sums[7] += h[i];
+            }
+            out.extend_from_slice(&sums[..n]);
+            if n < TOGETHER {
+                break;
+            }
         }
+        self.products = products;
         // Drop input no later output can reach.
         let target = (self.pos - half).floor() as i64;
         if self.base < target {

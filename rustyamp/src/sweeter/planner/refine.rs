@@ -2,11 +2,10 @@
 //! so drum hits line up, a mid-band swap when two voices would meet, and
 //! lifts where the held-down incoming track would leave a hole.
 
-use super::context;
 use super::curves::curves;
-use super::retime::Retimed;
+use super::retime::Views;
 use super::util::*;
-use super::{usable, Input, Settings};
+use super::{usable, Input};
 use crate::sweeter::types::{EdgeProfile, Lift, Plan, Side, FINE_STEP_SECS};
 
 const FINE: f32 = FINE_STEP_SECS;
@@ -60,7 +59,8 @@ fn fine_at(v: &[f32], secs: f32) -> f32 {
 /// Cross-correlates the two tracks' hits over the audible part of the
 /// overlap, within a quarter beat either way. Returns the shift (seconds to
 /// add to the overlap) of a clear peak, or 0.
-fn hit_nudge(settings: &Settings, input: &Input, plan: &Plan) -> f32 {
+fn hit_nudge(views: &Views, plan: &Plan) -> f32 {
+    let input = &views.input;
     let out = input.outgoing;
     let inc = input.incoming;
     let ov = plan.overlap;
@@ -104,7 +104,7 @@ fn hit_nudge(settings: &Settings, input: &Input, plan: &Plan) -> f32 {
     }
 
     // Weight by how audible both tracks are.
-    let c = curves(settings, input, plan, 0.0);
+    let c = curves(views, plan);
     if c.out_db.is_empty() || c.in_db.is_empty() {
         return 0.0;
     }
@@ -114,7 +114,7 @@ fn hit_nudge(settings: &Settings, input: &Input, plan: &Plan) -> f32 {
     let mut weight = vec![0.0f32; n];
     for (i, w) in weight.iter_mut().enumerate() {
         let t = time(i);
-        let k = lround((t - c.t0) / HOP);
+        let k = lround(t / HOP);
         if t >= 0.0 && t <= ov && k >= 0 && k < frames {
             let a = clamp01((c.out_db[k as usize] - (max_out - 25.0)) / 10.0);
             let b = clamp01((c.in_db[k as usize] - (max_in - 25.0)) / 10.0);
@@ -208,7 +208,8 @@ fn level_at(v: &[f32], idx: f32) -> f32 {
 
 /// When a held incoming voice arrives while the outgoing voice is still
 /// audible, hand the mid band over just before it.
-fn vocal_mid_swap(settings: &Settings, input: &Input, plan: &mut Plan) {
+fn vocal_mid_swap(views: &Views, plan: &mut Plan) {
+    let input = &views.input;
     let out = input.outgoing;
     let inc = input.incoming;
     let (out_vox, in_vox) = (&out.tail.vocal, &inc.head.vocal);
@@ -285,7 +286,7 @@ fn vocal_mid_swap(settings: &Settings, input: &Input, plan: &mut Plan) {
     if !held_at(out_vox, tail_index(input, ov, entry)) {
         return;
     }
-    let ctx = context::build(settings, input);
+    let ctx = views.recorded();
     let u = if before_end > 0.0 { before_end as usize } else { 0 };
     if ctx.out_bass_gap.get(u).is_some_and(|&g| g >= 0.5) {
         return;
@@ -309,13 +310,14 @@ fn vocal_mid_swap(settings: &Settings, input: &Input, plan: &mut Plan) {
 
 /// Raises the incoming floor for a while wherever the outgoing track has
 /// just dropped away and the held-down incoming track would leave a hole.
-fn add_lifts(settings: &Settings, input: &Input, plan: &mut Plan) {
+fn add_lifts(views: &Views, plan: &mut Plan) {
+    let settings = views.settings;
     if !(plan.in_fade.length > 0.0) || !(plan.in_fade.floor > 0.0) || !(settings.max_lift_db > 0.0)
     {
         return;
     }
-    let retimed = Retimed::for_plan(input, plan, 0.0005);
-    let input = retimed.input(input);
+    let stretched = plan.ramps || (plan.rate - 1.0).abs() > 0.0005 || plan.rate.is_nan();
+    let input = if stretched { views.matched_input() } else { views.input };
     let out_lvl = &input.outgoing.tail.level;
     let in_lvl = &input.incoming.head.level;
     if out_lvl.is_empty() || in_lvl.is_empty() {
@@ -402,13 +404,14 @@ fn add_lifts(settings: &Settings, input: &Input, plan: &mut Plan) {
 }
 
 /// Applies every enabled refinement to a plan, in a fixed order.
-pub(super) fn finish(settings: &Settings, input: &Input, plan: &mut Plan) {
+pub(super) fn finish(views: &Views, plan: &mut Plan) {
+    let (settings, input) = (views.settings, &views.input);
     if plan.in_fade.length > 0.0 && plan.in_fade.floor > 0.0 && plan.in_fade.style == 0 {
         plan.in_mid_dip_db = settings.mid_dip_db;
     }
     let ok = usable(input);
     if settings.hit_nudge && ok {
-        let shift = hit_nudge(settings, input, plan);
+        let shift = hit_nudge(views, plan);
         plan.nudge = shift;
         plan.overlap += shift;
     }
@@ -421,9 +424,9 @@ pub(super) fn finish(settings: &Settings, input: &Input, plan: &mut Plan) {
         return;
     }
     if settings.vocal_mid_swap {
-        vocal_mid_swap(settings, input, plan);
+        vocal_mid_swap(views, plan);
     }
     if settings.lifts {
-        add_lifts(settings, input, plan);
+        add_lifts(views, plan);
     }
 }

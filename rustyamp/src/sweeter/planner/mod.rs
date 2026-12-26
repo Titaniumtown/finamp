@@ -20,6 +20,8 @@ mod search;
 mod timeline;
 mod util;
 
+use retime::Views;
+
 #[cfg(test)]
 mod tests;
 
@@ -239,7 +241,7 @@ fn or_none(settings: &Settings, plan: Plan) -> Plan {
 pub fn plan(settings: &Settings, input: &Input) -> Plan {
     let input = with_clean_gains(input);
     if settings.generate_candidates && usable(&input) {
-        if let Some(first) = candidates::candidates(settings, &input).into_iter().next() {
+        if let Some(first) = candidates::preferred(&Views::new(settings, &input)) {
             return first;
         }
     }
@@ -257,8 +259,9 @@ pub fn candidates(settings: &Settings, input: &Input) -> Vec<Plan> {
 /// fades overall, tempo-matched only when that is cheaper.
 pub fn plan_unrestricted(settings: &Settings, input: &Input) -> Plan {
     let input = with_clean_gains(input);
-    let mut p = or_none(settings, search::choose(settings, &input));
-    refine::finish(settings, &input, &mut p);
+    let views = Views::new(settings, &input);
+    let mut p = or_none(settings, search::choose(&views));
+    refine::finish(&views, &mut p);
     p
 }
 

@@ -1,8 +1,12 @@
 //! Copies of a track's edge analysis with the time axis changed to what is
 //! heard when the track is tempo-stretched.
 
+use std::cell::OnceCell;
+
+use super::context::{self, Context};
+use super::search::tempo_ratio;
 use super::util::HOP;
-use super::Input;
+use super::{Input, Settings};
 use crate::sweeter::types::{Plan, TrackEdges};
 
 fn sane_rate(r: f32) -> bool {
@@ -32,7 +36,7 @@ fn resample(v: &[f32], position: impl Fn(f32) -> f32) -> Vec<f32> {
 /// The incoming track as heard when played at a constant rate `r` from its
 /// start. Only the intro curves that follow the music in time are moved; the
 /// fast level and the fine onset curves are left as they are.
-pub(super) fn incoming_at_rate(src: &TrackEdges, r: f32) -> TrackEdges {
+fn incoming_at_rate(src: &TrackEdges, r: f32) -> TrackEdges {
     let mut out = src.clone();
     if !sane_rate(r) {
         return out;
@@ -56,7 +60,7 @@ pub(super) fn incoming_at_rate(src: &TrackEdges, r: f32) -> TrackEdges {
 /// Both tracks as heard when their tempos glide across the overlap: the
 /// outgoing tail is compressed towards its end by the mean of 1 and 1/r, the
 /// incoming intro plays at the mean of 1 and r.
-pub(super) fn ramped_pair(input: &Input, r: f32) -> (TrackEdges, TrackEdges) {
+fn ramped_pair(input: &Input, r: f32) -> (TrackEdges, TrackEdges) {
     if !sane_rate(r) {
         return (input.outgoing.clone(), input.incoming.clone());
     }
@@ -82,32 +86,53 @@ pub(super) fn ramped_pair(input: &Input, r: f32) -> (TrackEdges, TrackEdges) {
     (out, incoming_at_rate(input.incoming, (1.0 + r) * 0.5))
 }
 
-/// Holds whichever re-timed copies a plan calls for.
-pub(super) struct Retimed {
-    out: Option<TrackEdges>,
-    inc: Option<TrackEdges>,
+/// A pair as it was recorded and, if the tempos are matched, as it is heard
+/// then, with what every evaluation reads from each. Both are worked out
+/// when first asked for and shared by all the moves planned for the pair.
+pub(super) struct Views<'a> {
+    pub settings: &'a Settings,
+    pub input: Input<'a>,
+    recorded: OnceCell<Context>,
+    retimed: OnceCell<(Option<TrackEdges>, TrackEdges)>,
+    matched: OnceCell<Context>,
 }
 
-impl Retimed {
-    /// Re-times for a plan: both sides when it ramps, the incoming side when
-    /// its rate differs from 1 by more than `tolerance`, otherwise nothing.
-    pub(super) fn for_plan(input: &Input, plan: &Plan, tolerance: f32) -> Self {
-        if plan.ramps {
-            let (o, i) = ramped_pair(input, plan.rate);
-            Self { out: Some(o), inc: Some(i) }
-        } else if (plan.rate - 1.0).abs() > tolerance || plan.rate.is_nan() {
-            Self { out: None, inc: Some(incoming_at_rate(input.incoming, plan.rate)) }
-        } else {
-            Self { out: None, inc: None }
-        }
+impl<'a> Views<'a> {
+    pub(super) fn new(settings: &'a Settings, input: &Input<'a>) -> Self {
+        let (recorded, retimed, matched) = Default::default();
+        Self { settings, input: *input, recorded, retimed, matched }
     }
 
-    pub(super) fn input<'a>(&'a self, original: &Input<'a>) -> Input<'a> {
-        Input {
-            outgoing: self.out.as_ref().unwrap_or(original.outgoing),
-            incoming: self.inc.as_ref().unwrap_or(original.incoming),
-            out_gain_db: original.out_gain_db,
-            in_gain_db: original.in_gain_db,
+    /// The tracks as they were recorded.
+    pub(super) fn recorded(&self) -> &Context {
+        self.recorded.get_or_init(|| context::build(self.settings, &self.input))
+    }
+
+    /// The tracks with their tempos matched, at [`tempo_ratio`]: both of
+    /// them where the tempo glides, only the incoming one otherwise.
+    pub(super) fn matched_input(&self) -> Input<'_> {
+        let (out, inc) = self.retimed.get_or_init(|| {
+            let r = tempo_ratio(self.settings, &self.input);
+            if self.settings.ramps {
+                let (out, inc) = ramped_pair(&self.input, r);
+                (Some(out), inc)
+            } else {
+                (None, incoming_at_rate(self.input.incoming, r))
+            }
+        });
+        Input { outgoing: out.as_ref().unwrap_or(self.input.outgoing), incoming: inc, ..self.input }
+    }
+
+    pub(super) fn matched(&self) -> &Context {
+        self.matched.get_or_init(|| context::build(self.settings, &self.matched_input()))
+    }
+
+    /// The tracks as they are heard in `plan`.
+    pub(super) fn heard_in(&self, plan: &Plan) -> (Input<'_>, &Context) {
+        if plan.ramps || plan.rate != 1.0 {
+            (self.matched_input(), self.matched())
+        } else {
+            (self.input, self.recorded())
         }
     }
 }

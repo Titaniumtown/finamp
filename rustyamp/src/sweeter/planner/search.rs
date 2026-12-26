@@ -1,10 +1,10 @@
 //! Searches overlap lengths and fade pairs for the cheapest plan, with or
 //! without the restrictions of one move.
 
-use super::context::{self, tempo_multiples, Context};
+use super::context::tempo_multiples;
 use super::cost::{self, evaluate, term, Env, Scratch};
 use super::curves::{beats_heard_together, crossover_ramp};
-use super::retime::{incoming_at_rate, ramped_pair};
+use super::retime::Views;
 use super::timeline::Timeline;
 use super::util::*;
 use super::{usable, Input, Settings};
@@ -270,16 +270,13 @@ fn note_cost(lowest: &mut Vec<f32>, c: f32, keep: usize) {
     lowest.truncate(keep);
 }
 
-/// Finds the cheapest plan for the tracks exactly as given (no stretching
-/// decided here), optionally within a scope. Only plans cheaper than `limit`
+/// Finds the cheapest plan for the tracks, as recorded or with their tempos
+/// matched, optionally within a scope. Only plans cheaper than `limit`
 /// count. Frames are evaluated in a fixed order with one shared pruning
 /// bound, so the result is reproducible.
-pub(super) fn plan_as_recorded(
-    settings: &Settings,
-    input: &Input,
-    limit: f32,
-    scope: Option<&Scope>,
-) -> Plan {
+pub(super) fn cheapest(views: &Views, matched: bool, limit: f32, scope: Option<&Scope>) -> Plan {
+    let settings = views.settings;
+    let input = &if matched { views.matched_input() } else { views.input };
     if !usable(input) {
         return none_plan();
     }
@@ -303,7 +300,7 @@ pub(super) fn plan_as_recorded(
         return unusable_plan("none");
     }
 
-    let ctx: Context = context::build(settings, input);
+    let ctx = if matched { views.matched() } else { views.recorded() };
     let arrival = if ctx.in_drop_index >= 0 {
         ctx.in_drop_index as f32 * HOP
     } else {
@@ -329,7 +326,7 @@ pub(super) fn plan_as_recorded(
         ins.extend(lengths.iter().map(|&l| fade(0.0, l)));
     }
     let search = Search {
-        env: Env { settings, input, ctx: &ctx },
+        env: Env { settings, input, ctx },
         scope,
         entry_length: entry_length(settings, input),
         lengths,
@@ -384,54 +381,35 @@ fn stretch_penalty(settings: &Settings, r: f32) -> f32 {
     scale * (r - 1.0).abs() * settings.stretch_penalty
 }
 
-/// Plans the stretched alternative: the tracks are re-timed for rate `r`,
-/// searched, and the result marked with the rate and its penalty.
-fn plan_stretched(
-    settings: &Settings,
-    input: &Input,
-    r: f32,
-    limit: f32,
-    scope: Option<&Scope>,
-    ramp_end_needs_plan: bool,
-) -> Plan {
-    let penalty = stretch_penalty(settings, r);
+/// Plans the stretched alternative: the tracks are searched as they are with
+/// their tempos matched, and the result marked with the rate and its penalty.
+fn plan_stretched(views: &Views, r: f32, limit: f32, scope: Option<&Scope>, ramp_end_needs_plan: bool) -> Plan {
+    let settings = views.settings;
+    let mut p = cheapest(views, true, limit, scope);
+    p.rate = r;
+    p.costs[term::STRETCH] = stretch_penalty(settings, r);
     if settings.ramps {
-        let (o, i) = ramped_pair(input, r);
-        let retimed = Input { outgoing: &o, incoming: &i, ..*input };
-        let mut p = plan_as_recorded(settings, &retimed, limit, scope);
         p.ramps = true;
-        p.rate = r;
         p.out_end_rate = 1.0 / r;
-        p.costs[term::STRETCH] = penalty;
         if !ramp_end_needs_plan || p.kind != "none" {
-            let end = crossover_ramp(settings, input, &p);
+            let end = crossover_ramp(views, &p);
             p.end_ramp_at(end);
         }
-        p
     } else {
-        let i = incoming_at_rate(input.incoming, r);
-        let retimed = Input { incoming: &i, ..*input };
-        let mut p = plan_as_recorded(settings, &retimed, limit, scope);
-        p.rate = r;
-        p.release = input.outgoing.tail.beat_period * settings.release_beats;
-        p.costs[term::STRETCH] = penalty;
-        p
+        p.release = views.input.outgoing.tail.beat_period * settings.release_beats;
     }
+    p
 }
 
 /// Plans one move, stretching the tempo when the move allows it and the
 /// tempos differ.
-pub(super) fn plan_scoped(
-    settings: &Settings,
-    input: &Input,
-    scope: &Scope,
-    allow_stretch: bool,
-) -> Plan {
-    let r = tempo_ratio(settings, input);
+pub(super) fn plan_scoped(views: &Views, scope: &Scope, allow_stretch: bool) -> Plan {
+    let settings = views.settings;
+    let r = tempo_ratio(settings, &views.input);
     let mut p = if !allow_stretch || (r - 1.0).abs() <= 0.005 || settings.max_stretch <= 0.0 {
-        plan_as_recorded(settings, input, f32::INFINITY, Some(scope))
+        cheapest(views, false, f32::INFINITY, Some(scope))
     } else {
-        plan_stretched(settings, input, r, f32::INFINITY, Some(scope), true)
+        plan_stretched(views, r, f32::INFINITY, Some(scope), true)
     };
     p.mv = scope.mv;
     p
@@ -439,8 +417,9 @@ pub(super) fn plan_scoped(
 
 /// The unrestricted search: the best plan as recorded, or the stretched one
 /// when it is cheaper and the two beats are actually heard together.
-pub(super) fn choose(settings: &Settings, input: &Input) -> Plan {
-    let base = plan_as_recorded(settings, input, f32::INFINITY, None);
+pub(super) fn choose(views: &Views) -> Plan {
+    let (settings, input) = (views.settings, &views.input);
+    let base = cheapest(views, false, f32::INFINITY, None);
     if !usable(input) || settings.max_stretch <= 0.0 {
         return base;
     }
@@ -454,10 +433,8 @@ pub(super) fn choose(settings: &Settings, input: &Input) -> Plan {
     }
     let base_cost = cost::total(settings, &base);
     let limit = base_cost - stretch_penalty(settings, r);
-    let alt = plan_stretched(settings, input, r, limit, None, false);
-    if cost::total(settings, &alt) < base_cost
-        && beats_heard_together(settings, input, &alt) >= 0.15
-    {
+    let alt = plan_stretched(views, r, limit, None, false);
+    if cost::total(settings, &alt) < base_cost && beats_heard_together(views, &alt) >= 0.15 {
         alt
     } else {
         base

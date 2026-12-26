@@ -142,6 +142,85 @@ impl Biquad {
         self.z2[ch] = self.c.b2 * x - self.c.a2 * y;
         y
     }
+
+    /// Whether what goes in comes out as it is: a band turned neither up nor
+    /// down, with nothing ringing in it.
+    fn is_bare(&self) -> bool {
+        let c = &self.c;
+        let flat = c.b0 == 1.0 && c.b1 == c.a1 && c.b2 == c.a2;
+        flat && self.z1.iter().chain(&self.z2).all(|z| *z == 0.0)
+    }
+}
+
+/// Bands worked on together, and the samples that makes at a time.
+const ROW: usize = 4;
+const LANES: usize = ROW * CHANNELS;
+
+/// Runs `buf` through the bands `f`, one after the other. Each band is a
+/// frame behind the one before it, so that all of them can be worked on at
+/// once; every sample goes through the same sums as it would one band at a
+/// time, and comes out the same to the last bit.
+fn run_row(f: &mut [Biquad; ROW], buf: &mut [f32]) {
+    let frames = buf.len() / CHANNELS;
+    let through = |f: &mut [Biquad], frame: &mut [f32]| {
+        for b in f {
+            for (ch, s) in frame.iter_mut().enumerate() {
+                *s = b.tick(ch, *s);
+            }
+        }
+    };
+    if frames < ROW {
+        for frame in buf.chunks_exact_mut(CHANNELS) {
+            through(f, frame);
+        }
+        return;
+    }
+    // The first frames, each through as many bands as gets them in step.
+    for (i, frame) in buf.chunks_exact_mut(CHANNELS).take(ROW - 1).enumerate() {
+        through(&mut f[..ROW - 1 - i], frame);
+    }
+    let lanes = |get: &dyn Fn(&Biquad, usize) -> f32| -> [f32; LANES] {
+        std::array::from_fn(|i| get(&f[i / CHANNELS], i % CHANNELS))
+    };
+    let (b0, b1, b2) = (lanes(&|b, _| b.c.b0), lanes(&|b, _| b.c.b1), lanes(&|b, _| b.c.b2));
+    let (a1, a2) = (lanes(&|b, _| b.c.a1), lanes(&|b, _| b.c.a2));
+    let (mut z1, mut z2) = (lanes(&|b, ch| b.z1[ch]), lanes(&|b, ch| b.z2[ch]));
+    // What goes into each band next: the newest frame into the first.
+    let mut x: [f32; LANES] = [0.0; LANES];
+    for band in 1..ROW {
+        let from = (ROW - 1 - band) * CHANNELS;
+        x[band * CHANNELS..][..CHANNELS].copy_from_slice(&buf[from..from + CHANNELS]);
+    }
+    for i in ROW - 1..frames {
+        x[..CHANNELS].copy_from_slice(&buf[i * CHANNELS..][..CHANNELS]);
+        let mut y = [0.0f32; LANES];
+        for l in 0..LANES {
+            y[l] = b0[l] * x[l] + z1[l];
+        }
+        for l in 0..LANES {
+            z1[l] = b1[l] * x[l] - a1[l] * y[l] + z2[l];
+        }
+        for l in 0..LANES {
+            z2[l] = b2[l] * x[l] - a2[l] * y[l];
+        }
+        buf[(i + 1 - ROW) * CHANNELS..][..CHANNELS].copy_from_slice(&y[LANES - CHANNELS..]);
+        x[CHANNELS..].copy_from_slice(&y[..LANES - CHANNELS]);
+    }
+    for (l, (z1, z2)) in z1.into_iter().zip(z2).enumerate() {
+        f[l / CHANNELS].z1[l % CHANNELS] = z1;
+        f[l / CHANNELS].z2[l % CHANNELS] = z2;
+    }
+    // The last frames through the bands they have not been in, the oldest
+    // first.
+    for band in (1..ROW).rev() {
+        let at = (frames - band) * CHANNELS;
+        let frame = &mut buf[at..at + CHANNELS];
+        frame.copy_from_slice(&x[band * CHANNELS..][..CHANNELS]);
+    }
+    for band in (1..ROW).rev() {
+        let at = (frames - band) * CHANNELS;
+        through(&mut f[band..], &mut buf[at..at + CHANNELS]);
+    }
 }
 
 /// The ten centres of the graphic equalizer: the octaves from 31.25 Hz,
@@ -227,7 +306,15 @@ impl Equalizer {
             return;
         }
         let step = (goal - self.mix).signum() / EQ_GLIDE_FRAMES;
-        for frame in buf.chunks_exact_mut(CHANNELS) {
+        let gliding = if self.mix == goal {
+            0
+        } else {
+            // One more than it takes, for what the steps are rounded by.
+            let left = (goal - self.mix).abs() * EQ_GLIDE_FRAMES;
+            (left as usize + 2).min(buf.len() / CHANNELS)
+        };
+        let (gliding, on) = buf.split_at_mut(gliding * CHANNELS);
+        for frame in gliding.chunks_exact_mut(CHANNELS) {
             if self.mix != goal {
                 self.mix = (self.mix + step).clamp(0.0, 1.0);
             }
@@ -238,6 +325,10 @@ impl Equalizer {
                 }
                 *s = if self.mix == 1.0 { x } else { *s + self.mix * (x - *s) };
             }
+        }
+        // Off by now: the rest stays as it is.
+        if self.mix == 1.0 {
+            self.run(on);
         }
         // What is left ringing in a filter after the audio has gone
         // quiet gets too small to be worked with quickly: dropped.
@@ -251,6 +342,35 @@ impl Equalizer {
         if self.mix == 0.0 {
             for f in self.filters.iter_mut() {
                 (f.z1, f.z2) = ([0.0; CHANNELS], [0.0; CHANNELS]);
+            }
+        }
+    }
+}
+
+impl Equalizer {
+    /// Everything in `buf` through the preamp and the bands, wholly.
+    fn run(&mut self, buf: &mut [f32]) {
+        for s in buf.iter_mut() {
+            *s *= self.preamp;
+        }
+        // Bands that do nothing are left out; the others keep their order.
+        let busy: Vec<usize> = (0..self.filters.len()).filter(|&i| !self.filters[i].is_bare()).collect();
+        for row in busy.chunks(ROW) {
+            if let [i] = *row {
+                let f = &mut self.filters[i];
+                for frame in buf.chunks_exact_mut(CHANNELS) {
+                    for (ch, s) in frame.iter_mut().enumerate() {
+                        *s = f.tick(ch, *s);
+                    }
+                }
+                continue;
+            }
+            // Room that is left over is taken by bands that do nothing.
+            let bare = Biquad { c: Coeffs { b0: 1.0, ..Coeffs::default() }, ..Biquad::default() };
+            let mut four: [Biquad; ROW] = std::array::from_fn(|k| row.get(k).map_or(bare, |&i| self.filters[i]));
+            run_row(&mut four, buf);
+            for (&i, f) in row.iter().zip(four) {
+                self.filters[i] = f;
             }
         }
     }
@@ -435,6 +555,37 @@ impl Limiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bands_worked_on_together_give_what_they_give_one_by_one() {
+        let bands: Vec<Band> = GRAPHIC_FREQS
+            .iter()
+            .enumerate()
+            .map(|(i, &freq)| Band { kind: BandKind::Peak, freq, gain_db: i as f32 - 4.0, q: GRAPHIC_Q })
+            .collect();
+        let noise = |i: usize| ((i * 7919 + i / 3) % 2003) as f32 / 1001.5 - 1.0;
+        for count in 0..=bands.len() {
+            let mut eq = Equalizer::new(48_000);
+            eq.set_bands(&bands[..count]);
+            eq.set_preamp_db(-4.0);
+            (eq.enabled, eq.mix) = (true, 1.0);
+            let mut one_by_one: Vec<Biquad> = eq.filters.clone();
+            let mut at = 0;
+            // Blocks of every size, those shorter than a row included.
+            for frames in (0..12).chain([64, 480, 3, 1, 1023]) {
+                let mut buf: Vec<f32> = (0..frames * CHANNELS).map(|i| noise(at + i)).collect();
+                let mut want = buf.clone();
+                at += buf.len();
+                for frame in want.chunks_exact_mut(CHANNELS) {
+                    for (ch, s) in frame.iter_mut().enumerate() {
+                        *s = one_by_one.iter_mut().fold(*s * eq.preamp, |x, f| f.tick(ch, x));
+                    }
+                }
+                eq.process(&mut buf);
+                assert_eq!(buf, want, "{count} bands, {frames} frames");
+            }
+        }
+    }
 
     #[test]
     fn the_equalizer_glides_on_and_off_and_is_exact_when_off() {

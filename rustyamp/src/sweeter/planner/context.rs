@@ -15,6 +15,8 @@ const MAX_OUT_FRAMES: usize = 200_000;
 pub(super) struct Context {
     /// Outgoing full-band power, track gain applied.
     pub out_pow: Vec<f32>,
+    /// The same in dB, for wherever no fade changes it.
+    pub out_db: Vec<f32>,
     /// Outgoing bass-band power.
     pub out_bass_pow: Vec<f32>,
     /// Outgoing rhythm presence, 0..1.
@@ -34,6 +36,7 @@ pub(super) struct Context {
     pub out_falling: Vec<f32>,
 
     pub in_pow: Vec<f32>,
+    pub in_db: Vec<f32>,
     pub in_bass_pow: Vec<f32>,
     pub in_rhythm: Vec<f32>,
     pub in_vocal: Vec<f32>,
@@ -56,6 +59,8 @@ pub(super) struct Context {
     pub in_bass_ref: f32,
     /// Below this the mix counts as silent.
     pub silence_db: f32,
+    /// A power that is above that for certain.
+    pub heard_pow: f32,
     /// Level the mix should hold while the outgoing track is ducked.
     pub quiet_db: f32,
     /// Trailing frames of the outgoing track that are near silent.
@@ -426,7 +431,10 @@ pub(super) fn build(settings: &Settings, input: &Input) -> Context {
     let out_last_hit = first_hit(&out_pow, &out_rhythm, out_loud_pow);
     let in_first_hit = first_hit(&in_pow, &in_rhythm, in_loud_pow);
 
+    let silence_db = min_l - settings.silence_margin_db;
     Context {
+        out_db: out_pow.iter().map(|&p| db_floor(p)).collect(),
+        in_db: in_pow.iter().map(|&p| db_floor(p)).collect(),
         out_pow,
         out_bass_pow,
         out_rhythm,
@@ -450,7 +458,8 @@ pub(super) fn build(settings: &Settings, input: &Input) -> Context {
         in_loud_db: db_floor(in_loud_pow),
         out_bass_ref: if x_out > l_out - 20.0 { power(x_out + g_out) } else { 0.0 },
         in_bass_ref: if x_in > l_in - 20.0 { power(x_in + g_in) } else { 0.0 },
-        silence_db: min_l - settings.silence_margin_db,
+        silence_db,
+        heard_pow: 1.01 * power(silence_db),
         quiet_db: min_l - settings.quiet_margin_db,
         out_tail_quiet_frames,
         in_lead_quiet_frames,

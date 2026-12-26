@@ -385,7 +385,9 @@ fn planning_is_deterministic() {
     let tracks = [steady(126.0), fade_out_tail(), quiet_intro()];
     for a in &tracks {
         for b in &tracks {
-            assert_eq!(candidates(&s, &input(a, b)), candidates(&s, &input(a, b)));
+            let all = candidates(&s, &input(a, b));
+            assert_eq!(all, candidates(&s, &input(a, b)));
+            assert_eq!(all[0], plan(&s, &input(a, b)));
         }
     }
     let (a, b) = (steady(120.0), steady(126.0));
@@ -400,7 +402,7 @@ fn pruning_does_not_change_the_result() {
     let s = settings();
     let (a, b) = (fade_out_tail(), quiet_intro());
     let i = input(&a, &b);
-    let found = search::plan_as_recorded(&s, &i, f32::INFINITY, None);
+    let found = search::cheapest(&Views::new(&s, &i), false, f32::INFINITY, None);
     let ctx = context::build(&s, &i);
     let env = cost::Env { settings: &s, input: &i, ctx: &ctx };
     let tl = timeline::Timeline::new(&i, &ctx, (found.overlap / 0.05).round() as i32);
