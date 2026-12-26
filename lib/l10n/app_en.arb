@@ -2911,6 +2911,258 @@
     "@syncingFailed": {
         "description": "Message shown for downloads with the sync failed status, which is generally caused by the server-side item being removed."
     },
+    "useRustyAmpTitle": "Use the RustyAmp Audio Engine",
+    "@useRustyAmpTitle": {
+        "description": "Title for the setting that switches playback to the RustyAmp audio engine. RustyAmp is a name and is not translated."
+    },
+    "useRustyAmpSubtitle": "Experimental. Plays through RustyAmp instead of the usual player: streams adapt their quality to the connection while playing and are kept for next time. Playback speed and pitch are not available yet. Takes effect after restarting Finamp.",
+    "@useRustyAmpSubtitle": {
+        "description": "Subtitle for the setting that switches playback to the RustyAmp audio engine."
+    },
+    "rustyAmpSweetFadesTitle": "Sweet Fades",
+    "@rustyAmpSweetFadesTitle": {
+        "description": "Title for the setting that makes the RustyAmp audio engine fade one track into the next."
+    },
+    "rustyAmpSweetFadesSubtitle": "Fades each track into the next, with a fade fitted to how the one ends and the other begins. Albums played in order stay gapless. A streamed track is faded once it has been fetched in full. Applies from the next track.",
+    "@rustyAmpSweetFadesSubtitle": {
+        "description": "Subtitle for the setting that makes the RustyAmp audio engine fade one track into the next."
+    },
+    "equalizerSettingsTitle": "Equalizer",
+    "@equalizerSettingsTitle": {
+        "description": "Title of the equalizer settings screen, and of the list tile that leads to it."
+    },
+    "equalizerStateOn": "On",
+    "@equalizerStateOn": {
+        "description": "Shown under the equalizer list tile when the equalizer is turned on."
+    },
+    "equalizerStateOff": "Off",
+    "@equalizerStateOff": {
+        "description": "Shown under the equalizer list tile when the equalizer is turned off."
+    },
+    "equalizerEnabledTitle": "Enable Equalizer",
+    "@equalizerEnabledTitle": {
+        "description": "Title for the switch that turns the equalizer on."
+    },
+    "equalizerEnabledSubtitle": "Turns ten bands of the sound up or down, from the lowest bass (31 Hz) to the highest treble (16 kHz). Tap a band's name to put it back to 0.",
+    "@equalizerEnabledSubtitle": {
+        "description": "Subtitle for the switch that turns the equalizer on."
+    },
+    "equalizerHeadphonePresetsTitle": "Headphone Presets",
+    "@equalizerHeadphonePresetsTitle": {
+        "description": "Title of the list of headphone presets for the equalizer, and of the list tile that leads to it."
+    },
+    "equalizerHeadphonePresetsSubtitle": "Sets the equalizer to even out the sound of your headphones. Thousands of models, from measurements.",
+    "@equalizerHeadphonePresetsSubtitle": {
+        "description": "Subtitle of the list tile that leads to the list of headphone presets for the equalizer."
+    },
+    "equalizerHeadphonePresetsSearchHint": "Search for your headphones",
+    "@equalizerHeadphonePresetsSearchHint": {
+        "description": "Hint in the search field above the list of headphone presets."
+    },
+    "equalizerHeadphonePresetsNoneFound": "No headphones found with that name.",
+    "@equalizerHeadphonePresetsNoneFound": {
+        "description": "Shown when a search of the headphone presets finds nothing."
+    },
+    "equalizerHeadphonePresetsCredit": "Presets from the AutoEq project by Jaakko Pasanen.",
+    "@equalizerHeadphonePresetsCredit": {
+        "description": "Credit shown under the list of headphone presets. AutoEq is the name of a project and is not translated."
+    },
+    "equalizerHeadphonePresetSource": "Measured by {measuredBy} · {kind}",
+    "@equalizerHeadphonePresetSource": {
+        "description": "Shown under a headphone preset: who measured the headphone, and what kind it is (over-ear, in-ear, earbud; not translated).",
+        "placeholders": {
+            "measuredBy": {"type": "String", "example": "oratory1990"},
+            "kind": {"type": "String", "example": "over-ear"}
+        }
+    },
+    "equalizerPreampTitle": "Equalizer Preamp Gain",
+    "@equalizerPreampTitle": {
+        "description": "Title for the slider that sets the gain applied ahead of the equalizer."
+    },
+    "equalizerPreampSubtitle": "Turns everything up or down ahead of the equalizer. If you turn bands up, turn this down by as much to keep loud tracks from distorting.",
+    "@equalizerPreampSubtitle": {
+        "description": "Subtitle for the slider that sets the gain applied ahead of the equalizer."
+    },
+    "equalizerBandSemantics": "{band} hertz: {gain} decibels",
+    "@equalizerBandSemantics": {
+        "description": "Read out by screen readers for one band of the equalizer.",
+        "placeholders": {
+            "band": {"type": "String", "example": "250"},
+            "gain": {"type": "String", "example": "-2.5"}
+        }
+    },
+    "decibels": "{value} dB",
+    "@decibels": {
+        "description": "A level or gain in decibels.",
+        "placeholders": {
+            "value": {"type": "String", "example": "-3.0"}
+        }
+    },
+    "rustyAmpHeadroomTitle": "Headroom",
+    "@rustyAmpHeadroomTitle": {
+        "description": "Title for the setting that turns all audio down a little."
+    },
+    "rustyAmpHeadroomSubtitle": "Turns everything down a little, so the loudest tracks have room before they distort.",
+    "@rustyAmpHeadroomSubtitle": {
+        "description": "Subtitle for the setting that turns all audio down a little."
+    },
+    "rustyAmpHeadroomSubtitleNormalizing": "Not used while volume normalization is on, which already makes room.",
+    "@rustyAmpHeadroomSubtitleNormalizing": {
+        "description": "Subtitle for the headroom setting while volume normalization is turned on and the setting has no effect."
+    },
+    "rustyAmpLimiterTitle": "Limiter",
+    "@rustyAmpLimiterTitle": {
+        "description": "Title for the switch that turns the limiter of the RustyAmp audio engine on."
+    },
+    "rustyAmpLimiterSubtitle": "Holds down peaks that would go past full volume and distort, for instance where two tracks overlap in a fade or the equalizer turns something up.",
+    "@rustyAmpLimiterSubtitle": {
+        "description": "Subtitle for the switch that turns the limiter of the RustyAmp audio engine on."
+    },
+    "rustyAmpRateMatchingTitle": "Match Sample Rate",
+    "@rustyAmpRateMatchingTitle": {
+        "description": "Title for the setting that makes the RustyAmp audio engine ask the audio output to run at the sample rate of the music."
+    },
+    "rustyAmpRateMatchingSubtitle": "Asks the audio output to run at the sample rate of what is playing, so that nothing has to convert it. Only outputs that can change their rate do: a sound card played through directly, or a system set up to allow it. A track that fades in under the one before it keeps the rate that one has.",
+    "@rustyAmpRateMatchingSubtitle": {
+        "description": "Subtitle for the setting that makes the RustyAmp audio engine ask the audio output to run at the sample rate of the music."
+    },
+    "rustyAmpRateMatchingMode": "{mode, select, off{Off} start{When playback starts} track{For each track} other{Off}}",
+    "@rustyAmpRateMatchingMode": {
+        "description": "The choices for when the RustyAmp audio engine asks the audio output to change its sample rate. 'track' also changes it between tracks that follow each other without a fade, at the cost of a moment of silence.",
+        "placeholders": {
+            "mode": {
+                "type": "String"
+            }
+        }
+    },
+    "rustyAmpOutputPeriodTitle": "Output Buffer",
+    "@rustyAmpOutputPeriodTitle": {
+        "description": "Title for the setting of how much audio the audio output takes from the RustyAmp audio engine at a time."
+    },
+    "rustyAmpOutputPeriodSubtitle": "How much audio the output takes at a time. A larger buffer lets the processor sleep longer between times, which saves battery; a smaller one makes a change of volume or a pause heard sooner. Other apps playing at the same time can keep the system at a smaller size.",
+    "@rustyAmpOutputPeriodSubtitle": {
+        "description": "Subtitle for the setting of how much audio the audio output takes from the RustyAmp audio engine at a time."
+    },
+    "rustyAmpOutputPeriodSystem": "System",
+    "@rustyAmpOutputPeriodSystem": {
+        "description": "Choice for the output buffer setting that leaves the size to the operating system."
+    },
+    "rustyAmpOutputPeriodMilliseconds": "{milliseconds} ms",
+    "@rustyAmpOutputPeriodMilliseconds": {
+        "description": "A length of time in milliseconds, as a choice for the output buffer setting.",
+        "placeholders": {
+            "milliseconds": {
+                "type": "int"
+            }
+        }
+    },
+    "rustyAmpOutputsWhenPlaying": "The outputs are listed once something is playing.",
+    "@rustyAmpOutputsWhenPlaying": {
+        "description": "Shown in the output menu in place of the list of audio outputs before anything has been played."
+    },
+    "rustyAmpOutputSystemTitle": "System Default",
+    "@rustyAmpOutputSystemTitle": {
+        "description": "Title of the choice in the output menu that plays through whatever audio output the operating system has chosen."
+    },
+    "rustyAmpOutputSystemSubtitle": "Follows the output chosen in the system",
+    "@rustyAmpOutputSystemSubtitle": {
+        "description": "Subtitle of the 'System Default' choice in the output menu."
+    },
+    "rustyAmpOutputSystemSubtitleThrough": "Now: {name}",
+    "@rustyAmpOutputSystemSubtitleThrough": {
+        "description": "Subtitle of the 'System Default' choice in the output menu, naming the audio output the system has chosen at the moment.",
+        "placeholders": {
+            "name": {
+                "type": "String"
+            }
+        }
+    },
+    "rustyAmpOutputExclusiveSubtitle": "Direct to the sound card: nothing else can play meanwhile, and the system's volume does not apply",
+    "@rustyAmpOutputExclusiveSubtitle": {
+        "description": "Subtitle in the output menu for an audio output that bypasses the operating system's mixer."
+    },
+    "rustyAmpOutputKind": "{connection, select, bluetooth{Bluetooth} usb{USB} hdmi{HDMI} displayport{DisplayPort} network{Network} other{{kind, select, speaker{Speakers} headphones{Headphones} headset{Headset} other{Audio output}}}}",
+    "@rustyAmpOutputKind": {
+        "description": "What kind of audio output an entry in the output menu is, from how it is connected and what it is.",
+        "placeholders": {
+            "kind": {
+                "type": "String"
+            },
+            "connection": {
+                "type": "String"
+            }
+        }
+    },
+    "rustyAmpOutputAwaySubtitle": "Not connected. Playing through the system default until it is back.",
+    "@rustyAmpOutputAwaySubtitle": {
+        "description": "Subtitle in the output menu for the chosen audio output while it is not connected."
+    },
+    "equalizerPerOutputTitle": "Separate Settings for Each Output",
+    "@equalizerPerOutputTitle": {
+        "description": "Title for the switch that makes the equalizer keep its settings apart for each audio output."
+    },
+    "equalizerPerOutputSubtitle": "Remembers the equalizer for each audio output, such as the speakers and each pair of headphones, and switches when the output changes. An output that is new starts with the equalizer off.",
+    "@equalizerPerOutputSubtitle": {
+        "description": "Subtitle for the switch that makes the equalizer keep its settings apart for each audio output."
+    },
+    "equalizerPerOutputSubtitleFor": "These settings are for: {output}",
+    "@equalizerPerOutputSubtitleFor": {
+        "description": "Subtitle for the switch that makes the equalizer keep its settings apart for each audio output, naming the output the settings shown belong to.",
+        "placeholders": {
+            "output": {
+                "type": "String"
+            }
+        }
+    },
+    "rustyAmpMobileDataBudgetTitle": "Mobile Data Allowance (MB per Month)",
+    "@rustyAmpMobileDataBudgetTitle": {
+        "description": "Title for the setting that limits how much the RustyAmp audio engine fetches over mobile data in a month."
+    },
+    "rustyAmpMobileDataBudgetSubtitle": "Once this much has been fetched over mobile data in a calendar month, streams there are held to a low bitrate until the next month. Tracks already kept on the device are not affected. 0 for no limit.",
+    "@rustyAmpMobileDataBudgetSubtitle": {
+        "description": "Subtitle for the setting that limits how much the RustyAmp audio engine fetches over mobile data in a month."
+    },
+    "rustyAmpDataUseTitle": "Data Fetched",
+    "@rustyAmpDataUseTitle": {
+        "description": "Title for the list tile that shows how much the RustyAmp audio engine has fetched over each kind of connection."
+    },
+    "rustyAmpDataUseNothing": "Nothing yet. Shown once something is playing.",
+    "@rustyAmpDataUseNothing": {
+        "description": "Shown in place of the amounts when the RustyAmp audio engine has fetched nothing or is not running."
+    },
+    "rustyAmpDataUseMobile": "Mobile data",
+    "@rustyAmpDataUseMobile": {
+        "description": "Name for the mobile (cellular) connection in the list of how much the RustyAmp audio engine has fetched."
+    },
+    "rustyAmpDataUseOther": "Wi-Fi and wired",
+    "@rustyAmpDataUseOther": {
+        "description": "Name for every connection that is not mobile data in the list of how much the RustyAmp audio engine has fetched."
+    },
+    "rustyAmpDataUseLine": "{network}: {amount}",
+    "@rustyAmpDataUseLine": {
+        "description": "One line of the list of how much the RustyAmp audio engine has fetched: a kind of connection and an amount of data.",
+        "placeholders": {
+            "network": {"type": "String", "example": "Mobile data"},
+            "amount": {"type": "String", "example": "1.2 GB"}
+        }
+    },
+    "rustyAmpDataUseLineWithBudget": "{network}: {amount} ({thisMonth} of {allowance} this month)",
+    "@rustyAmpDataUseLineWithBudget": {
+        "description": "One line of the list of how much the RustyAmp audio engine has fetched, for a connection with a monthly allowance.",
+        "placeholders": {
+            "network": {"type": "String", "example": "Mobile data"},
+            "amount": {"type": "String", "example": "1.2 GB"},
+            "thisMonth": {"type": "String", "example": "120 MB"},
+            "allowance": {"type": "String", "example": "500 MB"}
+        }
+    },
+    "rustyAmpDataUseKept": "Kept on this device: {amount}",
+    "@rustyAmpDataUseKept": {
+        "description": "Last line of the list of how much the RustyAmp audio engine has fetched: how much of it is stored on the device.",
+        "placeholders": {
+            "amount": {"type": "String", "example": "1.2 GB"}
+        }
+    },
     "autoplayRestoredQueueTitle": "Automatically Play Restored Queues",
     "@autoplayRestoredQueueTitle": {
         "description": "Title for the setting that controls if restored queues automatically play."

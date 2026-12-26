@@ -198,6 +198,14 @@ class FinampSettingsHelper {
     );
     FinampSetters.setClearQueueOnStopEvent(DefaultSettings.clearQueueOnStopEvent);
     FinampSetters.setAutoplayRestoredQueue(DefaultSettings.autoplayRestoredQueue);
+    FinampSetters.setUseRustyAmp(DefaultSettings.useRustyAmp);
+    FinampSetters.setRustyAmpSweetFades(DefaultSettings.rustyAmpSweetFades);
+    FinampSetters.setRustyAmpMobileDataBudgetMegabytes(DefaultSettings.rustyAmpMobileDataBudgetMegabytes);
+    FinampSetters.setRustyAmpHeadroom(DefaultSettings.rustyAmpHeadroom);
+    FinampSetters.setRustyAmpLimiter(DefaultSettings.rustyAmpLimiter);
+    FinampSetters.setRustyAmpRateMatching(DefaultSettings.rustyAmpRateMatching);
+    FinampSetters.setRustyAmpOutputDevice(DefaultSettings.rustyAmpOutputDevice);
+    FinampSetters.setRustyAmpOutputPeriodMilliseconds(DefaultSettings.rustyAmpOutputPeriodMilliseconds);
     FinampSetters.setDuckOnAudioInterruption(DefaultSettings.duckOnAudioInterruption);
     FinampSetters.setForceAudioOffloadingOnAndroid(DefaultSettings.forceAudioOffloadingOnAndroid);
   }

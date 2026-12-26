@@ -129,6 +129,17 @@ foreach(bundled_library ${PLUGIN_BUNDLED_LIBRARIES})
 endforeach(bundled_library)
 
 # Copy the native assets provided by the build.dart from all packages.
+# The RustyAmp audio engine, if it has been built: point RUSTYAMP_LIBRARY at
+# librustyamp.so, in the environment or with -D. Without it the app is
+# built as before and plays through the usual backend.
+if(NOT RUSTYAMP_LIBRARY AND DEFINED ENV{RUSTYAMP_LIBRARY})
+  set(RUSTYAMP_LIBRARY "$ENV{RUSTYAMP_LIBRARY}")
+endif()
+if(RUSTYAMP_LIBRARY AND EXISTS "${RUSTYAMP_LIBRARY}")
+  install(FILES "${RUSTYAMP_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
+    COMPONENT Runtime)
+endif()
+
 set(NATIVE_ASSETS_DIR "${PROJECT_BUILD_DIR}native_assets/linux/")
 install(DIRECTORY "${NATIVE_ASSETS_DIR}"
    DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"

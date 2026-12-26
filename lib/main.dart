@@ -112,6 +112,7 @@ import 'screens/splash_screen.dart';
 import 'screens/tabs_settings_screen.dart';
 import 'screens/transcoding_settings_screen.dart';
 import 'screens/view_selector.dart';
+import 'screens/equalizer_settings_screen.dart';
 import 'screens/volume_normalization_settings_screen.dart';
 import 'services/audio_service_helper.dart';
 import 'services/jellyfin_api_helper.dart';
@@ -471,6 +472,14 @@ Future<void> _setupPlaybackServices() async {
   }
 
   await MusicPlayerBackgroundTask.configureAudioSession();
+
+  if (Platform.isLinux || Platform.isAndroid) {
+    // Streams the RustyAmp engine has fetched are kept here; it does nothing with this unless it is turned on.
+    MusicPlayerBackgroundTask.rustyAmpCacheDirectory = path_helper.join(
+      (await getApplicationCacheDirectory()).path,
+      "rustyamp",
+    );
+  }
 
   GetIt.instance.registerSingleton<AndroidAutoHelper>(AndroidAutoHelper());
 
@@ -1059,6 +1068,8 @@ class FinampApp extends ConsumerWidget {
         PlaybackReportingSettingsScreen.routeName: (context) => const PlaybackReportingSettingsScreen(),
         AudioServiceSettingsScreen.routeName: (context) => const AudioServiceSettingsScreen(),
         VolumeNormalizationSettingsScreen.routeName: (context) => const VolumeNormalizationSettingsScreen(),
+        EqualizerSettingsScreen.routeName: (context) => const EqualizerSettingsScreen(),
+        EqualizerPresetsScreen.routeName: (context) => const EqualizerPresetsScreen(),
         InteractionSettingsScreen.routeName: (context) => const InteractionSettingsScreen(),
         TabsSettingsScreen.routeName: (context) => const TabsSettingsScreen(),
         ContentViewTypeSettingsScreen.routeName: (context) => const ContentViewTypeSettingsScreen(),

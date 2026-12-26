@@ -65,6 +65,9 @@ class MediaItemContentProvider : ContentProvider() {
     }
 
     override fun onCreate(): Boolean {
+        // A provider is made before anything else in the process, also when playback starts without the app
+        // being opened (from a headset button, or Android Auto): the audio engine is given its context here.
+        context?.let { org.rustyamp.RustyAmp.prepare(it) }
         // Get max available VM memory, exceeding this amount will throw an
         // OutOfMemory exception. Stored in kilobytes as LruCache takes an
         // int in its constructor.

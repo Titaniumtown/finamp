@@ -334,6 +334,19 @@ class DefaultSettings {
   static const minimizeToTray = false;
   static const startMinimizedToTray = false;
   static const followRedirects = false;
+  static const useRustyAmp = false;
+  static const rustyAmpSweetFades = true;
+  static const rustyAmpMobileDataBudgetMegabytes = 0;
+  static const rustyAmpEqualizerEnabled = false;
+  static const rustyAmpEqualizerGains = <double>[0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  static const rustyAmpEqualizerPreamp = 0.0;
+  static const rustyAmpHeadroom = 0.0;
+  static const rustyAmpLimiter = true;
+  static const rustyAmpRateMatching = "off";
+  static const rustyAmpOutputDevice = "";
+  static const rustyAmpOutputPeriodMilliseconds = 0;
+  static const rustyAmpEqualizerPerOutput = false;
+  static const rustyAmpEqualizerByOutput = <String, String>{};
   // iOS/macos player can start to struggle at 2000 tracks.  Android can run out of memory with 10,000-20,000 tracks.
   // Linux/Windows use mpv shim which handles all queueing in dart, so they shouldn't have any limitations.
   static final playerQueueLimit = Platform.isIOS || Platform.isMacOS
@@ -492,6 +505,19 @@ class FinampSettings {
     this.minimizeToTray = DefaultSettings.minimizeToTray,
     this.startMinimizedToTray = DefaultSettings.startMinimizedToTray,
     this.followRedirects = DefaultSettings.followRedirects,
+    this.useRustyAmp = DefaultSettings.useRustyAmp,
+    this.rustyAmpSweetFades = DefaultSettings.rustyAmpSweetFades,
+    this.rustyAmpMobileDataBudgetMegabytes = DefaultSettings.rustyAmpMobileDataBudgetMegabytes,
+    this.rustyAmpEqualizerEnabled = DefaultSettings.rustyAmpEqualizerEnabled,
+    this.rustyAmpEqualizerGains = DefaultSettings.rustyAmpEqualizerGains,
+    this.rustyAmpEqualizerPreamp = DefaultSettings.rustyAmpEqualizerPreamp,
+    this.rustyAmpHeadroom = DefaultSettings.rustyAmpHeadroom,
+    this.rustyAmpLimiter = DefaultSettings.rustyAmpLimiter,
+    this.rustyAmpRateMatching = DefaultSettings.rustyAmpRateMatching,
+    this.rustyAmpOutputDevice = DefaultSettings.rustyAmpOutputDevice,
+    this.rustyAmpOutputPeriodMilliseconds = DefaultSettings.rustyAmpOutputPeriodMilliseconds,
+    this.rustyAmpEqualizerPerOutput = DefaultSettings.rustyAmpEqualizerPerOutput,
+    this.rustyAmpEqualizerByOutput = DefaultSettings.rustyAmpEqualizerByOutput,
   });
 
   @HiveField(0, defaultValue: DefaultSettings.isOffline)
@@ -1018,6 +1044,64 @@ class FinampSettings {
   /// The maximum size we want a queue to reach.  We will not hard-enforce this, but individual items will be trimmed
   /// when adding to queue and we will cancel auto-restore for queues over this size.
   int? playerQueueLimit;
+
+  /// Whether to play through the RustyAmp audio engine where it is available. Read when the audio service starts.
+  @HiveField(167, defaultValue: DefaultSettings.useRustyAmp)
+  bool useRustyAmp;
+
+  /// Whether the RustyAmp engine fades one track into the next, fitting each fade to the two tracks.
+  @HiveField(168, defaultValue: DefaultSettings.rustyAmpSweetFades)
+  bool rustyAmpSweetFades;
+
+  /// How much the RustyAmp engine may fetch over mobile data in a calendar month before it holds itself to a low
+  /// bitrate there, in megabytes. 0 for no limit.
+  @HiveField(169, defaultValue: DefaultSettings.rustyAmpMobileDataBudgetMegabytes)
+  int rustyAmpMobileDataBudgetMegabytes;
+
+  /// Whether the RustyAmp engine's equalizer acts.
+  @HiveField(170, defaultValue: DefaultSettings.rustyAmpEqualizerEnabled)
+  bool rustyAmpEqualizerEnabled;
+
+  /// The gains of the equalizer's ten bands (31 Hz to 16 kHz, an octave apart), in dB.
+  @HiveField(171, defaultValue: DefaultSettings.rustyAmpEqualizerGains)
+  List<double> rustyAmpEqualizerGains;
+
+  /// The gain applied ahead of the equalizer while it acts, in dB.
+  @HiveField(172, defaultValue: DefaultSettings.rustyAmpEqualizerPreamp)
+  double rustyAmpEqualizerPreamp;
+
+  /// How far the RustyAmp engine turns everything down while volume normalization is off, in dB (0 or less).
+  @HiveField(173, defaultValue: DefaultSettings.rustyAmpHeadroom)
+  double rustyAmpHeadroom;
+
+  /// Whether the RustyAmp engine holds down what would go past full scale.
+  @HiveField(174, defaultValue: DefaultSettings.rustyAmpLimiter)
+  bool rustyAmpLimiter;
+
+  /// Whether the RustyAmp engine asks the output to run at the sample rate of what plays, so that nothing converts
+  /// it: "off", "start" (where playback begins) or "track" (as well wherever one track follows another without a
+  /// fade between them).
+  @HiveField(175, defaultValue: DefaultSettings.rustyAmpRateMatching)
+  String rustyAmpRateMatching;
+
+  /// The output the RustyAmp engine plays through, as the engine names it. Empty to follow the system's choice.
+  @HiveField(176, defaultValue: DefaultSettings.rustyAmpOutputDevice)
+  String rustyAmpOutputDevice;
+
+  /// How much audio the output takes from the RustyAmp engine at a time, in milliseconds. More saves power; less
+  /// makes a change of volume heard sooner. 0 for what the system gives.
+  @HiveField(177, defaultValue: DefaultSettings.rustyAmpOutputPeriodMilliseconds)
+  int rustyAmpOutputPeriodMilliseconds;
+
+  /// Whether the equalizer keeps its settings apart for each output (the speakers, each pair of headphones).
+  @HiveField(178, defaultValue: DefaultSettings.rustyAmpEqualizerPerOutput)
+  bool rustyAmpEqualizerPerOutput;
+
+  /// The equalizer's settings for each output that has been played through, by the output's name: each a JSON
+  /// object with "enabled", "preamp", "gains" and the output's "label".
+  @HiveField(179, defaultValue: DefaultSettings.rustyAmpEqualizerByOutput)
+  @SettingsHelperMap("output", keyGetter: true)
+  Map<String, String> rustyAmpEqualizerByOutput;
 
   static Future<FinampSettings> create() async {
     final downloadLocation = await DownloadLocation.create(

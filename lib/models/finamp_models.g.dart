@@ -470,6 +470,37 @@ class FinampSettingsAdapter extends TypeAdapter<FinampSettings> {
         minimizeToTray: fields[162] == null ? false : fields[162] as bool,
         startMinimizedToTray: fields[163] == null ? false : fields[163] as bool,
         followRedirects: fields[165] == null ? false : fields[165] as bool,
+        useRustyAmp: fields[167] == null ? false : fields[167] as bool,
+        rustyAmpSweetFades: fields[168] == null ? true : fields[168] as bool,
+        rustyAmpMobileDataBudgetMegabytes: fields[169] == null
+            ? 0
+            : (fields[169] as num).toInt(),
+        rustyAmpEqualizerEnabled: fields[170] == null
+            ? false
+            : fields[170] as bool,
+        rustyAmpEqualizerGains: fields[171] == null
+            ? [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            : (fields[171] as List).cast<double>(),
+        rustyAmpEqualizerPreamp: fields[172] == null
+            ? 0.0
+            : (fields[172] as num).toDouble(),
+        rustyAmpHeadroom: fields[173] == null
+            ? 0.0
+            : (fields[173] as num).toDouble(),
+        rustyAmpLimiter: fields[174] == null ? true : fields[174] as bool,
+        rustyAmpRateMatching: fields[175] == null
+            ? 'off'
+            : fields[175] as String,
+        rustyAmpOutputDevice: fields[176] == null ? '' : fields[176] as String,
+        rustyAmpOutputPeriodMilliseconds: fields[177] == null
+            ? 0
+            : (fields[177] as num).toInt(),
+        rustyAmpEqualizerPerOutput: fields[178] == null
+            ? false
+            : fields[178] as bool,
+        rustyAmpEqualizerByOutput: fields[179] == null
+            ? {}
+            : (fields[179] as Map).cast<String, String>(),
       )
       ..sortBy = fields[7] as SortBy?
       ..sortOrder = fields[8] as SortOrder?
@@ -494,7 +525,7 @@ class FinampSettingsAdapter extends TypeAdapter<FinampSettings> {
   @override
   void write(BinaryWriter writer, FinampSettings obj) {
     writer
-      ..writeByte(155)
+      ..writeByte(168)
       ..writeByte(0)
       ..write(obj.isOffline)
       ..writeByte(1)
@@ -804,7 +835,33 @@ class FinampSettingsAdapter extends TypeAdapter<FinampSettings> {
       ..writeByte(165)
       ..write(obj.followRedirects)
       ..writeByte(166)
-      ..write(obj.playerQueueLimit);
+      ..write(obj.playerQueueLimit)
+      ..writeByte(167)
+      ..write(obj.useRustyAmp)
+      ..writeByte(168)
+      ..write(obj.rustyAmpSweetFades)
+      ..writeByte(169)
+      ..write(obj.rustyAmpMobileDataBudgetMegabytes)
+      ..writeByte(170)
+      ..write(obj.rustyAmpEqualizerEnabled)
+      ..writeByte(171)
+      ..write(obj.rustyAmpEqualizerGains)
+      ..writeByte(172)
+      ..write(obj.rustyAmpEqualizerPreamp)
+      ..writeByte(173)
+      ..write(obj.rustyAmpHeadroom)
+      ..writeByte(174)
+      ..write(obj.rustyAmpLimiter)
+      ..writeByte(175)
+      ..write(obj.rustyAmpRateMatching)
+      ..writeByte(176)
+      ..write(obj.rustyAmpOutputDevice)
+      ..writeByte(177)
+      ..write(obj.rustyAmpOutputPeriodMilliseconds)
+      ..writeByte(178)
+      ..write(obj.rustyAmpEqualizerPerOutput)
+      ..writeByte(179)
+      ..write(obj.rustyAmpEqualizerByOutput);
   }
 
   @override

@@ -33,6 +33,16 @@ class $ImagesGen {
   List<dynamic> get values => [albumWhite, finamp, finampCroppedPng, finampCroppedSvg, jellyfinIconTransparent];
 }
 
+class $AssetsEqualizerGen {
+  const $AssetsEqualizerGen();
+
+  /// File path: assets/equalizer/autoeq_presets.json
+  String get autoeqPresets => 'assets/equalizer/autoeq_presets.json';
+
+  /// List of all assets
+  List<String> get values => [autoeqPresets];
+}
+
 class $AssetsIconGen {
   const $AssetsIconGen();
 
@@ -68,6 +78,7 @@ class $AssetsTrayGen {
 class Assets {
   const Assets._();
 
+  static const $AssetsEqualizerGen equalizer = $AssetsEqualizerGen();
   static const $AssetsIconGen icon = $AssetsIconGen();
   static const $AssetsTrayGen tray = $AssetsTrayGen();
   static const $ImagesGen images = $ImagesGen();

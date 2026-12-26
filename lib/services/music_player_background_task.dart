@@ -12,9 +12,13 @@ import 'package:finamp/models/jellyfin_models.dart' as jellyfin_models;
 import 'package:finamp/services/current_track_metadata_provider.dart';
 import 'package:finamp/services/favorite_provider.dart';
 import 'package:finamp/services/finamp_user_helper.dart';
+import 'package:finamp/services/network_manager.dart';
 import 'package:finamp/services/playback_history_service.dart';
 import 'package:finamp/services/queue_service.dart';
 import 'package:finamp/services/radio_service_helper.dart' as radio_service_helper;
+import 'package:finamp/screens/equalizer_settings_screen.dart';
+import 'package:finamp/services/rustyamp/output_profiles.dart';
+import 'package:finamp/services/rustyamp/rustyamp_just_audio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -297,21 +301,112 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
     );
   }
 
+  /// Where the RustyAmp engine keeps what it has fetched. Set before the audio service starts.
+  static String? rustyAmpCacheDirectory;
+
   MusicPlayerBackgroundTask() {
     _audioServiceBackgroundTaskLogger.info("Starting audio service");
 
-    if (Platform.isWindows || Platform.isLinux) {
+    void useRustyAmp() {
+      _audioServiceBackgroundTaskLogger.info("Using the RustyAmp audio engine");
+      RustyAmpJustAudio.registerWith(
+        config: {"cache_dir": rustyAmpCacheDirectory, "user_agent": "Finamp"},
+        server: () {
+          final userHelper = GetIt.instance<FinampUserHelper>();
+          final settings = FinampSettingsHelper.finampSettings;
+          return {
+            if (userHelper.currentUser != null) "jellyfin": {"server": userHelper.currentUser!.baseURL},
+            "headers": userHelper.authorizationHeaders,
+            // The engine streams the file itself when the connection allows it and steps down by itself when
+            // it does not. Asking for transcoding sets the most it may use.
+            "ceiling": settings.shouldTranscode ? settings.transcodeBitrate : null,
+            "fades": settings.rustyAmpSweetFades ? "sweet" : "off",
+            // The engine turns each track by its own gain, also while two of them overlap; the gains come with
+            // the tracks (below).
+            // As on the desktop before: the gain and the base gain together, and never above nothing.
+            "leveling": {
+              "mode": settings.volumeNormalizationActive ? "track" : "off",
+              "preamp_db": settings.volumeNormalizationIOSBaseGain,
+              "never_boost": true,
+            },
+            "equalizer": {
+              "enabled": settings.rustyAmpEqualizerEnabled,
+              "preamp_db": settings.rustyAmpEqualizerPreamp,
+              "gains": EqualizerSettingsScreen.gainsOf(settings),
+            },
+            // Room for loud tracks when nothing levels them; leveling makes its own.
+            "headroom": {"db": settings.volumeNormalizationActive ? 0.0 : settings.rustyAmpHeadroom},
+            "limiter": {"on": settings.rustyAmpLimiter},
+            "rate_matching": {"mode": settings.rustyAmpRateMatching},
+            // Which output, and how much audio it takes at a time; null for the system's own.
+            "output": {
+              "device": settings.rustyAmpOutputDevice.isEmpty ? null : settings.rustyAmpOutputDevice,
+              "period_ms": settings.rustyAmpOutputPeriodMilliseconds > 0
+                  ? settings.rustyAmpOutputPeriodMilliseconds
+                  : null,
+            },
+            // A month's allowance of mobile data. The engine counts what it fetches there; the month is named so
+            // that the count starts again with the next one.
+            "budgets": [
+              {
+                "id": "cellular",
+                "bytes": settings.rustyAmpMobileDataBudgetMegabytes > 0
+                    ? settings.rustyAmpMobileDataBudgetMegabytes * 1000000
+                    : null,
+                "period": "${DateTime.now().year}-${DateTime.now().month.toString().padLeft(2, "0")}",
+              },
+            ],
+          };
+        },
+      );
+      // The engine follows its settings as they are changed.
+      FinampSettingsHelper.finampSettingsListener.addListener(() => RustyAmpJustAudio.refresh(tracks: false));
+      // The equalizer keeps its settings apart for each output, if asked to.
+      RustyAmpOutputProfiles.start();
+      RustyAmpJustAudio.gainOf = (tag) {
+        if (tag is! FinampQueueItem) return null;
+        try {
+          return getGainForCurrentPlayback(tag.item, null);
+        } catch (e) {
+          return null;
+        }
+      };
+      if (GetIt.instance.isRegistered<ProviderContainer>()) {
+        GetIt.instance<ProviderContainer>().listen(networkConnectivityProvider, (_, connectivity) {
+          final state = connectivity.value;
+          if (state == null) return;
+          RustyAmpJustAudio.setNetwork(
+            id: state == FinampConnectivityState.cellular ? "cellular" : "local",
+            online: state != FinampConnectivityState.none,
+            metered: state == FinampConnectivityState.cellular,
+          );
+        }, fireImmediately: true);
+      }
+    }
+
+    final rustyAmpAvailable = RustyAmpJustAudio.isAvailable;
+    if (rustyAmpAvailable && FinampSettingsHelper.finampSettings.useRustyAmp) {
+      useRustyAmp();
+    } else if (Platform.isWindows || Platform.isLinux) {
       _audioServiceBackgroundTaskLogger.info("Initializing media-kit for Windows/Linux");
       JustAudioMediaKit.title = "Finamp";
       JustAudioMediaKit.prefetchPlaylist = true; // cache upcoming tracks, enable gapless playback
       JustAudioMediaKit.bufferSize = FinampSettingsHelper.finampSettings.bufferSizeMegabytes * 1024 * 1024;
-      JustAudioMediaKit.ensureInitialized(linux: true, windows: true, macOS: false, iOS: false, android: false);
+      try {
+        JustAudioMediaKit.ensureInitialized(linux: true, windows: true, macOS: false, iOS: false, android: false);
+      } catch (e) {
+        // Usually libmpv is not installed. With RustyAmp bundled there is still something to play with.
+        if (!rustyAmpAvailable) rethrow;
+        _audioServiceBackgroundTaskLogger.warning("media-kit could not start ($e); falling back to RustyAmp");
+        useRustyAmp();
+      }
     }
 
     _androidAudioEffects = [];
     _iosAudioEffects = [];
 
-    if (Platform.isAndroid && FinampSettingsHelper.finampSettings.useAndroidGainEffect) {
+    // The RustyAmp engine levels by itself, and has no use for Android's effect.
+    if (Platform.isAndroid && FinampSettingsHelper.finampSettings.useAndroidGainEffect && !RustyAmpJustAudio.isActive) {
       _loudnessEnhancerEffect = AndroidLoudnessEnhancer();
       _androidAudioEffects.add(_loudnessEnhancerEffect!);
     } else {
@@ -472,6 +567,12 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
       prevIosGain = iosGain;
       prevNormActive = normalizationActive;
       prevNormMode = normalizationMode;
+      if (RustyAmpJustAudio.isActive) {
+        // The engine does the leveling: it is told, and the volume is left alone.
+        RustyAmpJustAudio.refresh();
+        _volume.setReplayGainVolume(1.0);
+        return;
+      }
       // update replay gain settings every time settings are changed
       iosBaseVolumeGainFactor =
           pow(10.0, iosGain / 20.0)
@@ -1183,6 +1284,12 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
   }
 
   void _applyVolumeNormalization(MediaItem? currentTrack) {
+    if (RustyAmpJustAudio.isActive) {
+      // The RustyAmp engine turns each track by its gain itself, so that two tracks that overlap each keep their
+      // own. Turning the volume as well would level twice.
+      _volume.setReplayGainVolume(1.0);
+      return;
+    }
     if (FinampSettingsHelper.finampSettings.volumeNormalizationActive && currentTrack != null) {
       final baseItem = jellyfin_models.BaseItemDto.fromJson(currentTrack.extras?["itemJson"] as Map<String, dynamic>);
 

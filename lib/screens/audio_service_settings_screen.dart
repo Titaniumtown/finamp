@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'package:file_sizes/file_sizes.dart';
 
 import 'package:finamp/components/AudioServiceSettingsScreen/buffer_duration_list_tile.dart';
 import 'package:finamp/components/AudioServiceSettingsScreen/load_queue_on_startup_selector.dart';
@@ -9,6 +10,8 @@ import 'package:finamp/l10n/app_localizations.dart';
 import 'package:finamp/models/finamp_models.dart';
 import 'package:finamp/services/finamp_settings_helper.dart';
 import 'package:finamp/services/music_player_background_task.dart';
+import 'package:finamp/screens/equalizer_settings_screen.dart';
+import 'package:finamp/services/rustyamp/rustyamp_just_audio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -37,6 +40,24 @@ class _AudioServiceSettingsScreenState extends State<AudioServiceSettingsScreen>
       body: ListView(
         padding: const EdgeInsets.only(bottom: 200.0),
         children: [
+          if (RustyAmpJustAudio.isAvailable) const UseRustyAmpToggle(),
+          if (RustyAmpJustAudio.isAvailable)
+            Consumer(
+              builder: (context, ref, child) => ref.watch(finampSettingsProvider.useRustyAmp)
+                  ? const Column(
+                      children: [
+                        RustyAmpSweetFadesToggle(),
+                        RustyAmpEqualizerListTile(),
+                        RustyAmpHeadroomListTile(),
+                        RustyAmpLimiterToggle(),
+                        RustyAmpRateMatchingListTile(),
+                        RustyAmpOutputPeriodListTile(),
+                        RustyAmpMobileDataBudgetListTile(),
+                        RustyAmpDataUseListTile(),
+                      ],
+                    )
+                  : const SizedBox.shrink(),
+            ),
           if (Platform.isAndroid) const StopForegroundSelector(),
           if (Platform.isAndroid) const EnableDuckingOnInterruptionsToggle(),
           if (Platform.isAndroid) const ForceAudioOffloadingOnAndroidToggle(),
@@ -253,6 +274,239 @@ class AutoReloadQueueMaxDroppedTracksPercentageSelector extends ConsumerWidget {
         ),
         SizedBox(height: 12),
       ],
+    );
+  }
+}
+
+class UseRustyAmpToggle extends ConsumerWidget {
+  const UseRustyAmpToggle({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    return SwitchListTile.adaptive(
+      title: Text(AppLocalizations.of(context)!.useRustyAmpTitle),
+      subtitle: Text(AppLocalizations.of(context)!.useRustyAmpSubtitle),
+      value: ref.watch(finampSettingsProvider.useRustyAmp),
+      onChanged: FinampSetters.setUseRustyAmp,
+    );
+  }
+}
+
+class RustyAmpEqualizerListTile extends ConsumerWidget {
+  const RustyAmpEqualizerListTile({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final l10n = AppLocalizations.of(context)!;
+    return ListTile(
+      title: Text(l10n.equalizerSettingsTitle),
+      subtitle: Text(
+        ref.watch(finampSettingsProvider.rustyAmpEqualizerEnabled) ? l10n.equalizerStateOn : l10n.equalizerStateOff,
+      ),
+      trailing: const Icon(Icons.chevron_right),
+      onTap: () => Navigator.of(context).pushNamed(EqualizerSettingsScreen.routeName),
+    );
+  }
+}
+
+class RustyAmpHeadroomListTile extends ConsumerWidget {
+  const RustyAmpHeadroomListTile({super.key});
+
+  /// As far as everything can be turned down, in dB.
+  static const choices = [0.0, -1.0, -2.0, -3.0, -6.0];
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final l10n = AppLocalizations.of(context)!;
+    final headroom = ref.watch(finampSettingsProvider.rustyAmpHeadroom);
+    // Normalization already makes room: with it on, this does nothing.
+    final leveling = ref.watch(finampSettingsProvider.volumeNormalizationActive);
+    return ListTile(
+      title: Text(l10n.rustyAmpHeadroomTitle),
+      subtitle: Text(leveling ? l10n.rustyAmpHeadroomSubtitleNormalizing : l10n.rustyAmpHeadroomSubtitle),
+      enabled: !leveling,
+      trailing: DropdownButton<double>(
+        value: choices.contains(headroom) ? headroom : 0.0,
+        onChanged: leveling ? null : (value) => FinampSetters.setRustyAmpHeadroom(value ?? 0.0),
+        items: [
+          for (final choice in choices)
+            DropdownMenuItem(value: choice, child: Text(l10n.decibels(choice.toStringAsFixed(0)))),
+        ],
+      ),
+    );
+  }
+}
+
+class RustyAmpRateMatchingListTile extends ConsumerWidget {
+  const RustyAmpRateMatchingListTile({super.key});
+
+  static const choices = ["off", "start", "track"];
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    // On Android the system converts whatever it is given by itself, so asking gains nothing there.
+    if (Platform.isAndroid) return const SizedBox.shrink();
+    final l10n = AppLocalizations.of(context)!;
+    final mode = ref.watch(finampSettingsProvider.rustyAmpRateMatching);
+    return ListTile(
+      title: Text(l10n.rustyAmpRateMatchingTitle),
+      subtitle: Text(l10n.rustyAmpRateMatchingSubtitle),
+      trailing: DropdownButton<String>(
+        value: choices.contains(mode) ? mode : "off",
+        onChanged: (value) => FinampSetters.setRustyAmpRateMatching(value ?? "off"),
+        items: [
+          for (final choice in choices)
+            DropdownMenuItem(value: choice, child: Text(l10n.rustyAmpRateMatchingMode(choice))),
+        ],
+      ),
+    );
+  }
+}
+
+class RustyAmpOutputPeriodListTile extends ConsumerWidget {
+  const RustyAmpOutputPeriodListTile({super.key});
+
+  /// How much audio the output takes at a time, in milliseconds; 0 for what the system gives.
+  static const choices = [0, 20, 50, 100, 200];
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final l10n = AppLocalizations.of(context)!;
+    final period = ref.watch(finampSettingsProvider.rustyAmpOutputPeriodMilliseconds);
+    return ListTile(
+      title: Text(l10n.rustyAmpOutputPeriodTitle),
+      subtitle: Text(l10n.rustyAmpOutputPeriodSubtitle),
+      trailing: DropdownButton<int>(
+        value: choices.contains(period) ? period : 0,
+        onChanged: (value) => FinampSetters.setRustyAmpOutputPeriodMilliseconds(value ?? 0),
+        items: [
+          for (final choice in choices)
+            DropdownMenuItem(
+              value: choice,
+              child: Text(choice == 0 ? l10n.rustyAmpOutputPeriodSystem : l10n.rustyAmpOutputPeriodMilliseconds(choice)),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class RustyAmpLimiterToggle extends ConsumerWidget {
+  const RustyAmpLimiterToggle({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    return SwitchListTile.adaptive(
+      title: Text(AppLocalizations.of(context)!.rustyAmpLimiterTitle),
+      subtitle: Text(AppLocalizations.of(context)!.rustyAmpLimiterSubtitle),
+      value: ref.watch(finampSettingsProvider.rustyAmpLimiter),
+      onChanged: FinampSetters.setRustyAmpLimiter,
+    );
+  }
+}
+
+class RustyAmpMobileDataBudgetListTile extends ConsumerStatefulWidget {
+  const RustyAmpMobileDataBudgetListTile({super.key});
+
+  @override
+  ConsumerState<RustyAmpMobileDataBudgetListTile> createState() => _RustyAmpMobileDataBudgetListTileState();
+}
+
+class _RustyAmpMobileDataBudgetListTileState extends ConsumerState<RustyAmpMobileDataBudgetListTile> {
+  final _controller = TextEditingController();
+
+  @override
+  void initState() {
+    ref.listenManual(finampSettingsProvider.rustyAmpMobileDataBudgetMegabytes, (_, value) {
+      final newText = value.toString();
+      if (_controller.text != newText) {
+        _controller.text = newText;
+      }
+    }, fireImmediately: true);
+    super.initState();
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListTile(
+      title: Text(AppLocalizations.of(context)!.rustyAmpMobileDataBudgetTitle),
+      subtitle: Text(AppLocalizations.of(context)!.rustyAmpMobileDataBudgetSubtitle),
+      trailing: SizedBox(
+        width: MediaQuery.textScalerOf(context).scale(70),
+        child: TextField(
+          controller: _controller,
+          textAlign: TextAlign.center,
+          keyboardType: TextInputType.number,
+          onChanged: (value) {
+            final megabytes = value.isEmpty ? 0 : int.tryParse(value);
+            if (megabytes != null && !megabytes.isNegative) {
+              FinampSetters.setRustyAmpMobileDataBudgetMegabytes(megabytes);
+            }
+          },
+        ),
+      ),
+    );
+  }
+}
+
+/// What the RustyAmp engine has fetched over each kind of connection. Read when shown, and again when tapped.
+class RustyAmpDataUseListTile extends StatefulWidget {
+  const RustyAmpDataUseListTile({super.key});
+
+  @override
+  State<RustyAmpDataUseListTile> createState() => _RustyAmpDataUseListTileState();
+}
+
+class _RustyAmpDataUseListTileState extends State<RustyAmpDataUseListTile> {
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context)!;
+    final usage = RustyAmpJustAudio.usage();
+    final lines = <String>[];
+    for (final network in (usage?["networks"] as List? ?? const [])) {
+      final id = network["id"] as String?;
+      final bytes = (network["bytes"] as num?)?.toInt() ?? 0;
+      final name = id == "cellular" ? l10n.rustyAmpDataUseMobile : l10n.rustyAmpDataUseOther;
+      final budget = (network["budget_bytes"] as num?)?.toInt();
+      final period = (network["period_bytes"] as num?)?.toInt() ?? 0;
+      lines.add(
+        budget == null
+            ? l10n.rustyAmpDataUseLine(name, FileSize.getSize(bytes))
+            : l10n.rustyAmpDataUseLineWithBudget(
+                name,
+                FileSize.getSize(bytes),
+                FileSize.getSize(period),
+                FileSize.getSize(budget),
+              ),
+      );
+    }
+    final kept = (usage?["cache_bytes"] as num?)?.toInt();
+    if (kept != null) lines.add(l10n.rustyAmpDataUseKept(FileSize.getSize(kept)));
+    return ListTile(
+      title: Text(l10n.rustyAmpDataUseTitle),
+      subtitle: Text(lines.isEmpty ? l10n.rustyAmpDataUseNothing : lines.join("\n")),
+      trailing: const Icon(Icons.refresh),
+      onTap: () => setState(() {}),
+    );
+  }
+}
+
+class RustyAmpSweetFadesToggle extends ConsumerWidget {
+  const RustyAmpSweetFadesToggle({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    return SwitchListTile.adaptive(
+      title: Text(AppLocalizations.of(context)!.rustyAmpSweetFadesTitle),
+      subtitle: Text(AppLocalizations.of(context)!.rustyAmpSweetFadesSubtitle),
+      value: ref.watch(finampSettingsProvider.rustyAmpSweetFades),
+      onChanged: FinampSetters.setRustyAmpSweetFades,
     );
   }
 }

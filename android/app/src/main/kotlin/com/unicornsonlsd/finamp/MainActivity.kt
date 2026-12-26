@@ -48,6 +48,7 @@ class MainActivity : AudioServiceActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         updateIntent(intent)
+        org.rustyamp.RustyAmp.prepare(this)
         super.onCreate(savedInstanceState)
 
         mediaRouter = MediaRouter.getInstance(this)

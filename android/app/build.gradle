@@ -97,4 +97,7 @@ dependencies {
     implementation 'androidx.mediarouter:mediarouter:1.8.1'
     implementation "androidx.core:core-splashscreen:1.2.0"
     implementation "org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2"
+    // Called from librustyamp.so (app/src/main/jniLibs) to have the system check certificates. The version is
+    // that of the crate rustls-platform-verifier-android in the engine's Cargo.lock, and must stay so.
+    implementation "org.rustls:rustls-platform-verifier:0.2.0"
 }

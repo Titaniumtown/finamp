@@ -15,6 +15,7 @@ import 'package:finamp/services/finamp_settings_helper.dart';
 import 'package:finamp/services/music_player_background_task.dart';
 import 'package:finamp/services/output_route_provider.dart';
 import 'package:finamp/services/queue_service.dart';
+import 'package:finamp/services/rustyamp/rustyamp_just_audio.dart';
 import 'package:finamp/services/theme_provider.dart';
 import 'package:finamp/utils/platform_helper.dart';
 import 'package:flutter/material.dart';
@@ -130,9 +131,22 @@ Future<void> showOutputMenu({required BuildContext context, bool usePlayerTheme 
               child: OutputTargetList(), // Pass the outputRoutes
             ),
           ),
+        // Elsewhere the RustyAmp engine says what there is to play through.
+        if (!Platform.isAndroid && !Platform.isIOS && RustyAmpJustAudio.isActive)
+          SliverStickyHeader(
+            header: Padding(
+              padding: const EdgeInsets.only(top: 10.0, bottom: 8.0, left: 16.0, right: 16.0),
+              child: Text(
+                AppLocalizations.of(context)!.outputMenuDevicesSectionTitle,
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
+            ),
+            sliver: MenuMask(height: OutputMenuHeader.defaultHeight, child: const RustyAmpOutputList()),
+          ),
       ];
       // TODO better estimate, how to deal with lag getting playlists?
-      var stackHeight = MediaQuery.heightOf(context) * (Platform.isAndroid ? 0.65 : 0.4);
+      final listsOutputs = Platform.isAndroid || (!Platform.isIOS && RustyAmpJustAudio.isActive);
+      var stackHeight = MediaQuery.heightOf(context) * (listsOutputs ? 0.65 : 0.4);
       return (stackHeight, menu);
     },
   );
@@ -198,6 +212,124 @@ class OutputMenuHeader extends ConsumerWidget {
         ],
       ),
     );
+  }
+}
+
+/// The outputs the RustyAmp engine can play through, for choosing one.
+class RustyAmpOutputList extends ConsumerStatefulWidget {
+  const RustyAmpOutputList({super.key});
+
+  @override
+  ConsumerState<RustyAmpOutputList> createState() => _RustyAmpOutputListState();
+}
+
+class _RustyAmpOutputListState extends ConsumerState<RustyAmpOutputList> {
+  Map<String, dynamic>? _found;
+
+  @override
+  void initState() {
+    super.initState();
+    _look();
+    RustyAmpJustAudio.outputChanged.addListener(_look);
+  }
+
+  @override
+  void dispose() {
+    RustyAmpJustAudio.outputChanged.removeListener(_look);
+    super.dispose();
+  }
+
+  /// Looking takes the engine a moment, so it is done after the menu has been drawn.
+  void _look() {
+    Future<void>.delayed(Duration.zero, () {
+      if (!mounted) return;
+      final found = RustyAmpJustAudio.outputs();
+      if (mounted) setState(() => _found = found);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context)!;
+    final chosen = ref.watch(finampSettingsProvider.rustyAmpOutputDevice);
+    final found = _found;
+    final outputs = [
+      for (final output in (found?["outputs"] as List? ?? const []))
+        if (output is Map) output.cast<String, dynamic>(),
+    ];
+    if (found == null) {
+      // Nothing is playing yet, so there is no engine to ask.
+      return SliverToBoxAdapter(
+        child: Padding(
+          padding: const EdgeInsets.all(16.0),
+          child: Text(l10n.rustyAmpOutputsWhenPlaying, textAlign: TextAlign.center),
+        ),
+      );
+    }
+    // Where the system's choice plays just now, to say so on its tile.
+    final current = found["current"];
+    final through = current is Map ? current["through"] : null;
+    final throughName = through is Map ? through["name"] as String? : null;
+    // An output chosen earlier that is not there now stays chosen: it is taken up when it comes back.
+    final chosenIsThere = chosen.isEmpty || outputs.any((output) => output["id"] == chosen);
+
+    Widget tile({required String id, required String title, required String subtitle, required IconData symbol}) {
+      final selected = chosen == id;
+      return ToggleableListTile(
+        title: title,
+        subtitle: subtitle,
+        leading: Container(
+          padding: const EdgeInsets.all(16.0),
+          color: Theme.of(context).colorScheme.primary.withValues(alpha: 0.3),
+          child: Icon(symbol),
+        ),
+        icon: selected ? TablerIcons.device_speaker_filled : TablerIcons.device_speaker,
+        state: selected,
+        onToggle: (bool currentState) async {
+          FinampSetters.setRustyAmpOutputDevice(id);
+        },
+        confirmationFeedback: false,
+        enabled: true,
+      );
+    }
+
+    final tiles = <Widget>[
+      tile(
+        id: "",
+        title: l10n.rustyAmpOutputSystemTitle,
+        subtitle: throughName == null || throughName.isEmpty
+            ? l10n.rustyAmpOutputSystemSubtitle
+            : l10n.rustyAmpOutputSystemSubtitleThrough(throughName),
+        symbol: TablerIcons.device_desktop,
+      ),
+      for (final output in outputs)
+        if (output["default"] != true)
+          tile(
+            id: output["id"] as String,
+            title: (output["name"] as String?)?.isNotEmpty ?? false
+                ? output["name"] as String
+                : output["id"] as String,
+            subtitle: output["exclusive"] == true
+                ? l10n.rustyAmpOutputExclusiveSubtitle
+                : l10n.rustyAmpOutputKind("${output["kind"]}", "${output["connection"]}"),
+            symbol: switch ((output["connection"], output["kind"], output["exclusive"])) {
+              (_, _, true) => TablerIcons.wave_sine,
+              ("bluetooth", _, _) => TablerIcons.bluetooth,
+              ("usb", _, _) => TablerIcons.usb,
+              ("hdmi" || "displayport", _, _) => TablerIcons.device_tv,
+              (_, "headphones" || "headset", _) => TablerIcons.headphones,
+              _ => TablerIcons.volume,
+            },
+          ),
+      if (!chosenIsThere)
+        tile(
+          id: chosen,
+          title: chosen,
+          subtitle: l10n.rustyAmpOutputAwaySubtitle,
+          symbol: TablerIcons.plug_connected_x,
+        ),
+    ];
+    return SliverList(delegate: SliverChildListDelegate.fixed(tiles));
   }
 }
 

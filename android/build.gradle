@@ -2,6 +2,11 @@ allprojects {
     repositories {
         google()
         mavenCentral()
+        // The Java half of the certificate verifier the RustyAmp audio engine uses (see app/build.gradle).
+        maven {
+            url = "https://github.com/rustls/rustls-platform-verifier/raw/maven-archive/android-release-support/maven/"
+            content { includeGroup "org.rustls" }
+        }
     }
 }
 

@@ -144,3 +144,5 @@ integration_test/testing
 
 # FVM Version Cache
 .fvm/
+# The RustyAmp engine built for Android: made from rustyamp/ (rustyamp/tools/build-others.sh), not kept here.
+/android/app/src/main/jniLibs/
