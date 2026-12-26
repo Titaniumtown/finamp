@@ -7,7 +7,7 @@
 
 use std::ffi::c_void;
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ndk::audio::{
@@ -16,8 +16,8 @@ use ndk::audio::{
 };
 
 use crate::offload::Track;
-use crate::output::SharedDrain;
-use crate::CHANNELS;
+use crate::output::{Delay, SharedDrain};
+use crate::{Held as _, CHANNELS};
 
 /// `AAUDIO_PERFORMANCE_MODE_POWER_SAVING_OFFLOADED`, of Android 16. Older
 /// systems refuse to open a stream that asks for it.
@@ -70,14 +70,50 @@ fn heard(stream: &AudioStream, rate: u32) -> Option<u64> {
     Some(stamp.frame_position.saturating_add(moved).clamp(0, written.max(0)) as u64)
 }
 
-/// A stream that takes audio from the drain as it needs it.
-pub struct Mixed {
+/// Android's version, as its API level.
+fn api_level() -> u32 {
+    let mut value = [0 as libc::c_char; libc::PROP_VALUE_MAX as usize + 1];
+    // SAFETY: both strings end in a zero, and the value has the room asked for.
+    unsafe { libc::__system_property_get(c"ro.build.version.sdk".as_ptr(), value.as_mut_ptr()) };
+    unsafe { std::ffi::CStr::from_ptr(value.as_ptr()) }.to_str().ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
+/// How long the last callbacks are given to end before a stream is closed.
+/// Some still come after it has stopped, and would find it gone (Oboe
+/// waits as long, on every version).
+const BEFORE_CLOSING: Duration = Duration::from_millis(10);
+
+struct Open {
     stream: AudioStream,
+    delay: Delay,
+    rate: u32,
 }
 
 // SAFETY: AAudio's functions may be called from any thread; the callback's
 // own state is only touched by the callback.
-unsafe impl Send for Mixed {}
+unsafe impl Send for Open {}
+
+/// Asks a stream how far what is heard is behind what it has taken. Not
+/// something for its callback: before Android 14 asking there can crash
+/// when the sound moves to another device meanwhile.
+#[derive(Clone, Default)]
+pub struct Timing(Arc<Mutex<Option<Open>>>);
+
+impl Timing {
+    pub fn look(&self) {
+        let open = self.0.held();
+        let Some(Open { stream, delay, rate }) = open.as_ref() else { return };
+        if let Some(heard) = heard(stream, *rate) {
+            delay.set((stream.frames_written().max(0) as u64).saturating_sub(heard));
+        }
+    }
+}
+
+/// A stream that takes audio from the drain as it needs it.
+pub struct Mixed {
+    open: Timing,
+    way: &'static str,
+}
 
 impl Mixed {
     pub fn open(
@@ -91,8 +127,15 @@ impl Mixed {
             .format(AudioFormat::PCM_Float)
             .performance_mode(AudioPerformanceMode::PowerSaving);
         if let Some(frames) = period {
-            builder = builder.frames_per_data_callback(frames as i32).buffer_capacity_in_frames(2 * frames as i32);
+            builder = builder.buffer_capacity_in_frames(2 * frames as i32);
+            // Up to Android 11 a stream told how much to ask for at a time
+            // could still be running when it was closed.
+            if api_level() > 30 {
+                builder = builder.frames_per_data_callback(frames as i32);
+            }
         }
+        let delay = drain.held().delay();
+        delay.set(0);
         let (for_data, for_errors) = (drain.clone(), drain);
         let mut late = 0;
         let stream = builder
@@ -101,12 +144,7 @@ impl Mixed {
                 // format and the channels asked for, checked below.
                 let out = unsafe { std::slice::from_raw_parts_mut(data.cast::<f32>(), frames.max(0) as usize * CHANNELS) };
                 match for_data.try_lock() {
-                    Ok(mut drain) => {
-                        if let Some(heard) = heard(stream, rate) {
-                            drain.set_latency_frames((stream.frames_written().max(0) as u64).saturating_sub(heard));
-                        }
-                        drain.fill(out);
-                    }
+                    Ok(mut drain) => drain.fill(out),
                     Err(_) => out.fill(0.0),
                 }
                 // Audio that came late asks for more of a buffer.
@@ -125,17 +163,25 @@ impl Mixed {
             return Err("the stream is not in stereo float".into());
         }
         stream.request_start().map_err(|e| e.to_string())?;
-        Ok(Self { stream })
+        let way = way(&stream);
+        Ok(Self { open: Timing(Arc::new(Mutex::new(Some(Open { stream, delay, rate })))), way })
     }
 
     pub fn way(&self) -> &'static str {
-        way(&self.stream)
+        self.way
+    }
+
+    pub fn timing(&self) -> Timing {
+        self.open.clone()
     }
 }
 
 impl Drop for Mixed {
     fn drop(&mut self) {
-        let _ = self.stream.request_stop();
+        if let Some(open) = self.open.0.held().take() {
+            let _ = open.stream.request_stop();
+            std::thread::sleep(BEFORE_CLOSING);
+        }
     }
 }
 
@@ -247,7 +293,6 @@ mod tests {
     use crate::offload::Offload;
     use crate::output;
     use std::sync::mpsc::channel;
-    use std::sync::Mutex;
 
     /// A buffer that is kept filled with a tone, and how much was fed.
     fn tone(secs: usize) -> (output::Feed, SharedDrain) {
@@ -264,20 +309,25 @@ mod tests {
         let (trouble, troubles) = channel();
         let stream = Mixed::open(None, 48_000, None, drain, trouble).expect("opens");
         println!(
-            "plays by way of: {}; bursts of {}, buffer {}",
+            "Android {}, plays by way of: {}; {:?}",
+            api_level(),
             stream.way(),
-            stream.stream.frames_per_burst(),
-            stream.stream.buffer_size_in_frames()
+            stream.open.0.held().as_ref().map(|o| (o.stream.frames_per_burst(), o.stream.buffer_size_in_frames()))
         );
         std::thread::sleep(Duration::from_secs(1));
         let (before, pulls) = (feed.taken_frames(), feed.stats().pulls);
         std::thread::sleep(Duration::from_secs(4));
+        stream.timing().look();
         let (moved, stats) = (feed.taken_frames() - before, feed.stats());
         println!("took {moved} frames in 4 s, {} times; {stats:?}", stats.pulls - pulls);
         assert!((170_000..215_000).contains(&moved), "{moved}");
         assert!((1..48_000).contains(&stats.latency_frames), "{stats:?}");
         assert_eq!(stats.underrun_frames, 0);
         assert!(troubles.try_recv().is_err());
+        // Whoever still has it finds nothing to ask, and nothing breaks.
+        let timing = stream.timing();
+        drop(stream);
+        timing.look();
     }
 
     #[test]

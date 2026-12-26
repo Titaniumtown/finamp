@@ -394,18 +394,45 @@ fn the_silence_it_goes_ahead_in_is_as_long_as_it_was() {
         player.set_power(AWAY);
         until("far ahead", || room.ahead.load(Ordering::Acquire));
         std::thread::sleep(Duration::from_millis(700));
-        player.pause();
+        // Brings it back, and playback goes on.
+        player.set_volume(1.0);
         until("back", || !room.ahead.load(Ordering::Acquire));
         let heard = room.heard.lock().unwrap();
         lengths.push(longest_silence(&heard[from..]));
         from = heard.len();
         drop(heard);
-        room.stopped.lock().unwrap().take();
-        player.resume();
     }
     println!("{lengths:?}");
     assert!((lengths[0] - 0.25).abs() < 0.06, "{lengths:?}");
     assert!((lengths[1] - 0.25).abs() < 0.03, "how long it takes is known by now: {lengths:?}");
+}
+
+#[test]
+fn after_a_pause_it_goes_on_far_ahead_at_once_and_from_the_same_place() {
+    let (player, room) = setup();
+    *room.begins_after.lock().unwrap() = Duration::from_millis(90);
+    player.set_queue(vec![track(1, 60, 1.0)], 0, 0);
+    player.set_power(AWAY);
+    until("far ahead", || room.ahead.load(Ordering::Acquire));
+    std::thread::sleep(Duration::from_millis(500));
+    // Both a short pause, and one the output is let go of in.
+    for pause in [50, 600] {
+        player.pause();
+        until("silence", || !room.ahead.load(Ordering::Acquire));
+        std::thread::sleep(Duration::from_millis(pause));
+        let paused_at = player.position().expect("plays").frame;
+        let asked = Instant::now();
+        player.resume();
+        until("far ahead again", || room.ahead.load(Ordering::Acquire));
+        assert!(asked.elapsed() < Duration::from_millis(150), "took {:?}", asked.elapsed());
+        std::thread::sleep(Duration::from_millis(600));
+        let moved = player.position().expect("plays").frame - paused_at;
+        assert!((14_000..30_000).contains(&moved), "moved on by {moved}");
+    }
+    player.pause();
+    until("silence", || !room.ahead.load(Ordering::Acquire));
+    check_whole(&frames(&room.heard.lock().unwrap()));
+    assert_eq!(player.stats().output.underrun_frames, 0);
 }
 
 /// A second of music and a second of silence, over and over.

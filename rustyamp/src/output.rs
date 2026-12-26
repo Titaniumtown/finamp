@@ -385,6 +385,17 @@ impl Shared {
     }
 }
 
+/// See [`Drain::set_latency_frames`].
+#[cfg(target_os = "android")]
+pub(crate) struct Delay(Arc<Shared>);
+
+#[cfg(target_os = "android")]
+impl Delay {
+    pub(crate) fn set(&self, frames: u64) {
+        self.0.latency_frames.store(frames, Ordering::Relaxed);
+    }
+}
+
 /// Counters kept by the output side.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OutputStats {
@@ -397,6 +408,13 @@ impl Drain {
     /// Tells the engine how long audio takes from here to the listener.
     pub fn set_latency_frames(&self, frames: u64) {
         self.shared.latency_frames.store(frames, Ordering::Relaxed);
+    }
+
+    /// For telling the delay without holding the drain, which the output
+    /// may want at that moment.
+    #[cfg(target_os = "android")]
+    pub(crate) fn delay(&self) -> Delay {
+        Delay(self.shared.clone())
     }
 
     /// Wakes the engine thread, for news it should not wait to hear.

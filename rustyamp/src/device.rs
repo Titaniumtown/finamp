@@ -101,6 +101,8 @@ pub struct DeviceControl {
     changed: Arc<AtomicBool>,
     now: Arc<Mutex<Option<OutputInfo>>>,
     way: Arc<Mutex<&'static str>>,
+    #[cfg(target_os = "android")]
+    timing: Arc<Mutex<crate::aaudio::Timing>>,
 }
 
 impl DeviceControl {
@@ -177,6 +179,8 @@ impl DeviceOutput {
             changed: Arc::new(AtomicBool::new(false)),
             now: Arc::default(),
             way: Arc::default(),
+            #[cfg(target_os = "android")]
+            timing: Arc::default(),
         };
         let for_thread = control.clone();
         let thread = thread::Builder::new()
@@ -299,6 +303,8 @@ impl Output for DeviceOutput {
     }
 
     fn poll(&mut self) -> Option<OutputChange> {
+        #[cfg(target_os = "android")]
+        self.control.timing.held().look();
         let mut broken = None;
         let mut moved = false;
         while let Ok((kind, message)) = self.trouble.try_recv() {
@@ -659,6 +665,7 @@ fn device_thread(inbox: Receiver<Request>, trouble: Sender<(ErrorKind, String)>,
                         );
                         if let Ok(opened) = opened {
                             control.plays(opened.way());
+                            *control.timing.held() = opened.timing();
                             return Ok(Playing::Android(opened));
                         }
                     }

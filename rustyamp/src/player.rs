@@ -782,6 +782,8 @@ struct Engine {
     to_shorten: bool,
     /// When it came into sight.
     sight_since: Instant,
+    /// Playback goes on after a pause that the output was let go of in.
+    resume_ahead: bool,
     /// The output has audio handed over seconds ahead.
     far_ahead: bool,
     /// Since when it could be.
@@ -937,6 +939,7 @@ impl Engine {
             power: PowerUse::default(),
             to_shorten: false,
             sight_since: Instant::now(),
+            resume_ahead: false,
             far_ahead: false,
             calm_since: None,
             ahead_ready: None,
@@ -1389,6 +1392,7 @@ impl Engine {
                 self.paused = matches!(command, Command::Pause);
                 self.status.paused.store(self.paused, Ordering::Release);
                 self.feed.set_paused(self.paused);
+                self.resume_ahead = !self.paused && self.resting;
             }
             // The engine renders ahead of what is heard, by up to the length
             // of the output buffer, and may already be in the next track or
@@ -2119,6 +2123,22 @@ impl Engine {
         }
     }
 
+    /// Out of a pause and out of sight, hands audio over far ahead from the
+    /// start: there is nothing playing that the change could interrupt, and
+    /// none has to be made in the music later. Returns whether it did.
+    fn resume_far_ahead(&mut self) -> bool {
+        let wanted = self.power.far_ahead && !self.power.in_sight && !self.idle && !self.starting && self.fade.0 >= 1.0;
+        if !wanted || self.ahead_ready == Some(false) || !self.output.ready_far_ahead() {
+            return false;
+        }
+        if let Ok(mut drain) = self.drain.lock() {
+            drain.start_from_silence();
+        }
+        self.has_started_anew();
+        self.far_ahead = self.output.start_far_ahead(self.drain.clone()).is_ok();
+        self.far_ahead
+    }
+
     /// Takes back what was handed over ahead and has not been heard.
     /// [`Engine::rest`] starts the output again if there is anything to
     /// hear. Either way it is a while before it goes far ahead again.
@@ -2151,6 +2171,9 @@ impl Engine {
             if std::mem::take(&mut self.resting) {
                 // What there is to play through may have changed since.
                 let rate = self.output.look_again();
+                if std::mem::take(&mut self.resume_ahead) && rate == self.rate && self.resume_far_ahead() {
+                    return None;
+                }
                 let started = self.start_output(rate);
                 self.settle(started, rate);
             }
