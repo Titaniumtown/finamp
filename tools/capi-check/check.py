@@ -124,6 +124,28 @@ time.sleep(1.0)
 at = position(handle)
 say(at and at[0] == 1 and 60.0 < at[1] < 61.6, f"a seek is followed: {at}")
 
+# Leveling, the equalizer and the limiter, changed while a track plays.
+ok = (command(handle, op="leveling", mode="track", preamp_db=-2) == 0
+      and command(handle, op="leveling", mode="nonsense") == -1
+      and command(handle, op="equalizer", enabled=True, preamp_db=-3, gains=[3, 2, 1, 0, 0, 0, 0, 1, 2, 3]) == 0
+      and command(handle, op="equalizer", bands=[{"hz": 105, "gain_db": 4.5, "q": 0.7, "kind": "low_shelf"}, {"hz": 3000, "gain_db": -2}]) == 0
+      and command(handle, op="equalizer", gains=[1, 2, 3]) == -1
+      and command(handle, op="equalizer", bands=[{"hz": 0, "gain_db": 1}]) == -1
+      and command(handle, op="headroom", db=-3) == 0
+      and command(handle, op="headroom") == -1
+      and command(handle, op="leveling", mode="album", preamp_db=4, never_boost=True) == 0
+      and command(handle, op="limiter", on=False) == 0
+      and command(handle, op="limiter") == -1)
+time.sleep(0.5)
+a_ = position(handle)
+time.sleep(1.0)
+b_ = position(handle)
+say(ok and a_ and b_ and 0.8 < b_[1] - a_[1] < 1.2, f"leveling, an equalizer and the limiter are taken while playing, and bad ones refused: {a_} {b_}")
+command(handle, op="equalizer", enabled=False)
+command(handle, op="limiter", on=True)
+command(handle, op="leveling", mode="off")
+command(handle, op="headroom", db=0)
+
 # Faster and slower: the position stays that of the track.
 command(handle, op="seek", position_ms=20_000)
 time.sleep(0.5)

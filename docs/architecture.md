@@ -309,8 +309,7 @@ last bit; the loudness of the whole is not measured, and a level that a
 ramp reaches only further than a minute from its end of the track is put
 at that minute. The shared library asks for it for the track that plays
 next, once what plays no longer wants the link, and analyses the whole
-in its place when that has come. Tracks under two and a half minutes,
-and qualities made on request, are analysed only once whole.
+in its place when that has come.
 
 `net/jellyfin.rs` builds the qualities for a Jellyfin server: the file
 itself (`/Items/{id}/File`) and Opus at 192, 128, 96 and 64 kbit/s

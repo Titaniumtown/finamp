@@ -37,6 +37,16 @@
 //! again; without `bytes` it is lifted. Spent, tracks come at no more
 //! than 96 kbit/s there and nothing is fetched ahead; the event
 //! `budget_spent` says when), `{"op": "pause"}`, `{"op": "resume"}`,
+//! `{"op": "leveling", "mode": "off"|"track"|"album", "target_lufs":
+//! -18, "preamp_db": 0, "prevent_clipping": true, "never_boost": false}` (an item may say
+//! what is known of its loudness: `"level": {"gain_db": -3.1}` for a
+//! gain to use as it is, or `{"track_gain_db", "album_gain_db",
+//! "track_peak", "album_peak"}` as ReplayGain has them; heard at once),
+//! `{"op": "equalizer", "enabled": true, "preamp_db": -3, "gains": [ten,
+//! from 31 Hz to 16 kHz]}` and/or `"bands": [{"hz": 105, "gain_db": 4.5,
+//! "q": 0.7, "kind": "peak"|"low_shelf"|"high_shelf"}]`,
+//! `{"op": "headroom", "db": -3}` (everything down by that, ahead of the
+//! equalizer), `{"op": "limiter", "on": true}`,
 //! `{"op": "speed", "speed": 1.25}` (0.5 to 2, at the track's own pitch;
 //! positions stay those of the track; no fades while it is not 1),
 //! `{"op": "seek", "position_ms":
@@ -90,7 +100,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use rustyamp::analyzer::{AnalysisJob, Analyzer, AnalyzerEvent, Urgency};
+use rustyamp::dsp::{Band, BandKind, EqSettings, GRAPHIC_FREQS, GRAPHIC_Q};
 use rustyamp::fades::{FadeMode, FadeSettings};
+use rustyamp::leveling::{LevelFacts, LevelMode, Leveling};
 use rustyamp::speed::{Place, SpeedControl, Speeded};
 use rustyamp::net::jellyfin::{Jellyfin, JellyfinTrack, LADDER};
 use rustyamp::net::stream::{Delivery, Stocked, StreamEvent, StreamOptions, StreamSpec, StreamTrack, Variant, Why};
@@ -489,6 +501,24 @@ impl Handle {
     }
 
     fn item(&mut self, item: &Value) -> Result<QueueItem, String> {
+        let mut made = self.item_unleveled(item)?;
+        // What the caller knows of its loudness, for leveling.
+        let level = &item["level"];
+        if level.is_object() {
+            let number = |name: &str| level[name].as_f64().map(|v| v as f32);
+            made.level = LevelFacts {
+                fixed_gain_db: number("gain_db"),
+                track_gain_db: number("track_gain_db"),
+                album_gain_db: number("album_gain_db"),
+                track_peak: number("track_peak"),
+                album_peak: number("album_peak"),
+                ..made.level
+            };
+        }
+        Ok(made)
+    }
+
+    fn item_unleveled(&mut self, item: &Value) -> Result<QueueItem, String> {
         let id = item["id"].as_u64().ok_or("an item without an id")?;
         if let Some(path) = item["path"].as_str() {
             let item = QueueItem::file(id, path);
@@ -676,6 +706,66 @@ impl Handle {
                 self.fades = fades;
                 self.apply_fades();
             }
+            "leveling" => {
+                let mut leveling = Leveling::default();
+                leveling.mode = match command["mode"].as_str() {
+                    Some("off") | None => LevelMode::Off,
+                    Some("track") => LevelMode::Track,
+                    Some("album") => LevelMode::Album,
+                    Some(other) => return Err(format!("no leveling mode called {other}")),
+                };
+                if let Some(lufs) = command["target_lufs"].as_f64() {
+                    leveling.target_lufs = lufs as f32;
+                }
+                if let Some(db) = command["preamp_db"].as_f64() {
+                    leveling.preamp_db = db as f32;
+                }
+                if let Some(prevent) = command["prevent_clipping"].as_bool() {
+                    leveling.prevent_clipping = prevent;
+                }
+                if let Some(never) = command["never_boost"].as_bool() {
+                    leveling.never_boost = never;
+                }
+                self.player.set_leveling(leveling);
+            }
+            "equalizer" => {
+                let number = |value: &Value, what: &str| value.as_f64().map(|v| v as f32).ok_or(format!("a band without {what}"));
+                let mut bands = Vec::new();
+                if let Some(gains) = command["gains"].as_array() {
+                    // Ten gains, one for each octave from 31 Hz to 16 kHz.
+                    if gains.len() != GRAPHIC_FREQS.len() {
+                        return Err(format!("{} gains for {} bands", gains.len(), GRAPHIC_FREQS.len()));
+                    }
+                    for (freq, gain) in GRAPHIC_FREQS.iter().zip(gains) {
+                        bands.push(Band { kind: BandKind::Peak, freq: *freq, gain_db: number(gain, "a gain")?, q: GRAPHIC_Q });
+                    }
+                }
+                for band in command["bands"].as_array().into_iter().flatten() {
+                    let kind = match band["kind"].as_str() {
+                        Some("peak") | None => BandKind::Peak,
+                        Some("low_shelf") => BandKind::LowShelf,
+                        Some("high_shelf") => BandKind::HighShelf,
+                        Some(other) => return Err(format!("no kind of band called {other}")),
+                    };
+                    let (freq, gain_db) = (number(&band["hz"], "a frequency")?, number(&band["gain_db"], "a gain")?);
+                    let q = band["q"].as_f64().map_or(if kind == BandKind::Peak { 1.41 } else { 0.71 }, |q| q as f32);
+                    if !(freq.is_finite() && freq > 0.0 && gain_db.is_finite() && q.is_finite() && q > 0.0) {
+                        return Err(format!("a band at {freq} Hz of {gain_db} dB and Q {q}"));
+                    }
+                    bands.push(Band { kind, freq, gain_db: gain_db.clamp(-30.0, 30.0), q });
+                }
+                if bands.len() > 64 {
+                    return Err(format!("{} bands: 64 at most", bands.len()));
+                }
+                let preamp_db = (command["preamp_db"].as_f64().unwrap_or(0.0) as f32).clamp(-30.0, 30.0);
+                // With every band at nothing it is out of the path, its
+                // preamp too, as in the reference player.
+                let flat = bands.iter().all(|band| band.gain_db == 0.0);
+                let enabled = command["enabled"].as_bool().unwrap_or(true) && !flat;
+                self.player.set_equalizer(EqSettings { enabled, preamp_db, bands });
+            }
+            "headroom" => self.player.set_headroom(command["db"].as_f64().ok_or("headroom: how many dB?")? as f32),
+            "limiter" => self.player.set_limiter(command["on"].as_bool().ok_or("limiter: on or off?")?),
             "speed" => {
                 let speed = command["speed"].as_f64().ok_or("no speed")?;
                 if !(speed.is_finite() && speed > 0.0) {

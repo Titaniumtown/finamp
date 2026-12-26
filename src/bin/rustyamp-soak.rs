@@ -249,6 +249,7 @@ impl Soak {
                     target_lufs: self.random.between(-23.0, -9.0),
                     preamp_db: self.random.between(-3.0, 6.0),
                     prevent_clipping: self.random.below(2) == 0,
+                    never_boost: false,
                 });
             }
             80..=85 => {

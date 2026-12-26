@@ -325,6 +325,85 @@ fn leveling_turns_a_track_by_its_gain_and_leaves_others_alone() {
     assert_eq!(audio[(DELAY + 100) * 2 + 1], 8000.0 / 32768.0 * gain);
 }
 
+/// The right channel holds one value: what it comes out as shows the
+/// gain it was played at.
+fn right_gains(audio: &[f32], mark: f32) -> Vec<f32> {
+    audio.chunks_exact(CHANNELS).map(|frame| frame[1] / (mark / 32768.0)).collect()
+}
+
+#[test]
+fn leveling_changed_while_a_track_plays_is_heard_without_a_step() {
+    use rustyamp::leveling::{LevelFacts, LevelMode, Leveling};
+    let (player, out) = player();
+    let quiet = item(1, wav(400_000, 0, 8000)).with_level(LevelFacts { fixed_gain_db: Some(-6.0), ..Default::default() });
+    player.set_queue(vec![quiet], 0, 0);
+    let before = right_gains(&pull(&out, 20_000), 8000.0);
+    assert!(before.iter().all(|g| *g == 1.0), "without leveling the track plays as it is");
+    player.set_leveling(Leveling { mode: LevelMode::Track, ..Default::default() });
+    // What was already rendered for the output comes first.
+    let after = right_gains(&pull(&out, 150_000), 8000.0);
+    let gain = 10f32.powf(-6.0 / 20.0);
+    assert!((after[after.len() - 1] - gain).abs() < 1e-6, "the track is turned down: {}", after[after.len() - 1]);
+    let largest = after.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+    assert!(largest < 0.01, "the gain glides: a step of {largest}");
+    assert!(after.windows(2).all(|w| w[1] <= w[0] + 1e-6), "and only goes one way");
+    player.set_leveling(Leveling::default());
+    let back = right_gains(&pull(&out, 150_000), 8000.0);
+    assert_eq!(back[back.len() - 1], 1.0, "and off again, the track is exactly as it is");
+}
+
+#[test]
+fn the_equalizer_and_the_limiter_can_be_changed_while_playing() {
+    use rustyamp::dsp::EqSettings;
+    use rustyamp::leveling::{LevelFacts, LevelMode, Leveling};
+    let (output, out) = ManualOutput::new(RATE);
+    let options = PlayerOptions { leveling: Leveling { mode: LevelMode::Track, ..Default::default() }, ..Default::default() };
+    let player = Player::new(Box::new(output), options).expect("starts");
+    // Turned up until it is well past full scale.
+    let loud = item(1, wav(1_300_000, 0, 30_000)).with_level(LevelFacts { fixed_gain_db: Some(6.0), ..Default::default() });
+    player.set_queue(vec![loud], 0, 0);
+    let limited = pull(&out, 60_000);
+    assert!(limited.iter().all(|s| s.abs() <= 1.0), "the limiter holds it under full scale");
+    player.set_limiter(false);
+    let free = pull(&out, 150_000);
+    let gain = 10f32.powf(6.0 / 20.0);
+    let last = free.len() / CHANNELS - 1;
+    assert!((free[last * CHANNELS + 1] - 30_000.0 / 32768.0 * gain).abs() < 1e-4, "without it the audio goes past full scale");
+    // Nothing moved in time: the frame count in the left channel is
+    // where it would have been.
+    let frame = (60_000 + last) as u32;
+    assert!((free[last * CHANNELS] - left(frame) * gain).abs() < 1e-4, "frame {frame}: {}", free[last * CHANNELS]);
+    player.set_limiter(true);
+    let held = pull(&out, 150_000);
+    assert!(held[held.len() - 1] <= 1.0, "on again, it holds the track");
+    // Back under full scale, where the limiter has nothing to do.
+    player.set_leveling(Leveling::default());
+    pull(&out, 150_000);
+    let gain = 1.0;
+    // A preamp and no bands: everything comes out at a quarter.
+    player.set_equalizer(EqSettings { enabled: true, preamp_db: -12.0, bands: Vec::new() });
+    let turned = pull(&out, 150_000);
+    let last = turned.len() / CHANNELS - 1;
+    let preamp = 10f32.powf(-12.0 / 20.0);
+    let frame = (60_000 + 450_000 + last) as u32;
+    assert!((turned[last * CHANNELS] - left(frame) * gain * preamp).abs() < 1e-4, "frame {frame}: {}", turned[last * CHANNELS]);
+    let steps = turned.chunks_exact(CHANNELS).map(|f| f[1]).collect::<Vec<_>>();
+    let largest = steps.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+    assert!(largest < 0.02, "the equalizer comes in without a step: {largest}");
+    player.set_equalizer(EqSettings::default());
+    pull(&out, 150_000);
+    // Headroom: everything down by so much.
+    player.set_headroom(-6.0);
+    let lower = pull(&out, 150_000);
+    let last = lower.len() / CHANNELS - 1;
+    let headroom = 10f32.powf(-6.0 / 20.0);
+    assert!((lower[last * CHANNELS + 1] - 30_000.0 / 32768.0 * headroom).abs() < 1e-5, "{}", lower[last * CHANNELS + 1]);
+    player.set_headroom(0.0);
+    let plain = pull(&out, 150_000);
+    let last = plain.len() / CHANNELS - 1;
+    assert_eq!(plain[last * CHANNELS], left((60_000 + 900_000 + last) as u32), "off again, the track is exactly as it is");
+}
+
 fn analysed(mut item: QueueItem, frames: u64, album: &str, track: u32) -> QueueItem {
     use rustyamp::analysis::TrackProfile;
     use rustyamp::cache::TrackAnalysis;

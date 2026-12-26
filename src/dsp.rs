@@ -144,9 +144,20 @@ impl Biquad {
     }
 }
 
-/// The ten ISO octave centres used by the graphic equalizer.
-pub const GRAPHIC_FREQS: [f32; 10] =
-    [31.25, 62.5, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0];
+/// The ten centres of the graphic equalizer: the octaves from 31.25 Hz,
+/// in whole hertz, which is how the reference player hands them to its
+/// filters. Each is a peaking band with a Q of [`GRAPHIC_Q`].
+pub const GRAPHIC_FREQS: [f32; 10] = [31.0, 63.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0];
+pub const GRAPHIC_Q: f32 = 1.41;
+
+/// What an equalizer is set to.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EqSettings {
+    pub enabled: bool,
+    /// Applied ahead of the bands, in dB: room for what they turn up.
+    pub preamp_db: f32,
+    pub bands: Vec<Band>,
+}
 
 /// Parametric equalizer: any number of bands plus a preamp.
 pub struct Equalizer {
@@ -154,12 +165,20 @@ pub struct Equalizer {
     bands: Vec<Band>,
     filters: Vec<Biquad>,
     preamp: f32,
+    /// Whether it is to act. Turning it on or off glides: see `mix`.
     pub enabled: bool,
+    /// How much of what comes out is the equalized audio: 0 while off,
+    /// 1 while on, and on its way for a moment after a change, so that
+    /// turning it on or off does not click.
+    mix: f32,
 }
+
+/// The frames a change between on and off takes.
+const EQ_GLIDE_FRAMES: f32 = 1024.0;
 
 impl Equalizer {
     pub fn new(rate: u32) -> Self {
-        Self { rate, bands: Vec::new(), filters: Vec::new(), preamp: 1.0, enabled: false }
+        Self { rate, bands: Vec::new(), filters: Vec::new(), preamp: 1.0, enabled: false, mix: 0.0 }
     }
 
     /// Replaces all bands. Filter state is kept where the band count allows,
@@ -177,9 +196,16 @@ impl Equalizer {
         let bands: Vec<Band> = GRAPHIC_FREQS
             .iter()
             .zip(gains_db)
-            .map(|(f, g)| Band { kind: BandKind::Peak, freq: *f, gain_db: *g, q: 1.41 })
+            .map(|(f, g)| Band { kind: BandKind::Peak, freq: *f, gain_db: *g, q: GRAPHIC_Q })
             .collect();
         self.set_bands(&bands);
+    }
+
+    /// Takes everything from `settings`.
+    pub fn apply(&mut self, settings: &EqSettings) {
+        self.set_bands(&settings.bands);
+        self.set_preamp_db(settings.preamp_db);
+        self.enabled = settings.enabled;
     }
 
     pub fn set_preamp_db(&mut self, db: f32) {
@@ -190,17 +216,41 @@ impl Equalizer {
         &self.bands
     }
 
+    /// Whether the audio passes through untouched.
+    pub fn is_idle(&self) -> bool {
+        !self.enabled && self.mix == 0.0
+    }
+
     pub fn process(&mut self, buf: &mut [f32]) {
-        if !self.enabled {
+        let goal = if self.enabled { 1.0 } else { 0.0 };
+        if goal == 0.0 && self.mix == 0.0 {
             return;
         }
+        let step = (goal - self.mix).signum() / EQ_GLIDE_FRAMES;
         for frame in buf.chunks_exact_mut(CHANNELS) {
+            if self.mix != goal {
+                self.mix = (self.mix + step).clamp(0.0, 1.0);
+            }
             for (ch, s) in frame.iter_mut().enumerate() {
                 let mut x = *s * self.preamp;
                 for f in self.filters.iter_mut() {
                     x = f.tick(ch, x);
                 }
-                *s = x;
+                *s = if self.mix == 1.0 { x } else { *s + self.mix * (x - *s) };
+            }
+        }
+        // What is left ringing in a filter after the audio has gone
+        // quiet gets too small to be worked with quickly: dropped.
+        for f in self.filters.iter_mut() {
+            for z in f.z1.iter_mut().chain(f.z2.iter_mut()) {
+                if z.abs() < 1e-20 {
+                    *z = 0.0;
+                }
+            }
+        }
+        if self.mix == 0.0 {
+            for f in self.filters.iter_mut() {
+                (f.z1, f.z2) = ([0.0; CHANNELS], [0.0; CHANNELS]);
             }
         }
     }
@@ -223,6 +273,10 @@ pub struct Limiter {
     /// Lowest gain applied since the last call to [`Limiter::take_reduction_db`].
     min_gain: f32,
     passing: bool,
+    /// Whether anything is held down at all. Off, audio is only delayed
+    /// by the look-ahead, so that turning limiting on and off while
+    /// playing moves nothing in time.
+    limiting: bool,
     /// Room for one look-ahead of samples, for the quick path.
     spare: Vec<f32>,
     /// The largest sample among those still on their way out, and for how
@@ -246,6 +300,7 @@ impl Limiter {
             release: 1.0 - (-1.0 / (rate as f32 * 0.15)).exp(),
             min_gain: 1.0,
             passing: false,
+            limiting: true,
             spare: vec![0.0; lookahead.max(1) * CHANNELS],
             held: 0.0,
             hold: 0,
@@ -261,6 +316,22 @@ impl Limiter {
     /// look-ahead). For when a single track plays with nothing added to it.
     pub fn set_passing(&mut self, passing: bool) {
         self.passing = passing;
+    }
+
+    /// Whether what goes over the ceiling is held down. Off, it is left
+    /// as it is, for whatever plays it to clip.
+    pub fn set_limiting(&mut self, limiting: bool) {
+        self.limiting = limiting;
+    }
+
+    fn ceiling_now(&self) -> f32 {
+        if !self.limiting {
+            f32::INFINITY
+        } else if self.passing {
+            1.0
+        } else {
+            self.ceiling
+        }
     }
 
     /// Latency added by the limiter, in frames.
@@ -292,7 +363,7 @@ impl Limiter {
     /// one look-ahead later. That is almost every block of ordinary
     /// playback, and finding it out takes one pass for the largest sample.
     fn nothing_to_do(&self, buf: &[f32]) -> bool {
-        let ceiling = if self.passing { 1.0 } else { self.ceiling };
+        let ceiling = self.ceiling_now();
         self.gain == 1.0
             && buf.len() % CHANNELS == 0
             && buf.len() >= self.delay.len()
@@ -320,7 +391,7 @@ impl Limiter {
     fn process_each(&mut self, buf: &mut [f32]) {
         for frame in buf.chunks_exact_mut(CHANNELS) {
             let peak = frame.iter().fold(0.0f32, |m, s| m.max(s.abs()));
-            let ceiling = if self.passing { 1.0 } else { self.ceiling };
+            let ceiling = self.ceiling_now();
             // The gain goes by the largest sample that has come in and not
             // yet gone out, not by the one coming in now: a peak must be
             // held down until it has left, however brief it was.
@@ -364,6 +435,30 @@ impl Limiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_equalizer_glides_on_and_off_and_is_exact_when_off() {
+        let input = sine(440.0, 48_000, 0.5, 0.5);
+        let mut eq = Equalizer::new(48_000);
+        eq.set_bands(&[Band { kind: BandKind::Peak, freq: 440.0, gain_db: -12.0, q: 1.0 }]);
+        let mut audio = input.clone();
+        eq.process(&mut audio);
+        assert!(audio == input && eq.is_idle(), "off, nothing is touched");
+        eq.enabled = true;
+        let mut on = input.clone();
+        eq.process(&mut on);
+        let step = |a: &[f32]| a.chunks_exact(CHANNELS).map(|f| f[0]).collect::<Vec<_>>().windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+        // The sine itself moves by 0.029 a frame at most.
+        assert!(step(&on) < 0.035, "coming on: {}", step(&on));
+        let tail = &on[on.len() - 9600..];
+        let peak = tail.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!((peak - 0.5 * db_to_lin(-12.0)).abs() < 0.01, "the band is cut at its centre: {peak}");
+        eq.enabled = false;
+        let mut off = input.clone();
+        eq.process(&mut off);
+        assert!(step(&off) < 0.035, "going off: {}", step(&off));
+        assert!(off[off.len() - 4800..] == input[input.len() - 4800..] && eq.is_idle(), "and exact again once off");
+    }
 
     fn sine(freq: f32, rate: u32, secs: f32, amp: f32) -> Vec<f32> {
         let n = (rate as f32 * secs) as usize;

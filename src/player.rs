@@ -16,12 +16,12 @@ use std::time::{Duration, Instant};
 use crate::ahead::{AheadOptions, AheadProbe, DecodeAhead};
 use crate::cache::TrackAnalysis;
 use crate::decode::{ByteSource, FileSource, TrackDecoder};
-use crate::dsp::Limiter;
+use crate::dsp::{EqSettings, Equalizer, Limiter, SmoothGain};
 use crate::error::{Error, ErrorKind};
 use crate::fades::{plan_join, FadeSettings, JoinTrack};
 use crate::leveling::{LevelFacts, LevelMode, Leveling};
 use crate::output::{self, Feed, Output, OutputChange, OutputStats, SharedDrain};
-use crate::source::{PcmSource, Scaled};
+use crate::source::{Leveled, PcmSource};
 use crate::sweeter::policy::{is_consecutive_albums, TrackTag};
 use crate::sweeter::queue::{QueueEvent, QueueMixer};
 use crate::sweeter::Plan;
@@ -236,6 +236,9 @@ enum Command {
     Stop,
     SetFades(FadeSettings),
     SetLeveling(Leveling),
+    SetEqualizer(EqSettings),
+    SetLimiter(bool),
+    SetHeadroom(f32),
     SetAnalysis(u64, Arc<TrackAnalysis>),
     SetUpcoming(Vec<QueueItem>),
     Shutdown,
@@ -420,8 +423,27 @@ impl Player {
         f32::from_bits(self.status.volume.load(Ordering::Acquire))
     }
 
+    /// Takes effect on what is playing, without a click.
     pub fn set_leveling(&self, leveling: Leveling) {
         self.send(Command::SetLeveling(leveling));
+    }
+
+    /// The equalizer, which acts on everything that is played, after
+    /// the tracks have been mixed and before the limiter.
+    pub fn set_equalizer(&self, settings: EqSettings) {
+        self.send(Command::SetEqualizer(settings));
+    }
+
+    /// Turns everything down by `db` (0 or less), ahead of the
+    /// equalizer: room for loud tracks when nothing levels them.
+    pub fn set_headroom(&self, db: f32) {
+        self.send(Command::SetHeadroom(db));
+    }
+
+    /// Whether the limiter holds what would go past full scale. Off,
+    /// such audio is left for the output to clip.
+    pub fn set_limiter(&self, on: bool) {
+        self.send(Command::SetLimiter(on));
     }
 
     /// What has happened since the last look.
@@ -532,6 +554,16 @@ struct Engine {
     feed: Feed,
     mixer: QueueMixer,
     limiter: Limiter,
+    /// Whether the limiter holds anything down: see [`Player::set_limiter`].
+    limiting: bool,
+    equalizer: Equalizer,
+    /// See [`Player::set_headroom`].
+    headroom: SmoothGain,
+    /// What the equalizer is set to, to set it up again at another rate.
+    eq: EqSettings,
+    /// The gain each open track is played at, by its deck: changed
+    /// when the leveling is.
+    deck_gains: Vec<(u64, Arc<AtomicU32>)>,
     block: Vec<f32>,
     queue: Vec<QueueItem>,
     /// The queue is whole albums in order, which are played gapless and
@@ -605,6 +637,11 @@ impl Engine {
             feed,
             mixer: QueueMixer::new(rate),
             limiter,
+            limiting: true,
+            equalizer: Equalizer::new(rate),
+            headroom: SmoothGain::new(1.0),
+            eq: EqSettings::default(),
+            deck_gains: Vec::new(),
             block: vec![0.0; BLOCK_FRAMES * CHANNELS],
             queue: Vec::new(),
             queue_is_albums: false,
@@ -797,17 +834,19 @@ impl Engine {
 
     fn open(&mut self, index: usize) -> (Box<dyn PcmSource>, Lined) {
         let (open, rate) = (self.queue[index].open.clone(), self.rate);
-        let gain_db = self.gain_db(index);
-        let source = DecodeAhead::start(rate, self.options.ahead, move || {
-            let source = open(rate)?;
-            // At 0 dB the audio is left exactly as it is.
-            Ok(if gain_db == 0.0 { source } else { Box::new(Scaled::new(source, 10f32.powf(gain_db / 20.0))) })
-        });
+        // At 0 dB the audio is left exactly as it is.
+        let gain = Arc::new(AtomicU32::new(10f32.powf(self.gain_db(index) / 20.0).to_bits()));
+        let source = DecodeAhead::start(rate, self.options.ahead, move || open(rate));
         self.deck_serial += 1;
         let deck = self.deck_serial;
         self.decks.push(DeckNote { deck, index, id: self.queue[index].id, queue: self.generation });
+        // Those whose track has been let go are forgotten.
+        self.deck_gains.retain(|(_, gain)| Arc::strong_count(gain) > 1);
+        self.deck_gains.push((deck, gain.clone()));
         let lined = Lined { deck, index, probe: source.probe(), counted: 0 };
-        (Box::new(source), lined)
+        // Turned up or down on this side of what is decoded ahead, so
+        // that a change of leveling is heard at once.
+        (Box::new(Leveled::new(Box::new(source), gain, rate)), lined)
     }
 
     /// Drops what is buffered for the output, after a jump of any kind.
@@ -829,6 +868,7 @@ impl Engine {
         self.feed.set_pending(true);
         self.limiter = Limiter::new(self.rate);
         self.limiter.enabled = self.options.limiter;
+        self.limiter.set_limiting(self.limiting);
         self.lead = self.limiter.latency();
         self.tail = 0;
         self.starting = true;
@@ -1029,6 +1069,32 @@ impl Engine {
             Command::SetLeveling(leveling) => {
                 self.options.leveling = leveling;
                 self.options.fades.leveling = leveling.mode != LevelMode::Off;
+                // What is playing follows.
+                for at in 0..self.deck_gains.len() {
+                    let deck = self.deck_gains[at].0;
+                    let Some(note) = self.decks.iter().find(|d| d.deck == deck && d.queue == self.generation) else {
+                        continue;
+                    };
+                    if note.index < self.queue.len() {
+                        let gain = 10f32.powf(self.gain_db(note.index) / 20.0);
+                        self.deck_gains[at].1.store(gain.to_bits(), Ordering::Relaxed);
+                    }
+                }
+            }
+            Command::SetEqualizer(settings) => {
+                self.equalizer.apply(&settings);
+                self.eq = settings;
+            }
+            Command::SetHeadroom(db) => {
+                let db = if db.is_finite() { db.clamp(-60.0, 0.0) } else { 0.0 };
+                self.headroom.set(10f32.powf(db / 20.0), self.rate / 4);
+            }
+            Command::SetLimiter(on) => {
+                // The look-ahead stays in the path either way, so that
+                // nothing moves in time; it is left out altogether only
+                // by a player made without a limiter.
+                self.limiting = on;
+                self.limiter.set_limiting(on);
             }
             Command::SetFades(fades) => {
                 self.options.fades = FadeSettings { leveling: self.options.leveling.mode != LevelMode::Off, ..fades };
@@ -1279,7 +1345,7 @@ impl Engine {
             self.release_hold();
 
             let plain = self.mixer.is_plain(BLOCK_FRAMES as u64);
-            self.limiter.set_passing(plain);
+            self.limiter.set_passing(plain && self.equalizer.is_idle() && self.headroom.target() == 1.0);
             self.mark();
             // Rendering stops where one track hands over to the next, so
             // that the one after it is lined up before its transition is
@@ -1297,6 +1363,8 @@ impl Engine {
             if filled < BLOCK_FRAMES {
                 self.mixer.render(&mut self.block[filled * CHANNELS..]);
             }
+            self.headroom.process(&mut self.block);
+            self.equalizer.process(&mut self.block);
             self.limiter.process(&mut self.block);
             // A limiter just started gives silence for the length of its
             // look-ahead before the audio. That is not passed on: it
@@ -1328,6 +1396,8 @@ impl Engine {
         let old_rate = self.rate;
         self.output.stop();
         self.rate = rate;
+        self.equalizer = Equalizer::new(rate);
+        self.equalizer.apply(&self.eq);
         self.status.rate.store(u64::from(rate), Ordering::Release);
         let (feed, drain) =
             output::buffer(rate, self.options.output_buffer_secs, self.options.output_refill_secs, thread::current());

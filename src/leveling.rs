@@ -31,11 +31,22 @@ pub struct Leveling {
     /// Without it, a track turned up past full scale is caught by the
     /// limiter instead.
     pub prevent_clipping: bool,
+    /// Never turn a track up: a gain above 0 dB, preamp included, is 0.
+    /// With a preamp of a few dB this is how the reference player
+    /// levels: quiet tracks stay as they are, loud ones come down to
+    /// them, and nothing is pushed into the limiter.
+    pub never_boost: bool,
 }
 
 impl Default for Leveling {
     fn default() -> Self {
-        Self { mode: LevelMode::Off, target_lufs: REPLAYGAIN_LUFS, preamp_db: 0.0, prevent_clipping: true }
+        Self {
+            mode: LevelMode::Off,
+            target_lufs: REPLAYGAIN_LUFS,
+            preamp_db: 0.0,
+            prevent_clipping: true,
+            never_boost: false,
+        }
     }
 }
 
@@ -97,6 +108,9 @@ impl Leveling {
             // No further up than brings the peak to full scale.
             gain = gain.min(-20.0 * peak.log10());
         }
+        if self.never_boost {
+            gain = gain.min(0.0);
+        }
         (gain.clamp(-60.0, 30.0), source)
     }
 }
@@ -148,6 +162,17 @@ impl LoudnessMeter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn told_never_to_boost_a_quiet_track_stays_as_it_is() {
+        // As the reference player levels: the gain and a preamp of 4 dB, and never above nothing.
+        let leveling = Leveling { mode: LevelMode::Track, preamp_db: 4.0, never_boost: true, ..Default::default() };
+        let gain = |db: f32| leveling.gain_db(&LevelFacts { track_gain_db: Some(db), ..Default::default() }, false).0;
+        assert_eq!(gain(-9.0), -5.0);
+        assert_eq!(gain(-4.0), 0.0);
+        assert_eq!(gain(3.0), 0.0);
+        assert_eq!(leveling.gain_db(&LevelFacts::default(), false).0, 0.0);
+    }
 
     fn on(mode: LevelMode) -> Leveling {
         Leveling { mode, ..Default::default() }

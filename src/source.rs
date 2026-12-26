@@ -42,6 +42,77 @@ pub trait PcmSource: Send {
     }
 }
 
+/// A source turned up or down by an amount that can be changed while it
+/// plays: the change glides in over a quarter of a second, as in the
+/// reference player, so it does not click. At exactly 1 the audio is
+/// left as it is.
+pub struct Leveled {
+    inner: Box<dyn PcmSource>,
+    /// The gain to play at, as the bits of an `f32`.
+    target: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    now: f32,
+    /// Where it is going, and by how much a frame.
+    goal: f32,
+    step: f32,
+    glide_frames: f32,
+}
+
+impl Leveled {
+    /// `rate` is the rate `inner` gives its audio at.
+    pub fn new(inner: Box<dyn PcmSource>, target: std::sync::Arc<std::sync::atomic::AtomicU32>, rate: u32) -> Self {
+        let now = f32::from_bits(target.load(std::sync::atomic::Ordering::Relaxed));
+        Self { inner, target, now, goal: now, step: 0.0, glide_frames: (rate as f32 * 0.25).max(1.0) }
+    }
+}
+
+impl PcmSource for Leveled {
+    fn read(&mut self, out: &mut [f32]) -> usize {
+        let frames = self.inner.read(out);
+        let target = f32::from_bits(self.target.load(std::sync::atomic::Ordering::Relaxed));
+        let out = &mut out[..frames * CHANNELS];
+        if target != self.goal {
+            self.goal = target;
+            self.step = (target - self.now) / self.glide_frames;
+        }
+        if self.now == self.goal {
+            if self.now != 1.0 {
+                for sample in out {
+                    *sample *= self.now;
+                }
+            }
+            return frames;
+        }
+        for frame in out.chunks_exact_mut(CHANNELS) {
+            if self.now != self.goal {
+                self.now += self.step;
+                if (self.step > 0.0) == (self.now > self.goal) {
+                    self.now = self.goal;
+                }
+            }
+            for sample in frame {
+                *sample *= self.now;
+            }
+        }
+        frames
+    }
+
+    fn seek(&mut self, frame: u64) -> bool {
+        self.inner.seek(frame)
+    }
+
+    fn skip(&mut self, frames: u64) {
+        self.inner.skip(frames);
+    }
+
+    fn buffered(&self) -> Option<u64> {
+        self.inner.buffered()
+    }
+
+    fn trouble(&self) -> Trouble {
+        self.inner.trouble()
+    }
+}
+
 /// A source turned up or down by a fixed amount.
 pub struct Scaled {
     inner: Box<dyn PcmSource>,
