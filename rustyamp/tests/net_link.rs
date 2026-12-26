@@ -263,6 +263,8 @@ fn an_answer_is_remembered_and_put_right_behind_the_scenes() {
     version.store(3, Ordering::Release);
     thread::sleep(Duration::from_millis(5));
     get(&calls, Call { method: "POST".into(), url: server.url("/change"), ..Call::default() });
+    // What is asked in the same millisecond as a change is not remembered.
+    thread::sleep(Duration::from_millis(5));
     assert_eq!(ask(&calls, false), ("3".into(), false));
     // And it is remembered from one start of the application to the next,
     // once it is written down.
