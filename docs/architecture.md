@@ -295,7 +295,13 @@ less than the file itself: those are fetched as the file when the limit,
 the network and its budget allow, one at a time, so that the next time
 they are the real thing.
 `StreamTrack::analysis` gives the analyzer the track from the cache
-only. `StreamTrack::ends_analysis` is for a track that is still coming
+only. `StreamTrack::ahead_analysis` is what the shared library asks for
+the track that plays next, and picks the way: the two ends of a long
+file (below); all of a short file, or of a quality the server makes on
+request, through the one fetch that also plays it (`Shared::made_feed`
+shares what the server makes from the start of a track between whoever
+analyses and whoever plays, whichever comes first), so that it is
+fetched once and a join into it can be planned under a limit too. `StreamTrack::ends_analysis` is for a track that is still coming
 in: the analysis keeps only a track's first and last minute, so those
 two are read (and fetched, if they are not here) and analysed in place
 of the whole. What the joins are planned from comes out the same to the

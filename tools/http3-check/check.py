@@ -197,6 +197,8 @@ class Relay:
 
 
 work = tempfile.mkdtemp(prefix="rustyamp-http3-")
+import atexit, shutil
+atexit.register(shutil.rmtree, work, True)
 os.mkdir(f"{work}/files")
 for i, file in enumerate(files):
     shutil.copy(file, f"{work}/files/{i}.flac")

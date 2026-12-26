@@ -185,6 +185,11 @@ struct Shared {
     files: Mutex<Vec<Weak<Feed>>>,
     /// Kept by a prefetch until the track is opened.
     warm: Mutex<Option<Arc<Feed>>>,
+    /// The same for a quality made on request, from its start: which
+    /// one, and what the server is sending of it.
+    warm_made: Mutex<Option<(usize, Arc<Feed>)>>,
+    /// The one being sent now, whoever asked for it: it is shared.
+    made: Mutex<Option<(usize, std::sync::Weak<Feed>)>>,
     counts: Counts,
 }
 
@@ -267,6 +272,32 @@ impl Shared {
     }
 }
 
+impl Shared {
+    /// What the server makes of `variant` from the start of the track:
+    /// the one already being sent, if there is one, or asked for now.
+    /// `hold`: it is kept going for whoever plays the track later.
+    fn made_feed(&self, variant: usize, hold: bool) -> Result<Arc<Feed>, Error> {
+        let v = &self.spec.variants[variant];
+        let (Delivery::Made(make), Some(key)) = (&v.delivery, v.cache_key.as_deref()) else {
+            return Err(Error::new(ErrorKind::Other, "not made on request, or not kept"));
+        };
+        let mut made = self.made.lock().unwrap_or_else(|p| p.into_inner());
+        let going = made.as_ref().filter(|(of, _)| *of == variant).and_then(|(_, feed)| feed.upgrade());
+        let feed = match going.filter(|feed| !feed.failed()) {
+            Some(feed) => feed,
+            None => {
+                let feed = Arc::new(Feed::timed(&self.net, &self.cache, key, true, make(0.0))?);
+                *made = Some((variant, Arc::downgrade(&feed)));
+                feed
+            }
+        };
+        if hold {
+            *self.warm_made.lock().unwrap_or_else(|p| p.into_inner()) = Some((variant, feed.clone()));
+        }
+        Ok(feed)
+    }
+}
+
 /// Says what the stream does, when `RUSTYAMP_STREAM_TRACE` is set.
 fn trace(what: impl FnOnce() -> String) {
     static ON: std::sync::OnceLock<(bool, Instant)> = std::sync::OnceLock::new();
@@ -300,6 +331,8 @@ impl StreamTrack {
             options,
             files,
             warm: Mutex::new(None),
+            warm_made: Mutex::new(None),
+            made: Mutex::new(None),
             counts: Counts::default(),
         };
         Self { shared: Arc::new(shared) }
@@ -437,6 +470,54 @@ impl StreamTrack {
         });
         let open: Opener = Arc::new(|_| Err(Error::new(ErrorKind::Other, "only its ends are analysed")));
         Some(crate::analyzer::AnalysisJob { id, open, key, ends: Some(ends) })
+    }
+
+    /// The track for [`crate::analyzer::Analyzer`] before it is wanted
+    /// for playing, as `id`, by whichever way suits what it would be
+    /// played in now. A long file: its two ends
+    /// ([`StreamTrack::ends_analysis`]). A short file, or a quality the
+    /// server makes on request: all of it, fetched now by the fetch
+    /// that will also play it, so nothing is fetched twice and the
+    /// track starts from what is already here. Ask when
+    /// [`StreamTrack::link_is_free`]. `None` when there is no need (it
+    /// is in the cache) or the network's budget is spent.
+    pub fn ahead_analysis(&self, id: u64) -> Option<crate::analyzer::AnalysisJob> {
+        let shared = self.shared.clone();
+        if shared.net.over_budget() || (0..shared.spec.variants.len()).any(|i| shared.allowed(i) && shared.cached(i)) {
+            return None;
+        }
+        let &variant = shared.order(shared.speed(), &HashSet::new(), None).first()?;
+        let v = &shared.spec.variants[variant];
+        let key = v.cache_key.clone();
+        let open: Opener = match &v.delivery {
+            Delivery::File(_) => {
+                if let Some(job) = self.ends_analysis(id) {
+                    return Some(job);
+                }
+                Arc::new(move |rate| {
+                    let v = &shared.spec.variants[variant];
+                    let Delivery::File(request) = &v.delivery else {
+                        return Err(Error::new(ErrorKind::Other, "not a file"));
+                    };
+                    let feed = shared.file_feed(variant, request)?;
+                    shared.warm.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(|| feed.clone());
+                    let source = FileSource::new(TrackDecoder::open(Box::new(feed.reader()), v.extension.as_deref())?, rate)?;
+                    Ok(Box::new(Held(source, feed)) as Box<dyn PcmSource>)
+                })
+            }
+            Delivery::Made(_) => {
+                // Kept only if it has a name in the cache: without one
+                // it could not be handed on to whoever plays it later.
+                key.as_ref()?;
+                Arc::new(move |rate| {
+                    let v = &shared.spec.variants[variant];
+                    let feed = shared.made_feed(variant, true)?;
+                    let source = FileSource::new(TrackDecoder::open(Box::new(feed.reader()), v.extension.as_deref())?, rate)?;
+                    Ok(Box::new(Held(source, feed)) as Box<dyn PcmSource>)
+                })
+            }
+        };
+        Some(crate::analyzer::AnalysisJob { id, open, key, ends: None })
     }
 
     /// The track for [`crate::analyzer::Analyzer`], as `id`: read from
@@ -744,9 +825,15 @@ fn prepare_inner(
         }
         Delivery::Made(make) => {
             let keep = start == 0 && v.cache_key.is_some();
-            let key = v.cache_key.clone().filter(|_| keep).unwrap_or_else(scratch_key);
-            let request = make(start as f64 / f64::from(rate));
-            let feed = Arc::new(Feed::timed(&shared.net, &shared.cache, &key, keep, request)?);
+            let feed = if keep {
+                // What was asked for ahead of time, or is being played
+                // from its start elsewhere, if it is this.
+                let feed = shared.made_feed(variant, false)?;
+                shared.warm_made.lock().unwrap_or_else(|p| p.into_inner()).take();
+                feed
+            } else {
+                Arc::new(Feed::timed(&shared.net, &shared.cache, &scratch_key(), false, make(start as f64 / f64::from(rate)))?)
+            };
             *fed.lock().unwrap_or_else(|p| p.into_inner()) = Some(feed.clone());
             let source = FileSource::new(TrackDecoder::open(watched(&feed), extension)?, rate)?;
             Ok(Leg {

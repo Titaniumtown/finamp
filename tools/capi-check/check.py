@@ -91,6 +91,9 @@ def position(handle):
 say(lib.rustyamp_new(b"{not json") is None and lib.rustyamp_last_error(), "a bad configuration is refused, with a reason")
 
 cache = tempfile.mkdtemp(prefix="rustyamp-capi-")
+# The temporary directory is often memory: what is left there adds up.
+import atexit, shutil
+atexit.register(shutil.rmtree, cache, True)
 config = {"output": "null", "cache_dir": cache}
 if session:
     config["jellyfin"] = {"server": session["server"], "token": session["token"]}
@@ -319,6 +322,30 @@ say(time.time() - started < 2.0, f"the engine stops in {1000 * (time.time() - st
 before = len(events)
 time.sleep(0.5)
 say(len(events) == before, "and says nothing afterwards")
+
+if session:
+    # With nothing kept and a limit that leaves only what the server
+    # makes on request, the next track is still analysed ahead: it is
+    # asked for early, and played from what was asked for.
+    fresh = tempfile.mkdtemp(prefix="rustyamp-capi-made-")
+    atexit.register(shutil.rmtree, fresh, True)
+    second = lib.rustyamp_new(json.dumps({"output": "null", "cache_dir": fresh,
+                                          "jellyfin": {"server": session["server"], "token": session["token"]}}).encode())
+    lib.rustyamp_set_listener(second, listener)
+    command(second, op="ceiling", bits=96000)
+    command(second, op="fades", mode="sweet")
+    wait.seen = len(events)
+    seen = wait.seen
+    command(second, op="set_queue", items=[{"id": 60, "path": files[0]}, item(61, tracks[3])], index=0, position_ms=0)
+    analysed = wait(lambda e: e["event"] == "analysed" and e["id"] == 61, 60.0)
+    join = wait(lambda e: e["event"] == "join_planned", 30.0)
+    say(analysed and join, f"under a limit, the next track is analysed ahead from what the server makes, and the join planned: {join}")
+    command(second, op="next")
+    quality = wait(lambda e: e["event"] == "quality" and e["id"] == 61, 20.0)
+    time.sleep(1.0)
+    at = position(second)
+    say(quality and "opus" in quality["name"] and at and at[0] == 61 and at[1] > 0.3, f"and plays in that: {quality} {at}")
+    lib.rustyamp_free(second)
 
 print(f"{passed} of {passed + failed} checks passed")
 sys.exit(1 if failed else 0)

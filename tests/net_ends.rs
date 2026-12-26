@@ -114,3 +114,113 @@ fn a_track_that_is_still_coming_in_is_analysed_from_its_two_ends() {
     // Once it is in the cache the whole of it is what is analysed.
     assert!(track.ends_analysis(8).is_none() && track.analysis(8).is_some());
 }
+
+fn analysed(analyzer: &Analyzer, id: u64) -> Arc<rustyamp::cache::TrackAnalysis> {
+    loop {
+        match analyzer.events().recv_timeout(Duration::from_secs(20)).expect("an answer") {
+            AnalyzerEvent::Done { id: done, analysis, .. } if done == id => break analysis,
+            AnalyzerEvent::Failed { error, .. } => panic!("{error}"),
+            _ => {}
+        }
+    }
+}
+
+fn kept(cache: &rustyamp::store::Namespace, key: &str) -> bool {
+    let started = Instant::now();
+    while !cache.contains(key) && started.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    cache.contains(key)
+}
+
+/// A short track, and one the server makes on request, have no ends to
+/// fetch by themselves: all of them is fetched ahead, once, and played
+/// from that.
+#[test]
+fn a_short_track_and_one_made_on_request_are_analysed_ahead_and_fetched_once() {
+    let dir = std::env::temp_dir().join(format!("rustyamp-ahead-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = Store::new(dir);
+    let cache = Arc::new(store.namespace("audio", 1, None));
+    let server = Server::start();
+    server.file("/short", wav(RATE, 0.0, 60.0));
+    server.made("/made", |start| wav(RATE, start, 60.0));
+    let net = Net::new(NetOptions::default()).unwrap();
+    let whole = FILE * 60;
+    let analyzer = Analyzer::new(RATE, None);
+    let mut audio = vec![0.0f32; 4800 * CHANNELS];
+
+    let short = StreamSpec {
+        variants: vec![Variant {
+            name: "file".into(),
+            bits_per_second: (FILE * 8) as u32,
+            delivery: Delivery::File(Request::get(server.url("/short"))),
+            extension: Some("wav".into()),
+            cache_key: Some("short".into()),
+        }],
+        seconds: Some(60.0),
+    };
+    let track = StreamTrack::new(&net, &cache, short, StreamOptions::default());
+    assert!(track.ends_analysis(1).is_none(), "too short for its ends alone");
+    analyzer.submit(track.ahead_analysis(1).expect("a way to analyse it"), Urgency::Soon);
+    let analysis = analysed(&analyzer, 1);
+    assert_eq!(analysis.profile.frames_total, u64::from(RATE) * 60);
+    let mut source = track.open(RATE).unwrap();
+    assert_eq!(source.read(&mut audio), 4800);
+    assert!(kept(&cache, "short"));
+    assert!(server.sent() < whole + whole / 20, "{} of {whole}: nothing is fetched twice", server.sent());
+    assert!(track.ahead_analysis(2).is_none(), "in the cache, there is nothing to do ahead");
+    drop(source);
+
+    let url = server.url("/made");
+    let made = StreamSpec {
+        variants: vec![Variant {
+            name: "made".into(),
+            bits_per_second: (FILE * 8) as u32,
+            delivery: Delivery::Made(Arc::new(move |start: f64| {
+                Request::get(format!("{url}?startTimeTicks={}", (start * 1e7).round() as u64))
+            })),
+            extension: Some("wav".into()),
+            cache_key: Some("made".into()),
+        }],
+        seconds: Some(60.0),
+    };
+    // Slow enough that it is still coming when it is opened to be played.
+    server.set_rate(whole / 3);
+    let track = StreamTrack::new(&net, &cache, made, StreamOptions::default());
+    analyzer.submit(track.ahead_analysis(3).expect("a way to analyse it"), Urgency::Soon);
+    std::thread::sleep(Duration::from_millis(500));
+    let mut source = track.open(RATE).unwrap();
+    assert_eq!(source.read(&mut audio), 4800);
+    let expected = (signal(0.05) * 32767.0).round() / 32767.0;
+    assert!((f64::from(audio[4800]) - expected).abs() < 1e-3, "it plays from its start");
+    let analysis = analysed(&analyzer, 3);
+    assert_eq!(analysis.profile.frames_total, u64::from(RATE) * 60);
+    assert!(kept(&cache, "made"));
+    assert_eq!(server.hits_to("/made").len(), 1, "the server was asked to make it once");
+    drop(source);
+
+    // The other way about: it is opened to be played, and then asked
+    // for to be analysed.
+    server.made("/again", |start| wav(RATE, start, 60.0));
+    let url = server.url("/again");
+    let again = StreamSpec {
+        variants: vec![Variant {
+            name: "made".into(),
+            bits_per_second: (FILE * 8) as u32,
+            delivery: Delivery::Made(Arc::new(move |start: f64| {
+                Request::get(format!("{url}?startTimeTicks={}", (start * 1e7).round() as u64))
+            })),
+            extension: Some("wav".into()),
+            cache_key: Some("again".into()),
+        }],
+        seconds: Some(60.0),
+    };
+    let track = StreamTrack::new(&net, &cache, again, StreamOptions::default());
+    let mut source = track.open(RATE).unwrap();
+    assert_eq!(source.read(&mut audio), 4800);
+    analyzer.submit(track.ahead_analysis(4).expect("a way to analyse it"), Urgency::Soon);
+    assert_eq!(analysed(&analyzer, 4).profile.frames_total, u64::from(RATE) * 60);
+    assert!(kept(&cache, "again"));
+    assert_eq!(server.hits_to("/again").len(), 1, "the server was asked to make it once");
+}

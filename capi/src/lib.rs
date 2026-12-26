@@ -183,7 +183,7 @@ impl Study {
             return;
         }
         next.1 = true;
-        if let Some(job) = track.ends_analysis(id) {
+        if let Some(job) = track.ahead_analysis(id) {
             self.submit(job);
         }
     }
