@@ -57,6 +57,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use rustyamp::Held as _;
 use rustyamp::net::calls::{Call, Calls};
 use rustyamp::net::remote::{Remote, RemoteConnection, RemoteEvent};
 use rustyamp::net::reports::{Kind, Place, Report, Reports};
@@ -64,7 +65,7 @@ use rustyamp::net::{Net, NetOptions, Network};
 use rustyamp::store::Store;
 use serde_json::{json, Value};
 
-use crate::{fail, headers, parse, text};
+use crate::{fail, guarded, headers, parse, text};
 
 /// See the module's description.
 pub type Answered = extern "C" fn(u64, i32, *mut c_char, *mut u8, usize);
@@ -78,20 +79,20 @@ static REPORTS: Mutex<Vec<Weak<Reports>>> = Mutex::new(Vec::new());
 
 /// `place` says where playback is from now on.
 pub fn playing_at(place: Place) -> u64 {
-    let mut playing = PLAYING.lock().unwrap_or_else(|p| p.into_inner());
+    let mut playing = PLAYING.held();
     *playing = (playing.0 + 1, Some(place));
     playing.0
 }
 
 pub fn not_playing(token: u64) {
-    let mut playing = PLAYING.lock().unwrap_or_else(|p| p.into_inner());
+    let mut playing = PLAYING.held();
     if playing.0 == token {
         playing.1 = None;
     }
 }
 
 pub fn playback_changed() {
-    let mut reports = REPORTS.lock().unwrap_or_else(|p| p.into_inner());
+    let mut reports = REPORTS.held();
     reports.retain(|reports| reports.strong_count() > 0);
     reports.iter().filter_map(Weak::upgrade).for_each(|reports| reports.look_again());
 }
@@ -102,7 +103,7 @@ struct Voice(Mutex<Option<Answered>>);
 
 impl Voice {
     fn say(&self, id: u64, status: i32, text: String, body: Vec<u8>) {
-        let told = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let told = self.0.held();
         let Some(told) = *told else { return };
         let text = CString::new(text.replace('\0', " ")).unwrap_or_default();
         let len = body.len();
@@ -142,20 +143,20 @@ impl Link {
         let answers = Arc::new(store.namespace("answers", 1, Some(64 << 20)));
         let covers = Arc::new(store.namespace("covers", 1, Some(256 << 20)));
         let calls = Calls::new(&options, Some(answers), Some(covers)).map_err(|e| e.to_string())?;
-        let mut voices = VOICES.lock().unwrap_or_else(|p| p.into_inner());
+        let mut voices = VOICES.held();
         voices.retain(|voice| voice.strong_count() > 0);
         voices.push(Arc::downgrade(&voice));
         drop(voices);
         calls.on_change(|url, tags| {
             // Whoever wants to know may be waiting at another link: one
             // that a helper of the application's asked through.
-            let voices = VOICES.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            let voices = VOICES.held().clone();
             for voice in voices.iter().filter_map(Weak::upgrade) {
                 voice.event(json!({"event": "changed", "url": url, "tags": tags}));
             }
         });
         let place: Place = Arc::new(|| {
-            let place = PLAYING.lock().unwrap_or_else(|p| p.into_inner()).1.clone();
+            let place = PLAYING.held().1.clone();
             place.and_then(|place| place())
         });
         let telling = voice.clone();
@@ -167,7 +168,7 @@ impl Link {
                 "event": "report_refused", "path": report.path, "status": status, "body": report.body,
             }));
         }));
-        REPORTS.lock().unwrap_or_else(|p| p.into_inner()).push(Arc::downgrade(&reports));
+        REPORTS.held().push(Arc::downgrade(&reports));
         Ok(Self {
             voice,
             calls,
@@ -288,16 +289,11 @@ impl Link {
 /// called from any thread until the link is freed.
 #[no_mangle]
 pub unsafe extern "C" fn rustyamp_link_new(config: *const c_char, told: Option<Answered>) -> *mut Link {
-    let made = catch_unwind(|| {
+    let made = guarded("the link could not be opened", || {
         let told = told.ok_or("nobody to answer to")?;
         parse(config).and_then(|config| Link::new(&config, told))
     });
-    match made {
-        Ok(Ok(link)) => return Box::into_raw(Box::new(link)),
-        Ok(Err(message)) => fail(message),
-        Err(_) => fail("the link could not be opened"),
-    }
-    std::ptr::null_mut()
+    made.map_or(std::ptr::null_mut(), |link| Box::into_raw(Box::new(link)))
 }
 
 /// Gives the link a command. 0 if it was taken, -1 if not.
@@ -311,12 +307,8 @@ pub unsafe extern "C" fn rustyamp_link_command(link: *mut Link, command: *const 
         fail("no link");
         return -1;
     };
-    match catch_unwind(AssertUnwindSafe(|| parse(command).and_then(|command| link.command(&command)))) {
-        Ok(Ok(())) => return 0,
-        Ok(Err(message)) => fail(message),
-        Err(_) => fail("the command failed"),
-    }
-    -1
+    let done = guarded("the command failed", || parse(command).and_then(|command| link.command(&command)));
+    if done.is_some() { 0 } else { -1 }
 }
 
 /// Sends a request, and gives its number; 0 if it makes no sense. `body`
@@ -334,7 +326,7 @@ pub unsafe extern "C" fn rustyamp_link_send(link: *const Link, request: *const c
     };
     // SAFETY: as the caller promises.
     let body = if body.is_null() { Vec::new() } else { unsafe { std::slice::from_raw_parts(body, len) }.to_vec() };
-    let sent = catch_unwind(AssertUnwindSafe(|| -> Result<u64, String> {
+    let sent = guarded("the request failed", || {
         let request = parse(request)?;
         let flag = |name: &str| request[name].as_bool().unwrap_or(false);
         let call = Call {
@@ -352,9 +344,9 @@ pub unsafe extern "C" fn rustyamp_link_send(link: *const Link, request: *const c
         // it has been sent: it waits for that.
         let (voice, number) = (link.voice.clone(), Arc::new(Mutex::new(0u64)));
         let known = number.clone();
-        let mut number = number.lock().unwrap_or_else(|p| p.into_inner());
+        let mut number = number.held();
         *number = link.calls.send(call, move |outcome| {
-            let id = *known.lock().unwrap_or_else(|p| p.into_inner());
+            let id = *known.held();
             match outcome {
                 Ok(answer) => {
                     let head = json!({"headers": answer.headers, "remembered": answer.remembered});
@@ -365,13 +357,8 @@ pub unsafe extern "C" fn rustyamp_link_send(link: *const Link, request: *const c
             }
         });
         Ok(*number)
-    }));
-    match sent {
-        Ok(Ok(number)) => return number,
-        Ok(Err(message)) => fail(message),
-        Err(_) => fail("the request failed"),
-    }
-    0
+    });
+    sent.unwrap_or(0)
 }
 
 /// The answer to this request is not wanted any more, and does not come
@@ -398,7 +385,7 @@ pub unsafe extern "C" fn rustyamp_link_free(link: *mut Link) {
     }
     // SAFETY: as the caller promises.
     let link = unsafe { Box::from_raw(link) };
-    *link.voice.0.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    *link.voice.0.held() = None;
     let _ = catch_unwind(AssertUnwindSafe(move || drop(link)));
 }
 

@@ -25,6 +25,7 @@ use reqwest::{Response, StatusCode};
 use tokio::sync::Notify;
 use tokio::time::{sleep, timeout, timeout_at};
 
+use crate::Held as _;
 use super::{Net, Request};
 use crate::error::{Error, ErrorKind};
 use crate::growing::{grow_resumable, grow_with, Filler, GrowingBytes, NEAR};
@@ -116,7 +117,7 @@ impl Control {
     /// Has `told` called when the whole track is in the cache: on a
     /// thread of the network side's, so it must not take long.
     pub fn when_kept(&self, told: impl FnOnce() + Send + 'static) {
-        let mut kept = self.kept.lock().unwrap_or_else(|p| p.into_inner());
+        let mut kept = self.kept.held();
         if kept.0 {
             drop(kept);
             told();
@@ -179,7 +180,7 @@ impl Net {
         }
         let now = self.clock();
         let mine = control.rank(now);
-        let mut turns = self.turns().lock().unwrap_or_else(|p| p.into_inner());
+        let mut turns = self.turns().held();
         turns.retain(|other| other.strong_count() > 0);
         !turns.iter().filter_map(Weak::upgrade).any(|other| {
             other.serial != control.serial
@@ -196,7 +197,7 @@ impl Net {
             return false;
         }
         let now = self.clock();
-        let turns = self.turns().lock().unwrap_or_else(|p| p.into_inner());
+        let turns = self.turns().held();
         !turns.iter().filter_map(Weak::upgrade).any(|other| {
             other.wanting.load(Ordering::Acquire) && !other.over.load(Ordering::Acquire) && other.rank(now).0 == 0
         })
@@ -204,7 +205,7 @@ impl Net {
 
     /// Has every fetch look again at whose turn it is.
     pub(crate) fn turns_changed(&self) {
-        let turns = self.turns().lock().unwrap_or_else(|p| p.into_inner());
+        let turns = self.turns().held();
         turns.iter().filter_map(Weak::upgrade).for_each(|control| control.wake());
     }
 }
@@ -221,7 +222,7 @@ impl Feed {
     /// A file on the server, into `cache` under `key` if `keep`.
     pub fn ranged(net: &Net, cache: &Arc<Namespace>, key: &str, keep: bool, request: Request) -> Result<Self, Error> {
         let feed = Self::new(net, cache, key, keep, true)?;
-        net.turns().lock().unwrap_or_else(|p| p.into_inner()).push(Arc::downgrade(&feed.control));
+        net.turns().held().push(Arc::downgrade(&feed.control));
         net.handle().spawn(ranged(net.clone(), request, feed.filler.clone(), feed.control.clone()));
         Ok(feed)
     }
@@ -291,7 +292,7 @@ fn io(message: impl Into<String>) -> Error {
 
 /// What went wrong with a request, without the address: that may have
 /// the user's key in it.
-fn said(e: reqwest::Error) -> Error {
+pub(crate) fn said(e: reqwest::Error) -> Error {
     let e = e.without_url();
     let what = if e.is_connect() {
         "could not reach the server"
@@ -457,7 +458,7 @@ pub(crate) mod quic {
                 net.forget_quic(&server);
                 continue;
             }
-            let asked = net.0.line.quic_asked.lock().unwrap_or_else(|p| p.into_inner()).get(&server).cloned();
+            let asked = net.0.line.quic_asked.held().get(&server).cloned();
             let Some(request) = asked else { continue };
             let net = net.clone();
             net.clone().handle().spawn(async move {
@@ -499,7 +500,7 @@ pub(crate) mod quic {
         let (net, request, server) = (net.clone(), request.clone(), server.to_string());
         net.clone().handle().spawn(async move {
             let state = if answers(&net, &request, PROOF_WITHIN).await {
-                net.0.line.quic_asked.lock().unwrap_or_else(|p| p.into_inner()).insert(server.clone(), request);
+                net.0.line.quic_asked.held().insert(server.clone(), request);
                 Quic::Works
             } else {
                 Quic::Failed(Instant::now() + AGAIN_AFTER)
@@ -560,7 +561,7 @@ async fn seal(filler: Arc<Filler>, control: &Control) {
     let done = tokio::task::spawn_blocking(move || filler.finish()).await;
     if done.is_ok_and(|sealed| sealed) {
         let told = {
-            let mut kept = control.kept.lock().unwrap_or_else(|p| p.into_inner());
+            let mut kept = control.kept.held();
             kept.0 = true;
             std::mem::take(&mut kept.1)
         };
@@ -708,7 +709,7 @@ mod help {
         let piece = ((rate * 2.0) as u64).clamp(512 << 10, 8 << 20);
         let floor = control.main_next.load(Ordering::Acquire).saturating_add((piece * 2).max((rate * 4.0) as u64));
         let have = filler.have();
-        let mut claims = control.claims.lock().unwrap_or_else(|p| p.into_inner());
+        let mut claims = control.claims.held();
         let mut end = len;
         while end > floor {
             // What is there, or taken, just below `end`: go under it.
@@ -733,7 +734,7 @@ mod help {
     impl Drop for Helping<'_> {
         fn drop(&mut self) {
             if let Some(piece) = self.1.take() {
-                self.0.claims.lock().unwrap_or_else(|p| p.into_inner()).retain(|c| *c != piece);
+                self.0.claims.held().retain(|c| *c != piece);
             }
             self.0.helpers.fetch_sub(1, Ordering::AcqRel);
             // The fetch may have been waiting for this piece.
@@ -786,7 +787,7 @@ mod help {
             if body.next < piece.end {
                 return;
             }
-            control.claims.lock().unwrap_or_else(|p| p.into_inner()).retain(|c| *c != piece);
+            control.claims.held().retain(|c| *c != piece);
             helping.1 = None;
             control.wake();
         }
@@ -883,7 +884,7 @@ async fn fetch_ranges(net: Net, request: Request, filler: Arc<Filler>, control: 
         }
         // A helper is bringing that in: unless a reader waits there, it
         // is left to it.
-        let claimed = control.claims.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|c| c.contains(&gap.start));
+        let claimed = control.claims.held().iter().any(|c| c.contains(&gap.start));
         if claimed && !awaited {
             body = None;
             pause(&net, &control, Duration::from_millis(250)).await;

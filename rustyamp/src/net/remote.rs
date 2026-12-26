@@ -14,6 +14,7 @@ use tokio::time::{sleep_until, timeout, Instant};
 use tokio_tungstenite::tungstenite::{handshake::client::generate_key, protocol::Role, Message};
 use tokio_tungstenite::WebSocketStream;
 
+use crate::Held as _;
 use super::{reports, Net, Request};
 
 const KEEP_ALIVE: &str = r#"{"MessageType":"KeepAlive"}"#;
@@ -53,7 +54,7 @@ impl RemoteConnection {
     }
 
     pub fn is_connected(&self) -> bool {
-        *self.connected.lock().unwrap_or_else(|p| p.into_inner())
+        *self.connected.held()
     }
 }
 
@@ -77,7 +78,7 @@ async fn keep(net: Net, remote: Remote, told: Told, connected: Arc<Mutex<bool>>)
         };
         if let Some(mut socket) = connected_to {
             let since = Instant::now();
-            *connected.lock().unwrap_or_else(|p| p.into_inner()) = true;
+            *connected.held() = true;
             told(RemoteEvent::Connected);
             let moved = tokio::select! {
                 () = listen(&mut socket, &told) => false,
@@ -85,7 +86,7 @@ async fn keep(net: Net, remote: Remote, told: Told, connected: Arc<Mutex<bool>>)
                 // old connection is dead.
                 () = net.0.line.renewed.notified() => true,
             };
-            *connected.lock().unwrap_or_else(|p| p.into_inner()) = false;
+            *connected.held() = false;
             told(RemoteEvent::Lost);
             if since.elapsed() > Duration::from_secs(60) {
                 failures = 0;

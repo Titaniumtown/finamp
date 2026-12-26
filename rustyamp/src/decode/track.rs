@@ -666,7 +666,6 @@ impl TrackDecoder {
         ((i128::from(ticks) * scale * 2 + i128::from(per_second)).div_euclid(2 * i128::from(per_second))) as i64
     }
 
-    /// Decodes packets until one gives audio. Returns false at the end.
     /// Undoes an end trim on a packet that lies wholly before the stated
     /// end of the track. Padding is only ever at the end; a reader that
     /// reports it earlier has been misled by the file. Ogg files exist
@@ -743,6 +742,7 @@ impl TrackDecoder {
         }
     }
 
+    /// Decodes packets until one gives audio. Returns false at the end.
     fn fill(&mut self) -> bool {
         loop {
             let next = match self.stashed.take() {

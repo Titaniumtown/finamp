@@ -222,7 +222,7 @@ pub fn decode(data: &[u8], vocal_id: u8) -> Option<TrackAnalysis> {
     edges.phrases = r.millis()?;
     edges.bars = r.millis()?;
     (r.at == data.len()).then_some(TrackAnalysis {
-        profile: TrackProfile { rate, frames_total, start_ramp, end_ramp, gain_db: 0.0, loudness_lufs, peak },
+        profile: TrackProfile { rate, frames_total, start_ramp, end_ramp, loudness_lufs, peak },
         edges,
     })
 }
@@ -305,7 +305,7 @@ mod tests {
             frames_total: 9_664_176,
             start_ramp: vec![RampPoint { db: -30.0, t: 0.1 }, RampPoint { db: -16.0, t: 1.4 }],
             end_ramp: vec![RampPoint { db: -16.0, t: 2.5 }],
-            gain_db: 0.0,
+           
             loudness_lufs: Some(-9.75),
             peak: Some(0.98),
         };

@@ -46,9 +46,9 @@ const LOCK_FROM_HZ: f64 = 600.0;
 const LOCK_START_HZ: f64 = 16000.0;
 const MIN_RATE: f64 = 0.5;
 const MAX_RATE: f64 = 2.0;
-/// Frames a high / low transient holds the stretch off for.
 /// The lower vocoder ignores its bins from this frequency up.
 const LOW_BAND_LIVE_HZ: f64 = 2000.0;
+/// Frames a high / low transient holds the stretch off for.
 const HIGH_HOLD_FRAMES: u32 = 4;
 const LOW_HOLD_FRAMES: u32 = 16;
 /// Dead data is dropped from the buffers once this many frames have built up.

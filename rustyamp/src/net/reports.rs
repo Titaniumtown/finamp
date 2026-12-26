@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
 
+use crate::Held as _;
 use super::{Net, Request};
 use crate::store::Namespace;
 
@@ -200,12 +201,12 @@ impl State {
 
 impl Shared {
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|p| p.into_inner())
+        self.state.held()
     }
 
     /// Writes what counts to the disk, if that has changed, and waits for it.
     fn save(&self) {
-        let _saving = self.saving.lock().unwrap_or_else(|p| p.into_inner());
+        let _saving = self.saving.held();
         let list: Vec<Value> = {
             let mut state = self.lock();
             if !std::mem::take(&mut state.unsaved) {

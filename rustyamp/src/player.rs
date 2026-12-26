@@ -726,7 +726,6 @@ impl Drop for Player {
     }
 }
 
-/// A track handed to the mixer.
 /// A deck the mixer may still report on: which track it was playing.
 #[derive(Clone, Copy)]
 struct DeckNote {
@@ -749,6 +748,7 @@ struct Timed {
     event: PlayerEvent,
 }
 
+/// A track handed to the mixer.
 struct Lined {
     /// The name this deck goes by in the mixer; never used twice.
     deck: u64,
@@ -1926,6 +1926,20 @@ impl Engine {
         self.restart_at(self.asked, rate, shown, false)
     }
 
+    /// Starts the output anew, at the `rate` it has now. What was waiting
+    /// to be played still is, and comes in gently.
+    fn start_output(&mut self, rate: u32) -> Result<(), String> {
+        if rate != self.rate {
+            return self.rebuild_for_rate(rate);
+        }
+        self.output.stop();
+        if let Ok(mut drain) = self.drain.lock() {
+            drain.start_from_silence();
+        }
+        self.has_started_anew();
+        self.output.start(self.drain.clone())
+    }
+
     /// Starts the output again at `rate`, having asked it for `ask`, and
     /// plays on from `at`: a track and a frame in it counted at the rate
     /// there was. `gentle`: what is playing is faded out first, as it
@@ -2097,14 +2111,7 @@ impl Engine {
             if std::mem::take(&mut self.resting) {
                 // What there is to play through may have changed since.
                 let rate = self.output.look_again();
-                let started = if rate != self.rate {
-                    self.rebuild_for_rate(rate)
-                } else {
-                    if let Ok(mut drain) = self.drain.lock() {
-                        drain.start_from_silence();
-                    }
-                    self.output.start(self.drain.clone())
-                };
+                let started = self.start_output(rate);
                 self.settle(started, rate);
             }
             return None;
@@ -2166,16 +2173,7 @@ impl Engine {
                         self.feed.set_hold(true);
                         thread::sleep(Duration::from_millis(60));
                     }
-                    let started = if rate != self.rate {
-                        self.rebuild_for_rate(rate)
-                    } else {
-                        self.output.stop();
-                        if let Ok(mut drain) = self.drain.lock() {
-                            drain.start_from_silence();
-                        }
-                        self.has_started_anew();
-                        self.output.start(self.drain.clone())
-                    };
+                    let started = self.start_output(rate);
                     if sounding && self.held_since.is_none() {
                         self.feed.set_hold(false);
                     }
@@ -2184,24 +2182,8 @@ impl Engine {
                 }
                 Some(OutputChange::Moved) => self.emit(PlayerEvent::OutputMoved),
                 Some(OutputChange::Rate(rate)) => {
-                    let started = if rate != self.rate {
-                        self.rebuild_for_rate(rate)
-                    } else {
-                        // What was waiting to be played still is, and
-                        // comes in gently.
-                        if let Ok(mut drain) = self.drain.lock() {
-                            drain.start_from_silence();
-                        }
-                        self.has_started_anew();
-                        self.output.start(self.drain.clone())
-                    };
-                    match started {
-                        Ok(()) if std::mem::take(&mut self.output_lost) => {
-                            self.emit(PlayerEvent::OutputRestored { rate });
-                        }
-                        Ok(()) => {}
-                        Err(message) => self.lost(message),
-                    }
+                    let started = self.start_output(rate);
+                    self.settle(started, rate);
                 }
                 Some(OutputChange::Lost(message)) => self.lost(message),
                 None => {}

@@ -36,6 +36,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::Held as _;
 use super::fetch::Feed;
 use super::{Net, Request};
 use crate::decode::{ByteSource, FileSource, TrackDecoder};
@@ -251,7 +252,7 @@ impl Shared {
 
     /// The fetch of a variant that is a file: the one going, or a new one.
     fn file_feed(&self, variant: usize, request: &Request) -> Result<Arc<Feed>, Error> {
-        let mut files = self.files.lock().unwrap_or_else(|p| p.into_inner());
+        let mut files = self.files.held();
         if let Some(feed) = files[variant].upgrade().filter(|feed| !feed.failed()) {
             return Ok(feed);
         }
@@ -281,7 +282,7 @@ impl Shared {
         let (Delivery::Made(make), Some(key)) = (&v.delivery, v.cache_key.as_deref()) else {
             return Err(Error::new(ErrorKind::Other, "not made on request, or not kept"));
         };
-        let mut made = self.made.lock().unwrap_or_else(|p| p.into_inner());
+        let mut made = self.made.held();
         let going = made.as_ref().filter(|(of, _)| *of == variant).and_then(|(_, feed)| feed.upgrade());
         let feed = match going.filter(|feed| !feed.failed()) {
             Some(feed) => feed,
@@ -292,7 +293,7 @@ impl Shared {
             }
         };
         if hold {
-            *self.warm_made.lock().unwrap_or_else(|p| p.into_inner()) = Some((variant, feed.clone()));
+            *self.warm_made.held() = Some((variant, feed.clone()));
         }
         Ok(feed)
     }
@@ -350,22 +351,6 @@ impl StreamTrack {
         StreamSource::open(self.shared.clone(), rate)
     }
 
-    /// Starts fetching the track before it is wanted: for the next one
-    /// in the queue. Does nothing if it is in the cache, or if the
-    /// quality it would start in is made on request.
-    pub fn prefetch(&self) {
-        let shared = &self.shared;
-        let Some(&variant) = shared.order(shared.speed(), &HashSet::new(), None).first() else { return };
-        if shared.cached(variant) {
-            return;
-        }
-        if let Delivery::File(request) = &shared.spec.variants[variant].delivery {
-            if let Ok(feed) = shared.file_feed(variant, request) {
-                *shared.warm.lock().unwrap_or_else(|p| p.into_inner()) = Some(feed);
-            }
-        }
-    }
-
     /// Fetches the track into the cache for later, in the best quality
     /// allowed that is a file: for tracks further down the queue, or ones
     /// first heard in a lesser quality. It goes after everything that is
@@ -387,7 +372,7 @@ impl StreamTrack {
             return None;
         }
         let Delivery::File(request) = &shared.spec.variants[variant].delivery else { return None };
-        let fresh = shared.files.lock().unwrap_or_else(|p| p.into_inner())[variant].upgrade().is_none();
+        let fresh = shared.files.held()[variant].upgrade().is_none();
         let feed = shared.file_feed(variant, request).ok()?;
         if fresh && Arc::strong_count(&feed) == 1 {
             // Nobody plays it: it waits its turn behind what is played.
@@ -453,7 +438,7 @@ impl StreamTrack {
             // Kept until the track is opened, as a prefetch is: let go
             // when the ends have been read, it would be fetched over
             // again to be played.
-            shared.warm.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(|| feed.clone());
+            shared.warm.held().get_or_insert_with(|| feed.clone());
             let open = |feed: &Arc<Feed>| -> Result<FileSource, Error> {
                 Ok(FileSource::new(TrackDecoder::open(Box::new(feed.reader()), v.extension.as_deref())?, rate)?)
             };
@@ -500,7 +485,7 @@ impl StreamTrack {
                         return Err(Error::new(ErrorKind::Other, "not a file"));
                     };
                     let feed = shared.file_feed(variant, request)?;
-                    shared.warm.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(|| feed.clone());
+                    shared.warm.held().get_or_insert_with(|| feed.clone());
                     let source = FileSource::new(TrackDecoder::open(Box::new(feed.reader()), v.extension.as_deref())?, rate)?;
                     Ok(Box::new(Held(source, feed)) as Box<dyn PcmSource>)
                 })
@@ -750,7 +735,7 @@ fn stopped(eye: &Eye, feed: Option<&Arc<Feed>>, said: Option<Error>) -> Option<E
 fn prepare(shared: &Arc<Shared>, variant: usize, start: u64, rate: u32, eye: Arc<Eye>, gate: Gate) -> Result<Leg, Error> {
     let fed = Mutex::new(None);
     prepare_inner(shared, variant, start, rate, eye.clone(), gate, &fed).map_err(|said| {
-        let feed = fed.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let feed = fed.held().take();
         stopped(&eye, feed.as_ref(), None).unwrap_or(said)
     })
 }
@@ -798,7 +783,7 @@ fn prepare_inner(
     match &v.delivery {
         Delivery::File(request) => {
             let feed = shared.file_feed(variant, request)?;
-            *fed.lock().unwrap_or_else(|p| p.into_inner()) = Some(feed.clone());
+            *fed.held() = Some(feed.clone());
             feed.control.hold.store(false, Ordering::Release);
             // It is wanted for playing now, whatever it was started for.
             feed.control.background.store(false, Ordering::Release);
@@ -831,12 +816,12 @@ fn prepare_inner(
                 // What was asked for ahead of time, or is being played
                 // from its start elsewhere, if it is this.
                 let feed = shared.made_feed(variant, false)?;
-                shared.warm_made.lock().unwrap_or_else(|p| p.into_inner()).take();
+                shared.warm_made.held().take();
                 feed
             } else {
                 Arc::new(Feed::timed(&shared.net, &shared.cache, &scratch_key(), false, make(start as f64 / f64::from(rate)))?)
             };
-            *fed.lock().unwrap_or_else(|p| p.into_inner()) = Some(feed.clone());
+            *fed.held() = Some(feed.clone());
             let source = FileSource::new(TrackDecoder::open(watched(&feed), extension)?, rate)?;
             Ok(Leg {
                 variant,
@@ -898,7 +883,7 @@ pub struct StreamSource {
 impl StreamSource {
     fn open(shared: Arc<Shared>, rate: u32) -> Result<Self, Error> {
         // What a prefetch started is taken up by the first fetch below.
-        let warm = shared.warm.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let warm = shared.warm.held().take();
         let pending_ready = Arc::new(Mutex::new(None));
         let mut bad = HashSet::new();
         let mut last = Error::new(ErrorKind::Other, "nothing to play the track from");
@@ -972,7 +957,7 @@ impl StreamSource {
     fn drop_pending(&mut self) {
         if let Some(pending) = self.pending.take() {
             pending.eye.leave.store(true, Ordering::Release);
-            *self.pending_ready.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            *self.pending_ready.held() = None;
             // The leg that plays is to be fetched again.
             self.leg.eye.leave.store(false, Ordering::Release);
             if let Some(feed) = &self.leg.feed {
@@ -1003,7 +988,7 @@ impl StreamSource {
         }
         // Set once the leg is open: a read of the old one that waits is
         // ended by it.
-        *self.pending_ready.lock().unwrap_or_else(|p| p.into_inner()) = Some(ready);
+        *self.pending_ready.held() = Some(ready);
         trace(|| {
             format!(
                 "at {:.2} s, {:.1} s ahead, link {:?}/{:?}: preparing {} from {:.2} s (asked from {:.2}), {why:?}",
@@ -1189,7 +1174,7 @@ impl StreamSource {
 
     /// Makes `leg` the one that plays, and gives back the old one.
     fn adopt(&mut self, leg: Leg) -> Leg {
-        *self.pending_ready.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        *self.pending_ready.held() = None;
         std::mem::replace(&mut self.leg, leg)
     }
 
@@ -1199,7 +1184,7 @@ impl StreamSource {
         let Some(pending) = self.pending.take() else { return };
         let Some(mut new) = pending.leg else { return };
         // No move is in preparation any more: reads of the new leg wait.
-        *self.pending_ready.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        *self.pending_ready.held() = None;
         let reach = self.frames(REACH) as i64;
         let pos = self.pos as i64;
         new.skip_to(pos - reach);
@@ -1269,7 +1254,7 @@ impl StreamSource {
                         }
                     }
                 };
-                *self.pending_ready.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                *self.pending_ready.held() = None;
                 (leg.map_err(|e| (pending.variant, e)), pending.why)
             } else {
                 let Some(&variant) = self.shared.order(self.shared.speed(), &self.bad, below).first() else {
@@ -1357,7 +1342,7 @@ fn gate(shared: &Arc<Shared>, variant: usize, eye: Arc<Eye>, ready: Arc<Mutex<Op
         if eye.leave.load(Ordering::Acquire) {
             return true;
         }
-        if ready.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|r| r.load(Ordering::Acquire)) {
+        if ready.held().as_ref().is_some_and(|r| r.load(Ordering::Acquire)) {
             return true;
         }
         let Some(shared) = shared.upgrade() else { return true };

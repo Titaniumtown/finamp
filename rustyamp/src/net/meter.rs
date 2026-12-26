@@ -7,6 +7,7 @@
 //! that remembers longer, and the lower is what is believed: quick to
 //! see a link get worse, slow to trust that it got better.
 
+use crate::Held as _;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -99,7 +100,7 @@ impl Meter {
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|p| p.into_inner())
+        self.state.held()
     }
 
     /// A transfer starts to receive: time counts until [`Meter::end`].

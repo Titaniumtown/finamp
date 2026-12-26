@@ -14,6 +14,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, COOKIE,
 use reqwest::{Method, Response, StatusCode};
 use tokio::sync::{oneshot, Notify};
 
+use crate::Held as _;
 use super::NetOptions;
 use crate::error::{Error, ErrorKind};
 
@@ -60,7 +61,7 @@ impl Line {
     /// when nobody uses it any more.
     pub fn open(options: &NetOptions) -> Result<Arc<Self>, Error> {
         let key = format!("{:?}", (&options.user_agent, &options.trusted_pem, options.connect_timeout));
-        let mut lines = LINES.lock().unwrap_or_else(|p| p.into_inner());
+        let mut lines = LINES.held();
         lines.retain(|(_, line)| line.strong_count() > 0);
         if let Some(line) = lines.iter().find(|(k, _)| *k == key).and_then(|(_, line)| line.upgrade()) {
             return Ok(line);
@@ -115,14 +116,14 @@ impl Line {
     }
 
     pub fn client(&self) -> reqwest::Client {
-        self.client.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        self.client.held().clone()
     }
 
     /// A player has been told which network the device is on. The first
     /// time anybody says so, that is no reason to think it was on another.
     pub fn moved(&self, to: Option<&str>) {
         let before = std::mem::replace(
-            &mut *self.network.lock().unwrap_or_else(|p| p.into_inner()),
+            &mut *self.network.held(),
             to.map(str::to_owned),
         );
         if before.is_some() && before.as_deref() != to && !self.led.load(Ordering::Acquire) {
@@ -139,7 +140,7 @@ impl Line {
 
     fn renew(&self) {
         let _inside = self.handle.enter();
-        let mut current = self.client.lock().unwrap_or_else(|p| p.into_inner());
+        let mut current = self.client.held();
         if let Ok(new) = client(&self.options, false) {
             *current = new;
         }
@@ -198,10 +199,10 @@ impl Line {
 
 impl Drop for Line {
     fn drop(&mut self) {
-        if let Some(stop) = self.stop.lock().unwrap_or_else(|p| p.into_inner()).take() {
+        if let Some(stop) = self.stop.held().take() {
             let _ = stop.send(());
         }
-        let thread = self.thread.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let thread = self.thread.held().take();
         if let Some(thread) = thread {
             // The last user may be a fetch, on the thread itself.
             if thread::current().id() != self.thread_id {

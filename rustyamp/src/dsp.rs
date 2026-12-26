@@ -241,7 +241,6 @@ pub struct EqSettings {
 /// Parametric equalizer: any number of bands plus a preamp.
 pub struct Equalizer {
     rate: u32,
-    bands: Vec<Band>,
     filters: Vec<Biquad>,
     preamp: f32,
     /// Whether it is to act. Turning it on or off glides: see `mix`.
@@ -257,7 +256,7 @@ const EQ_GLIDE_FRAMES: f32 = 1024.0;
 
 impl Equalizer {
     pub fn new(rate: u32) -> Self {
-        Self { rate, bands: Vec::new(), filters: Vec::new(), preamp: 1.0, enabled: false, mix: 0.0 }
+        Self { rate, filters: Vec::new(), preamp: 1.0, enabled: false, mix: 0.0 }
     }
 
     /// Replaces all bands. Filter state is kept where the band count allows,
@@ -267,17 +266,6 @@ impl Equalizer {
         for (f, b) in self.filters.iter_mut().zip(bands) {
             f.c = Coeffs::new(*b, self.rate);
         }
-        self.bands = bands.to_vec();
-    }
-
-    /// Ten-band graphic equalizer gains in dB, one per [`GRAPHIC_FREQS`] entry.
-    pub fn set_graphic(&mut self, gains_db: &[f32; 10]) {
-        let bands: Vec<Band> = GRAPHIC_FREQS
-            .iter()
-            .zip(gains_db)
-            .map(|(f, g)| Band { kind: BandKind::Peak, freq: *f, gain_db: *g, q: GRAPHIC_Q })
-            .collect();
-        self.set_bands(&bands);
     }
 
     /// Takes everything from `settings`.
@@ -289,10 +277,6 @@ impl Equalizer {
 
     pub fn set_preamp_db(&mut self, db: f32) {
         self.preamp = db_to_lin(db);
-    }
-
-    pub fn bands(&self) -> &[Band] {
-        &self.bands
     }
 
     /// Whether the audio passes through untouched.

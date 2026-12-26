@@ -13,9 +13,6 @@ pub use crate::sweeter::policy::{is_consecutive_albums, FadeMode};
 /// after normalization gain. With ramp levels offset by 15, this is -31 LUFS.
 pub const CROSSING_DB: f32 = -16.0;
 
-/// The "longest fade" choices offered by the reference player, in seconds.
-pub const MAX_FADE_CHOICES: [u32; 7] = [5, 8, 10, 15, 20, 25, 30];
-
 /// User-facing fade settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FadeSettings {
@@ -137,7 +134,6 @@ mod tests {
                 frames_total: (secs * 48_000.0) as u64,
                 start_ramp: ramp(fade_in),
                 end_ramp: ramp(fade_out),
-                gain_db: 0.0,
                 ..Default::default()
             },
             edges: TrackEdges::default(),

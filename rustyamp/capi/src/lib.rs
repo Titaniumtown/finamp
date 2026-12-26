@@ -178,7 +178,7 @@ use rustyamp::net::stream::{Delivery, Stocked, StreamEvent, StreamOptions, Strea
 use rustyamp::net::{Budget, Net, NetOptions, Network, Request};
 use rustyamp::output::{NullOutput, Output};
 use rustyamp::sparkle::SparkleSettings;
-use rustyamp::player::{Player, PlayerEvent, PlayerOptions, PowerUse, QueueItem, RateMatching};
+use rustyamp::player::{Opener, Player, PlayerEvent, PlayerOptions, PowerUse, QueueItem, RateMatching};
 use rustyamp::store::{Keep, Namespace, Store};
 use serde_json::{json, Value};
 
@@ -259,8 +259,9 @@ struct LineUp {
     now: Option<u64>,
     /// Those after it, in order.
     upcoming: std::collections::VecDeque<u64>,
-    /// Files that have not been given to the analyzer yet.
-    files: HashMap<u64, AnalysisJob>,
+    /// Files that have not been given to the analyzer yet, and how each is
+    /// opened. They are not looked at before their turn comes.
+    files: HashMap<u64, (String, Opener)>,
     /// Those that have been looked at.
     looked_at: std::collections::HashSet<u64>,
     /// Being fetched into the cache ahead of time.
@@ -352,7 +353,11 @@ impl Study {
                 if !line_up.looked_at.insert(*id) {
                     continue;
                 }
-                let job = line_up.files.remove(id).or_else(|| streams.get(id)?.analysis(*id));
+                let file = line_up.files.remove(id);
+                let job = match file {
+                    Some((path, open)) => Some(AnalysisJob { id: *id, open, key: file_key(&path), ends: None }),
+                    None => streams.get(id).and_then(|stream| stream.analysis(*id)),
+                };
                 if let Some(job) = job {
                     self.submit(job);
                 }
@@ -729,9 +734,8 @@ impl Handle {
         let id = item["id"].as_u64().ok_or("an item without an id")?;
         if let Some(path) = item["path"].as_str() {
             let item = QueueItem::file(id, path);
-            let job = AnalysisJob { id, open: item.open.clone(), key: file_key(path), ends: None };
             if let Ok(mut line_up) = self.study.line_up.lock() {
-                line_up.files.insert(id, job);
+                line_up.files.insert(id, (path.to_string(), item.open.clone()));
             }
             return Ok(item);
         }
@@ -1196,6 +1200,17 @@ fn output_choice(from: &Value) -> rustyamp::device::OutputChoice {
     }
 }
 
+/// Does `work`, and notes why if it comes to nothing: `otherwise` if it
+/// panicked, which must not reach the caller's language.
+fn guarded<T>(otherwise: &str, work: impl FnOnce() -> Result<T, String>) -> Option<T> {
+    match catch_unwind(AssertUnwindSafe(work)) {
+        Ok(Ok(done)) => return Some(done),
+        Ok(Err(message)) => fail(message),
+        Err(_) => fail(otherwise),
+    }
+    None
+}
+
 fn parse(json: *const c_char) -> Result<Value, String> {
     if json.is_null() {
         return Ok(Value::Null);
@@ -1212,18 +1227,8 @@ fn parse(json: *const c_char) -> Result<Value, String> {
 /// `config` is null or a string that ends in a zero byte.
 #[no_mangle]
 pub unsafe extern "C" fn rustyamp_new(config: *const c_char) -> *mut Handle {
-    let made = catch_unwind(|| parse(config).and_then(|config| Handle::new(&config)));
-    match made {
-        Ok(Ok(handle)) => Box::into_raw(Box::new(handle)),
-        Ok(Err(message)) => {
-            fail(message);
-            std::ptr::null_mut()
-        }
-        Err(_) => {
-            fail("the engine could not be started");
-            std::ptr::null_mut()
-        }
-    }
+    guarded("the engine could not be started", || parse(config).and_then(|config| Handle::new(&config)))
+        .map_or(std::ptr::null_mut(), |handle| Box::into_raw(Box::new(handle)))
 }
 
 /// Stops the engine and gives up everything it held. The listener is not
@@ -1281,18 +1286,8 @@ pub unsafe extern "C" fn rustyamp_command(handle: *mut Handle, command: *const c
         fail("no engine");
         return -1;
     };
-    let done = catch_unwind(AssertUnwindSafe(|| parse(command).and_then(|command| handle.command(&command))));
-    match done {
-        Ok(Ok(())) => 0,
-        Ok(Err(message)) => {
-            fail(message);
-            -1
-        }
-        Err(_) => {
-            fail("the command failed");
-            -1
-        }
-    }
+    let done = guarded("the command failed", || parse(command).and_then(|command| handle.command(&command)));
+    if done.is_some() { 0 } else { -1 }
 }
 
 /// Asks the engine something, as JSON, and gives the answer as JSON: a
@@ -1308,18 +1303,9 @@ pub unsafe extern "C" fn rustyamp_query(handle: *mut Handle, question: *const c_
         fail("no engine");
         return std::ptr::null_mut();
     };
-    let done = catch_unwind(AssertUnwindSafe(|| parse(question).and_then(|question| handle.query(&question))));
-    match done {
-        Ok(Ok(answer)) => CString::new(answer.to_string()).map_or(std::ptr::null_mut(), CString::into_raw),
-        Ok(Err(message)) => {
-            fail(message);
-            std::ptr::null_mut()
-        }
-        Err(_) => {
-            fail("the question failed");
-            std::ptr::null_mut()
-        }
-    }
+    guarded("the question failed", || parse(question).and_then(|question| handle.query(&question)))
+        .and_then(|answer| CString::new(answer.to_string()).ok())
+        .map_or(std::ptr::null_mut(), CString::into_raw)
 }
 
 /// Where playback is: 1 and `out` filled in, or 0 if nothing is playing.

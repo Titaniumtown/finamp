@@ -5,7 +5,6 @@
 //! point says when the track first reaches a level; for the end ramp, how long
 //! before the end the track was last at that level.
 
-use crate::CHANNELS;
 use ebur128::{EbuR128, Mode};
 
 /// Momentary loudness is sampled this often.
@@ -98,77 +97,6 @@ pub fn format_ramp(ramp: &[RampPoint]) -> String {
     ramp.iter().map(|p| format!("{:.4} {:.4}", p.db, p.t)).collect::<Vec<_>>().join(";")
 }
 
-/// Reads a ramp written by [`format_ramp`]. Malformed entries are skipped.
-pub fn parse_ramp(text: &str) -> Ramp {
-    text.split(';')
-        .filter_map(|entry| {
-            let mut it = entry.split_whitespace().map(|v| v.parse::<f32>());
-            match (it.next(), it.next()) {
-                (Some(Ok(db)), Some(Ok(t))) if db.is_finite() && t.is_finite() => {
-                    Some(RampPoint { db, t })
-                }
-                _ => None,
-            }
-        })
-        .collect()
-}
-
-/// Measures momentary loudness (EBU R128, 400 ms window) of interleaved stereo
-/// audio, one value every [`LOUDNESS_STEP_SECS`].
-pub struct LoudnessMeter {
-    ebu: EbuR128,
-    step_frames: usize,
-    pending: usize,
-    frames: u64,
-    rate: u32,
-    values: Vec<f32>,
-}
-
-impl LoudnessMeter {
-    pub fn new(rate: u32) -> Self {
-        let ebu = EbuR128::new(CHANNELS as u32, rate, Mode::M).expect("valid loudness meter setup");
-        let step_frames = ((rate as f32 * LOUDNESS_STEP_SECS).round() as usize).max(1);
-        Self { ebu, step_frames, pending: 0, frames: 0, rate, values: Vec::new() }
-    }
-
-    pub fn push(&mut self, mut interleaved: &[f32]) {
-        while !interleaved.is_empty() {
-            let frames = interleaved.len() / CHANNELS;
-            let take = frames.min(self.step_frames - self.pending);
-            if take == 0 {
-                break;
-            }
-            let (now, rest) = interleaved.split_at(take * CHANNELS);
-            let _ = self.ebu.add_frames_f32(now);
-            self.pending += take;
-            self.frames += take as u64;
-            if self.pending == self.step_frames {
-                self.pending = 0;
-                let lufs = self.ebu.loudness_momentary().unwrap_or(f64::NEG_INFINITY);
-                self.values.push(lufs as f32);
-            }
-            interleaved = rest;
-        }
-    }
-
-    pub fn frames(&self) -> u64 {
-        self.frames
-    }
-
-    pub fn duration_secs(&self) -> f32 {
-        self.frames as f32 / self.rate as f32
-    }
-
-    /// Momentary loudness values in LUFS gathered so far.
-    pub fn values(&self) -> &[f32] {
-        &self.values
-    }
-
-    pub fn ramps(&self) -> (Ramp, Ramp) {
-        extract_ramps(&self.values, LOUDNESS_STEP_SECS, self.duration_secs())
-    }
-}
-
 /// Measures the loudness ramps the way the reference player does: on the
 /// mono 11,025 Hz analysis signal, one momentary reading every 1,102
 /// samples (a tenth of a second).
@@ -254,9 +182,6 @@ pub struct TrackProfile {
     pub frames_total: u64,
     pub start_ramp: Ramp,
     pub end_ramp: Ramp,
-    /// Normalization gain applied to the track, in dB. Zero when volume
-    /// normalization is off.
-    pub gain_db: f32,
     /// Loudness of the whole track (EBU R128, integrated), in LUFS.
     /// `None` when it was not measured or the track is silent.
     pub loudness_lufs: Option<f32>,
@@ -306,29 +231,5 @@ mod tests {
         let (start, end) = extract_ramps(&l, 0.1, 30.0);
         assert_eq!(time_for_loudness(&start, -16.0), 0.0);
         assert!(time_for_loudness(&end, -16.0) <= 0.11);
-    }
-
-    #[test]
-    fn ramp_text_round_trips() {
-        let ramp = vec![RampPoint { db: -51.0, t: 0.0 }, RampPoint { db: -15.5, t: 2.3 }];
-        assert_eq!(parse_ramp(&format_ramp(&ramp)), ramp);
-        assert_eq!(parse_ramp("junk;1 2;;3"), vec![RampPoint { db: 1.0, t: 2.0 }]);
-    }
-
-    #[test]
-    fn meter_reads_a_steady_tone() {
-        let rate = 48000;
-        let mut m = LoudnessMeter::new(rate);
-        let tone: Vec<f32> = (0..rate * 2)
-            .flat_map(|i| {
-                let s = 0.25 * (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / rate as f32).sin();
-                [s, s]
-            })
-            .collect();
-        m.push(&tone);
-        assert_eq!(m.values().len(), 20);
-        // A 1 kHz sine at -12 dBFS peak in both channels reads about -12 LUFS.
-        let last = *m.values().last().unwrap();
-        assert!((last - (-12.0)).abs() < 1.0, "{last}");
     }
 }

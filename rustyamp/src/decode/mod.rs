@@ -174,11 +174,6 @@ impl PcmSource for FileSource {
     }
 }
 
-/// Decodes a whole file to measure its length and loudness ramps.
-pub fn analyze(path: &Path, out_rate: u32) -> Result<TrackProfile, DecodeError> {
-    Ok(analyze_full(path, out_rate)?.0)
-}
-
 /// Decodes a whole file once and returns both its loudness ramps and its
 /// edge analysis (tempo, beats, key, structure and level curves).
 pub fn analyze_full(
@@ -275,7 +270,7 @@ pub fn analyze_ends(
     collector.push(&mono);
     let (start_ramp, end_ramp) = meter.ramps();
     let profile =
-        TrackProfile { rate: out_rate, frames_total, start_ramp, end_ramp, gain_db: 0.0, loudness_lufs: None, peak: None };
+        TrackProfile { rate: out_rate, frames_total, start_ramp, end_ramp, loudness_lufs: None, peak: None };
     Some((profile, collector.finish()))
 }
 
@@ -319,7 +314,7 @@ pub fn analyze_source(
     let (start_ramp, end_ramp) = meter.ramps();
     let (loudness_lufs, peak) = loudness.finish();
     let profile =
-        TrackProfile { rate: out_rate, frames_total, start_ramp, end_ramp, gain_db: 0.0, loudness_lufs, peak };
+        TrackProfile { rate: out_rate, frames_total, start_ramp, end_ramp, loudness_lufs, peak };
     Some((profile, collector.finish()))
 }
 

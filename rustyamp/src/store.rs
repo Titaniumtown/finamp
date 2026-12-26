@@ -29,6 +29,7 @@
 //! once, are safe: an entry is either the whole of what one of them wrote
 //! or absent. Only files this module made are ever removed.
 
+use crate::Held as _;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -370,12 +371,12 @@ impl Namespace {
     }
 
     fn keeps(&self) -> Keep {
-        *self.keep.lock().unwrap_or_else(|p| p.into_inner())
+        *self.keep.held()
     }
 
     /// Changes how much is kept, from the next write on.
     pub fn set_keep(&self, keep: Keep) {
-        let mut now = self.keep.lock().unwrap_or_else(|p| p.into_inner());
+        let mut now = self.keep.held();
         if *now != keep {
             *now = keep;
             self.written.store(NEVER_SWEPT, Ordering::Relaxed);

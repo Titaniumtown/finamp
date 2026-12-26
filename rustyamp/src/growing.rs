@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use crate::Held as _;
 use crate::decode::ByteSource;
 use crate::error::{Error, ErrorKind};
 use crate::store::{read_at, write_at, Namespace, Partial, Unsealed};
@@ -137,7 +138,7 @@ struct Shared {
 
 impl Shared {
     fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.state.held()
     }
 
     fn fail(&self, error: Error) {
@@ -357,7 +358,7 @@ impl Filler {
     /// Has `call` called whenever a reader starts to wait for bytes, for
     /// a fetcher that sleeps to be woken by.
     pub fn on_wait(&self, call: impl Fn() + Send + Sync + 'static) {
-        *self.shared.on_wait.lock().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(call));
+        *self.shared.on_wait.held() = Some(Box::new(call));
     }
 
     /// While `cut` is set, a read of bytes that are not there fails at
@@ -525,7 +526,7 @@ impl GrowingBytes {
         }
         if !state.waiting.iter().any(|w| w.0 == self.id) {
             state.waiting.push((self.id, offset));
-            if let Some(call) = self.shared.on_wait.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+            if let Some(call) = self.shared.on_wait.held().as_ref() {
                 call();
             }
         }
@@ -603,7 +604,7 @@ impl ByteSource for GrowingBytes {
             }
             if !state.waiting.iter().any(|w| w.0 == self.id) {
                 state.waiting.push((self.id, offset));
-                if let Some(call) = self.shared.on_wait.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+                if let Some(call) = self.shared.on_wait.held().as_ref() {
                     call();
                 }
             }
@@ -620,7 +621,7 @@ impl ByteSource for GrowingBytes {
         let there = state.wake_at.take_if(|at| *at <= offset + want as u64).is_some();
         drop(state);
         if there {
-            if let Some(call) = self.shared.on_wait.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+            if let Some(call) = self.shared.on_wait.held().as_ref() {
                 call();
             }
         }

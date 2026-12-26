@@ -290,15 +290,6 @@ impl Shaper {
         }
     }
 
-    pub fn side(&self) -> Side {
-        self.side
-    }
-
-    /// The plan-time span `(from, to)` in which the shaper does anything.
-    pub fn active_window(&self) -> (f64, f64) {
-        self.window
-    }
-
     /// Clears all filter memory. Call after a seek; `process` also does it
     /// by itself when a block does not start where the last one ended.
     pub fn reset(&mut self) {

@@ -12,6 +12,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
+use crate::Held as _;
 use crate::error::{Error, ErrorKind};
 use crate::cache::{keep, stored, TrackAnalysis};
 use crate::decode::analyze_source;
@@ -124,7 +125,7 @@ struct Shared {
 
 impl Shared {
     fn with<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
-        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = self.state.held();
         let r = f(&mut state);
         drop(state);
         self.changed.notify_all();
@@ -234,7 +235,7 @@ fn work(shared: &Shared, rate: u32, cache: Option<&Namespace>, events: &Sender<A
     loop {
         // The next track: one wanted soon, else background work.
         let (job, urgency) = {
-            let mut state = shared.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state = shared.state.held();
             loop {
                 if state.stop {
                     return;
@@ -307,7 +308,7 @@ fn analyse(shared: &Shared, rate: u32, cache: Option<&Namespace>, job: &Analysis
             Err(error) => return Outcome::Failed(error),
         };
         let mut keep_going = || {
-            let mut state = shared.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state = shared.state.held();
             loop {
                 match state.verdict(urgency) {
                     Verdict::Go => return true,
@@ -333,7 +334,7 @@ fn analyse(shared: &Shared, rate: u32, cache: Option<&Namespace>, job: &Analysis
     };
     // Asked before every block: wait while held, stop when told to.
     let mut keep_going = || {
-        let mut state = shared.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = shared.state.held();
         loop {
             match state.verdict(urgency) {
                 Verdict::Go => return true,
@@ -354,7 +355,13 @@ fn analyse(shared: &Shared, rate: u32, cache: Option<&Namespace>, job: &Analysis
         }
         Ok(Some((profile, edges))) => {
             let fresh = TrackAnalysis { profile, edges };
-            Outcome::Done(place.map_or_else(|| fresh.clone(), |(cache, key)| keep(cache, key, fresh.clone())), false)
+            {
+                let kept = match place {
+                    Some((cache, key)) => keep(cache, key, fresh),
+                    None => fresh,
+                };
+                Outcome::Done(kept, false)
+            }
         }
         Ok(None) => Outcome::Stopped,
         Err(_) => Outcome::Failed(Error::new(ErrorKind::Damaged, "the analysis failed on this file")),

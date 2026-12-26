@@ -130,9 +130,6 @@ pub struct QueueMixer {
     stamps: Vec<u64>,
     scratch: Vec<f32>,
     dying: Option<Dying>,
-    paused: bool,
-    /// Output gain, ramped to 0 when pausing and back to 1 on resume.
-    pause_gain: f32,
     /// Finished decks and transitions waiting to be freed outside `render`.
     retired: Vec<Retired>,
 }
@@ -153,8 +150,6 @@ const SCRATCH_FRAMES: usize = 8192;
 
 /// Length of the fade used when a track is cut short, in seconds.
 const CUT_FADE: f64 = 0.05;
-/// Length of the fade into and out of pause, in seconds.
-const PAUSE_FADE: f64 = 0.02;
 
 /// A join with no overlap and no shaping: it changes no sample.
 fn is_bare(tr: &PlannedTransition) -> bool {
@@ -175,8 +170,6 @@ impl QueueMixer {
             scratch: vec![0.0; SCRATCH_FRAMES * CHANNELS],
             retired: Vec::with_capacity(RETIRED_ROOM),
             dying: None,
-            paused: false,
-            pause_gain: 1.0,
         }
     }
 
@@ -249,16 +242,6 @@ impl QueueMixer {
                 r.outgoing = None;
             }
         }
-    }
-
-    /// Pauses or resumes. Both tracks of a running transition stop and
-    /// continue together, exactly where they were.
-    pub fn set_paused(&mut self, paused: bool) {
-        self.paused = paused;
-    }
-
-    pub fn is_paused(&self) -> bool {
-        self.paused
     }
 
     /// Jumps to the lined-up track now. If its transition has not started
@@ -502,33 +485,7 @@ impl QueueMixer {
 
     /// Fills `out` (interleaved stereo). Silence is written when idle.
     pub fn render(&mut self, out: &mut [f32]) {
-        let frames = out.len() / CHANNELS;
-        let fade = (PAUSE_FADE * self.rate as f64).max(1.0) as f32;
-        // When pausing, only the frames of the fade-out are consumed.
-        let live = if self.paused { ((self.pause_gain * fade).ceil() as usize).min(frames) } else { frames };
-        out[live * CHANNELS..].fill(0.0);
-        if live == 0 {
-            return;
-        }
-        let out = &mut out[..live * CHANNELS];
         self.mix(out, false);
-        self.clock += (frames - live) as u64;
-
-        // Ramp into or out of pause.
-        let target = if self.paused { 0.0 } else { 1.0 };
-        if self.pause_gain != target {
-            let step = 1.0 / fade;
-            for frame in out.chunks_exact_mut(CHANNELS) {
-                self.pause_gain = if self.paused {
-                    (self.pause_gain - step).max(0.0)
-                } else {
-                    (self.pause_gain + step).min(1.0)
-                };
-                for v in frame {
-                    *v *= self.pause_gain;
-                }
-            }
-        }
     }
 
     /// Like [`render`](Self::render), but stops where the lined-up track
@@ -536,10 +493,6 @@ impl QueueMixer {
     /// before another frame is rendered: its transition may be due at
     /// once. Returns the frames rendered; call again for the rest.
     pub fn render_part(&mut self, out: &mut [f32]) -> usize {
-        if self.paused || self.pause_gain != 1.0 {
-            self.render(out);
-            return out.len() / CHANNELS;
-        }
         self.mix(out, true)
     }
 
@@ -714,38 +667,6 @@ mod tests {
         let mut buf = vec![0.0; frames * CHANNELS];
         m.render(&mut buf);
         buf.iter().step_by(CHANNELS).copied().collect()
-    }
-
-    #[test]
-    fn pause_freezes_and_resumes_in_place() {
-        let mut m = QueueMixer::new(1000);
-        m.play_now(1, Tape::new(0.5, 10_000), 10_000);
-        pull(&mut m, 500);
-        m.set_paused(true);
-        let fade = pull(&mut m, 100);
-        assert_eq!(*fade.last().unwrap(), 0.0);
-        assert!(fade[0] > 0.0 && fade[0] < 0.5);
-        let at = m.current_position().unwrap().1;
-        assert!(pull(&mut m, 300).iter().all(|v| *v == 0.0));
-        assert_eq!(m.current_position().unwrap().1, at, "nothing is consumed while paused");
-        m.set_paused(false);
-        let back = pull(&mut m, 100);
-        assert!(back[0] < 0.5);
-        assert_eq!(*back.last().unwrap(), 0.5);
-    }
-
-    #[test]
-    fn pause_during_a_transition_holds_both_tracks() {
-        let mut m = QueueMixer::new(1000);
-        m.play_now(1, Tape::new(0.25, 3000), 3000);
-        m.set_next(2, Tape::new(0.5, 3000), 3000, Plan { overlap: 2.0, ..Default::default() });
-        pull(&mut m, 1500);
-        m.set_paused(true);
-        pull(&mut m, 2000);
-        m.set_paused(false);
-        pull(&mut m, 100);
-        // Still inside the overlap: both sound.
-        assert_eq!(pull(&mut m, 10)[5], 0.75);
     }
 
     #[test]

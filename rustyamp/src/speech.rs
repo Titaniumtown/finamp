@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::Held as _;
 use crate::error::Trouble;
 use crate::source::{PcmSource, SourceFormat};
 use crate::CHANNELS;
@@ -56,7 +57,7 @@ pub struct Cuts(Arc<Mutex<VecDeque<(u64, u64)>>>);
 impl Cuts {
     /// The frame of the track that `frame` of what is left of it is.
     pub fn track_frame(&self, frame: u64) -> u64 {
-        let marks = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let marks = self.0.held();
         let at = marks.partition_point(|(out, _)| *out <= frame);
         match at.checked_sub(1).and_then(|i| marks.get(i)) {
             Some((out, track)) => track + (frame - out),
@@ -65,7 +66,7 @@ impl Cuts {
     }
 
     fn mark(&self, out: u64, track: u64) {
-        let mut marks = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut marks = self.0.held();
         if marks.len() >= MOST_CUTS {
             marks.pop_front();
         }
@@ -73,7 +74,7 @@ impl Cuts {
     }
 
     fn clear(&self) {
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        self.0.held().clear();
     }
 }
 

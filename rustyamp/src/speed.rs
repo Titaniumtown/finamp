@@ -11,6 +11,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::Held as _;
 use crate::error::Trouble;
 use crate::source::{PcmSource, SourceFormat};
 use crate::speech::Cuts;
@@ -71,7 +72,7 @@ impl Place {
 
     /// The same before what was cut is put back.
     fn uncut_frame(&self, played: u64) -> u64 {
-        let (out, track, speed) = *self.at.lock().unwrap_or_else(|p| p.into_inner());
+        let (out, track, speed) = *self.at.held();
         if played >= out {
             track + ((played - out) as f64 * speed).round() as u64
         } else {
@@ -85,7 +86,7 @@ impl Place {
     }
 
     fn set(&self, out: u64, track: u64, speed: f64) {
-        *self.at.lock().unwrap_or_else(|p| p.into_inner()) = (out, track, speed);
+        *self.at.held() = (out, track, speed);
     }
 }
 

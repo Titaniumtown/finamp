@@ -33,5 +33,18 @@ pub mod source;
 pub mod sweeter;
 pub mod threads;
 
+/// Taking a lock whatever became of who had it before: nothing in here is
+/// left half changed by a thread that gives up.
+#[doc(hidden)]
+pub trait Held<T> {
+    fn held(&self) -> std::sync::MutexGuard<'_, T>;
+}
+
+impl<T> Held<T> for std::sync::Mutex<T> {
+    fn held(&self) -> std::sync::MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
 /// The engine mixes in interleaved stereo throughout.
 pub const CHANNELS: usize = 2;

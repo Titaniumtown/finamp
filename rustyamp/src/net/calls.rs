@@ -17,6 +17,8 @@ use reqwest::Method;
 use tokio::task::AbortHandle;
 use tokio::time::timeout;
 
+use crate::Held as _;
+use super::fetch::said;
 use super::line::{header_map, Line};
 use super::NetOptions;
 use crate::error::{Error, ErrorKind};
@@ -112,7 +114,7 @@ static ALL: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
 static CHANGED_AT: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 
 fn changes() -> MutexGuard<'static, BTreeMap<String, u64>> {
-    CHANGED_AT.lock().unwrap_or_else(|p| p.into_inner())
+    CHANGED_AT.held()
 }
 
 fn changed_at(url: &str) -> u64 {
@@ -156,7 +158,7 @@ impl Calls {
             confirmed: Mutex::default(),
             on_change: Mutex::default(),
         });
-        let mut all = ALL.lock().unwrap_or_else(|p| p.into_inner());
+        let mut all = ALL.held();
         all.retain(|one| one.strong_count() > 0);
         all.push(Arc::downgrade(&shared));
         Ok(Self(shared))
@@ -166,7 +168,7 @@ impl Calls {
     /// answer that was given turns out not to hold any more. Asking again
     /// gives the new one.
     pub fn on_change(&self, call: impl Fn(&str, &[String]) + Send + Sync + 'static) {
-        *self.0.on_change.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(call));
+        *self.0.on_change.held() = Some(Arc::new(call));
     }
 
     /// How many requests have really been sent, for tests and figures.
@@ -185,7 +187,7 @@ impl Calls {
             format!("kept {}", call.keep)
         } else if reads { key.clone() } else { format!("{id} {key}") };
         {
-            let mut going = shared.going.lock().unwrap_or_else(|p| p.into_inner());
+            let mut going = shared.going.held();
             // One sent before something was changed will not do.
             // Nor, for one who wants it fresh, one that is answered already.
             let outdated = |there: &Going| {
@@ -218,7 +220,7 @@ impl Calls {
                 Some((answer, _)) => done(Ok(answer)),
                 // Gone meanwhile: the server is asked after all.
                 None => {
-                    let mut going = shared.going.lock().unwrap_or_else(|p| p.into_inner());
+                    let mut going = shared.going.held();
                     start(&shared, &mut going, format!("{id} {key}"), key, call, id, Box::new(done));
                 }
             }
@@ -240,7 +242,7 @@ impl Calls {
     /// Nobody waits for the calls with this tag any more, whoever sent
     /// them: they fail at once.
     pub fn cancel_tag(tag: &str) {
-        let all = ALL.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let all = ALL.held().clone();
         for shared in all.iter().filter_map(Weak::upgrade) {
             for (_, _, done) in shared.let_go(|_, waiting| waiting == tag) {
                 done(Err(Error::new(ErrorKind::Other, "broken off")));
@@ -277,7 +279,7 @@ impl Shared {
     /// for then is broken off.
     fn let_go(&self, which: impl Fn(u64, &str) -> bool) -> Vec<(u64, String, Done)> {
         let mut gone = Vec::new();
-        let mut going = self.going.lock().unwrap_or_else(|p| p.into_inner());
+        let mut going = self.going.held();
         going.retain(|_, there| {
             let before = gone.len();
             gone.extend(there.waiting.extract_if(.., |(id, tag, _)| which(*id, tag)));
@@ -293,19 +295,19 @@ impl Shared {
     /// Everybody who waits for `alike` is given `outcome`, the last of them
     /// the thing itself.
     fn give(&self, alike: &str, outcome: Result<Answer, Error>) {
-        let there = self.going.lock().unwrap_or_else(|p| p.into_inner()).remove(alike);
+        let there = self.going.held().remove(alike);
         hand_out(there.map(|there| there.waiting).unwrap_or_default(), outcome);
     }
 
     fn confirmed_at(&self, key: &str) -> u64 {
-        self.confirmed.lock().unwrap_or_else(|p| p.into_inner()).get(key).copied().unwrap_or(0)
+        self.confirmed.held().get(key).copied().unwrap_or(0)
     }
 
     /// Gives `answer` to those who wait for `alike` now, and to those who
     /// come until it is written down.
     fn give_early(&self, alike: &str, answer: &Answer) {
         let waiting = {
-            let mut going = self.going.lock().unwrap_or_else(|p| p.into_inner());
+            let mut going = self.going.held();
             let Some(there) = going.get_mut(alike) else { return };
             there.behind = true;
             there.answer = Some(Answer { remembered: true, ..answer.clone() });
@@ -327,7 +329,7 @@ fn hand_out(mut waiting: Vec<(u64, String, Done)>, outcome: Result<Answer, Error
 
 impl Drop for Calls {
     fn drop(&mut self) {
-        let mut going = self.0.going.lock().unwrap_or_else(|p| p.into_inner());
+        let mut going = self.0.going.held();
         for there in going.values() {
             if let Some(task) = &there.task {
                 task.abort();
@@ -388,7 +390,7 @@ async fn run(shared: Arc<Shared>, call: Call, key: String, alike: String) {
             let at = written.max(shared.confirmed_at(&key));
             let new = now().saturating_sub(at) < NEW.as_millis() as u64;
             let waiting = {
-                let mut going = shared.going.lock().unwrap_or_else(|p| p.into_inner());
+                let mut going = shared.going.held();
                 if new {
                     going.remove(&alike).map(|there| there.waiting)
                 } else {
@@ -407,7 +409,7 @@ async fn run(shared: Arc<Shared>, call: Call, key: String, alike: String) {
         }
     }
     let begun = now();
-    if let Some(there) = shared.going.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&alike) {
+    if let Some(there) = shared.going.held().get_mut(&alike) {
         there.begun = begun;
     }
     let outcome = ask(&shared.line, &call).await;
@@ -426,7 +428,7 @@ async fn run(shared: Arc<Shared>, call: Call, key: String, alike: String) {
                 given.body == answer.body && now().saturating_sub(*at) < WRITTEN_AGAIN.as_millis() as u64
             });
             if holds {
-                let mut confirmed = shared.confirmed.lock().unwrap_or_else(|p| p.into_inner());
+                let mut confirmed = shared.confirmed.held();
                 if confirmed.len() >= 4096 {
                     confirmed.clear();
                 }
@@ -435,9 +437,9 @@ async fn run(shared: Arc<Shared>, call: Call, key: String, alike: String) {
                 save(&shared, saved, &key, answer).await;
             }
             if differs {
-                let told = shared.on_change.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                let told = shared.on_change.held().clone();
                 if let Some(told) = told {
-                    let mut tags = shared.going.lock().unwrap_or_else(|p| p.into_inner()).get(&alike).map(|there| there.given.clone()).unwrap_or_default();
+                    let mut tags = shared.going.held().get(&alike).map(|there| there.given.clone()).unwrap_or_default();
                     tags.retain(|tag| !tag.is_empty());
                     told(&call.url, &tags);
                 }
@@ -445,16 +447,6 @@ async fn run(shared: Arc<Shared>, call: Call, key: String, alike: String) {
         }
     }
     shared.give(&alike, outcome);
-}
-
-pub(crate) fn said(e: reqwest::Error) -> Error {
-    let what = if e.is_connect() { "could not reach the server" } else { "the connection failed" };
-    let e = e.without_url();
-    let mut source: &dyn std::error::Error = &e;
-    while let Some(inner) = source.source() {
-        source = inner;
-    }
-    Error::new(ErrorKind::Io, format!("{what} ({source})"))
 }
 
 async fn ask(line: &Line, call: &Call) -> Result<Answer, Error> {
@@ -472,7 +464,7 @@ async fn ask(line: &Line, call: &Call) -> Result<Answer, Error> {
         // The way the tracks come, where that is over HTTP/3.
         let server = super::fetch::quic::server_of(&call.url);
         let works = |server: &str| {
-            line.quic.lock().unwrap_or_else(|p| p.into_inner()).get(server) == Some(&super::Quic::Works)
+            line.quic.held().get(server) == Some(&super::Quic::Works)
         };
         if server.as_deref().is_some_and(works) {
             let mut quick = make()?;

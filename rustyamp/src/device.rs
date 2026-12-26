@@ -15,6 +15,7 @@ use cpal::{
     SupportedStreamConfig, SupportedStreamConfigRange,
 };
 
+use crate::Held as _;
 use crate::output::{Output, OutputChange, SharedDrain};
 use crate::CHANNELS;
 
@@ -107,17 +108,17 @@ impl DeviceControl {
     /// (handed to the hardware seconds ahead), "power_saving", "normal"
     /// or "low_latency". Empty elsewhere and while nothing is open.
     pub fn way(&self) -> &'static str {
-        *self.way.lock().unwrap_or_else(|p| p.into_inner())
+        *self.way.held()
     }
 
     fn plays(&self, way: &'static str) {
-        *self.way.lock().unwrap_or_else(|p| p.into_inner()) = way;
+        *self.way.held() = way;
     }
 
     /// Takes effect at the engine's next look at its output: playback
     /// carries on from where the listener was.
     pub fn choose(&self, choice: OutputChoice) {
-        let mut now = self.choice.lock().unwrap_or_else(|p| p.into_inner());
+        let mut now = self.choice.held();
         if *now != choice {
             *now = choice;
             self.changed.store(true, Ordering::Release);
@@ -126,11 +127,11 @@ impl DeviceControl {
 
     /// The output in use, at the rate it was opened at.
     pub fn current(&self) -> Option<OutputInfo> {
-        self.now.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        self.now.held().clone()
     }
 
     pub fn choice(&self) -> OutputChoice {
-        self.choice.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        self.choice.held().clone()
     }
 }
 
@@ -221,7 +222,7 @@ impl DeviceOutput {
     fn probe(&mut self) -> Result<DeviceFormat, String> {
         let asked = self.asked;
         let (format, info) = self.ask(|tx| Request::Probe(asked, true, tx))??;
-        *self.control.now.lock().unwrap_or_else(|p| p.into_inner()) = Some(info);
+        *self.control.now.held() = Some(info);
         self.gives.clear();
         self.gives.push((asked, format.rate));
         Ok(format)

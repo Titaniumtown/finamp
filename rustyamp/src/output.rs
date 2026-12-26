@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use rtrb::{Consumer, Producer, RingBuffer};
 
+use crate::Held as _;
 use crate::CHANNELS;
 
 /// Length of the fade when pausing, resuming or dropping buffered audio.
@@ -349,7 +350,7 @@ impl Shared {
     }
 
     fn heard_by_clock(&self) -> u64 {
-        let (frame, since) = *self.clock.lock().unwrap_or_else(|p| p.into_inner());
+        let (frame, since) = *self.clock.held();
         let moved = since.map_or(0, |since| (since.elapsed().as_secs_f64() * f64::from(self.rate)) as u64);
         (frame + moved).min(self.taken_frames())
     }
@@ -440,7 +441,7 @@ impl Drain {
             || (self.taken_frames().saturating_sub(self.shared.latency_frames()), None),
             |(frame, at)| (frame, Some(at)),
         );
-        *self.shared.clock.lock().unwrap_or_else(|p| p.into_inner()) = clock;
+        *self.shared.clock.held() = clock;
         self.shared.clocked.store(true, Ordering::Release);
     }
 

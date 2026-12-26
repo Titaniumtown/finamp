@@ -33,6 +33,7 @@ use std::time::Duration;
 
 use tokio::sync::Notify;
 
+use crate::Held as _;
 use crate::error::Error;
 use line::Line;
 use meter::Meter;
@@ -314,7 +315,7 @@ impl Net {
         start: impl FnOnce() -> Result<fetch::Feed, Error>,
     ) -> Result<Arc<fetch::Feed>, Error> {
         let name = format!("{}\0{key}", cache.dir().display());
-        let mut feeds = self.0.feeds.lock().unwrap_or_else(|p| p.into_inner());
+        let mut feeds = self.0.feeds.held();
         if let Some(feed) = feeds.get(&name).and_then(|(feed, _)| feed.upgrade()).filter(|feed| !feed.failed()) {
             return Ok(feed);
         }
@@ -375,7 +376,7 @@ impl Net {
     pub fn set_budget(&self, id: &str, budget: Option<Budget>) {
         self.settle();
         {
-            let mut networks = self.0.networks.lock().unwrap_or_else(|p| p.into_inner());
+            let mut networks = self.0.networks.held();
             let known = networks.known.entry(id.to_string()).or_default();
             if budget.as_ref().map(|b| &b.period) != known.budget.as_ref().map(|b| &b.period) {
                 known.period_from = known.bytes;
@@ -391,7 +392,7 @@ impl Net {
     /// Has `call` called, with the network's name, when a budget is
     /// spent. It is called on the network's own thread: it must not wait.
     pub fn on_budget(&self, call: impl Fn(&str) + Send + Sync + 'static) {
-        *self.0.on_budget.lock().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(call));
+        *self.0.on_budget.held() = Some(Box::new(call));
     }
 
     /// The device has moved to another network: what was measured of
@@ -409,7 +410,7 @@ impl Net {
     pub fn set_network(&self, network: Network) {
         self.settle();
         let (was_offline, same) = {
-            let mut networks = self.0.networks.lock().unwrap_or_else(|p| p.into_inner());
+            let mut networks = self.0.networks.held();
             let same = networks.now.id == network.id && network.told_bits_per_second.is_none();
             if !same {
                 // What it carried the last time, unless told otherwise.
@@ -439,30 +440,30 @@ impl Net {
 
     #[cfg(feature = "http3")]
     pub(crate) fn quic(&self, server: &str) -> Option<Quic> {
-        self.0.line.quic.lock().unwrap_or_else(|p| p.into_inner()).get(server).copied()
+        self.0.line.quic.held().get(server).copied()
     }
 
     /// Every server and what is known of it.
     #[cfg(feature = "http3")]
     pub(crate) fn quic_all(&self) -> Vec<(String, Quic)> {
-        self.0.line.quic.lock().unwrap_or_else(|p| p.into_inner()).iter().map(|(k, v)| (k.clone(), *v)).collect()
+        self.0.line.quic.held().iter().map(|(k, v)| (k.clone(), *v)).collect()
     }
 
     #[cfg(feature = "http3")]
     pub(crate) fn forget_quic(&self, server: &str) {
-        self.0.line.quic.lock().unwrap_or_else(|p| p.into_inner()).remove(server);
+        self.0.line.quic.held().remove(server);
     }
 
     #[cfg(feature = "http3")]
     pub(crate) fn set_quic(&self, server: &str, state: Quic) {
-        self.0.line.quic.lock().unwrap_or_else(|p| p.into_inner()).insert(server.to_string(), state);
+        self.0.line.quic.held().insert(server.to_string(), state);
     }
 
     /// The servers that are being talked to over HTTP/3.
     pub fn http3_servers(&self) -> Vec<String> {
         #[cfg(feature = "http3")]
         {
-            let quic = self.0.line.quic.lock().unwrap_or_else(|p| p.into_inner());
+            let quic = self.0.line.quic.held();
             return quic.iter().filter(|(_, state)| **state == Quic::Works).map(|(server, _)| server.clone()).collect();
         }
         #[cfg(not(feature = "http3"))]
@@ -498,10 +499,10 @@ impl Net {
             let before = self.0.budget_left.fetch_sub(bytes as i64, Ordering::AcqRel);
             if before > 0 && before <= bytes as i64 {
                 let id = {
-                    let networks = self.0.networks.lock().unwrap_or_else(|p| p.into_inner());
+                    let networks = self.0.networks.held();
                     networks.now.id.clone().unwrap_or_else(|| UNNAMED.to_string())
                 };
-                if let Some(call) = self.0.on_budget.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+                if let Some(call) = self.0.on_budget.held().as_ref() {
                     call(&id);
                 }
             }
@@ -516,7 +517,7 @@ impl Net {
     /// carried when last measured.
     pub fn usage(&self) -> Vec<NetworkUse> {
         self.settle();
-        let networks = self.0.networks.lock().unwrap_or_else(|p| p.into_inner());
+        let networks = self.0.networks.held();
         networks
             .known
             .iter()
@@ -552,7 +553,7 @@ impl Net {
 impl Inner {
     /// Works out what is left of the budget of the network in use.
     fn budgeted(&self) {
-        let networks = self.networks.lock().unwrap_or_else(|p| p.into_inner());
+        let networks = self.networks.held();
         let id = networks.now.id.as_deref().unwrap_or(UNNAMED);
         let left = networks.known.get(id).and_then(|known| {
             let budget = known.budget.as_ref()?;
@@ -564,7 +565,7 @@ impl Inner {
 
     /// Puts what has been fetched and measured to the network's name.
     fn settle(&self) {
-        let mut networks = self.networks.lock().unwrap_or_else(|p| p.into_inner());
+        let mut networks = self.networks.held();
         let id = networks.now.id.clone().unwrap_or_else(|| UNNAMED.to_string());
         let bytes = self.uncounted.swap(0, Ordering::AcqRel);
         // Only what was measured: a figure that was told is not learnt.
@@ -579,7 +580,7 @@ impl Inner {
     fn remember(&self) {
         self.settle();
         let Some(memory) = self.options.memory.as_ref() else { return };
-        let networks = self.networks.lock().unwrap_or_else(|p| p.into_inner());
+        let networks = self.networks.held();
         let known: serde_json::Map<String, serde_json::Value> = networks
             .known
             .iter()
