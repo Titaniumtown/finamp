@@ -359,6 +359,100 @@ if session:
     finally:
         link.terminate()
 
+# A long queue is taken whole, and only what comes soon is looked at.
+command(handle, op="network", online=True)
+command(handle, op="fades", mode="off")
+wait.seen = len(events)
+seen = wait.seen
+begun = time.time()
+long_queue = [{"id": 100 + n, "path": files[n % 3]} for n in range(51)]
+ok = command(handle, op="set_queue", items=long_queue, index=0, position_ms=0) == 0
+took = time.time() - begun
+wait(lambda e: e["event"] == "analysed" and e["id"] == 103, 60.0)
+time.sleep(0.5)
+looked_at = {e["id"] for e in events[seen:] if e["event"] == "analysed"}
+say(ok and took < 0.2 and looked_at <= {100, 101, 102, 103} and 103 in looked_at, f"fifty tracks are taken in {1000 * took:.0f} ms, and the next three analysed: {looked_at}")
+for n in range(1, 6):
+    command(handle, op="next")
+    wait(lambda e: e["event"] == "now_playing" and e["id"] == 100 + n)
+further = wait(lambda e: e["event"] == "analysed" and e["id"] == 108, 60.0)
+say(further and position(handle)[0] == 105, "and those after them as playback goes on, without a word from the application")
+
+# The application's own line to its server.
+import http.server
+asked = []
+
+
+class Answers(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def answer(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        asked.append((self.command, self.path, self.headers.get("X-Token"), body, self.client_address))
+        self.send_response(404 if self.path == "/none" else 200)
+        self.send_header("Content-Length", str(len(body) + 2))
+        self.end_headers()
+        self.wfile.write(b"<" + body + b">")
+
+    do_GET = do_POST = answer
+
+    def log_message(self, *_):
+        pass
+
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Answers)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+base = f"http://127.0.0.1:{server.server_port}"
+ANSWERED = ctypes.CFUNCTYPE(None, ctypes.c_uint64, ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t)
+lib.rustyamp_link_new.restype = ctypes.c_void_p
+lib.rustyamp_link_new.argtypes = [ctypes.c_char_p, ANSWERED]
+lib.rustyamp_link_command.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+lib.rustyamp_link_send.restype = ctypes.c_uint64
+lib.rustyamp_link_send.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t]
+lib.rustyamp_link_cancel.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+lib.rustyamp_link_free.argtypes = [ctypes.c_void_p]
+lib.rustyamp_free_bytes.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+answers = {}
+
+
+@ANSWERED
+def answered(number, status, text, body, length):
+    head = ctypes.string_at(text).decode()
+    data = ctypes.string_at(body, length) if body else b""
+    lib.rustyamp_free_string(text)
+    lib.rustyamp_free_bytes(body, length)
+    answers[number] = (status, head, data)
+
+
+def until(test, seconds=10.0):
+    deadline = time.time() + seconds
+    while time.time() < deadline and not test():
+        time.sleep(0.01)
+    return test()
+
+
+link = lib.rustyamp_link_new(json.dumps({"cache_dir": cache, "reports": True}).encode(), answered)
+send = lambda body=b"", **fields: lib.rustyamp_link_send(link, json.dumps(fields).encode(), body, len(body))
+tell = lambda **fields: lib.rustyamp_link_command(link, json.dumps(fields).encode())
+one, two, three = send(b"abc", method="POST", url=base + "/a", headers={"X-Token": "t"}), send(url=base + "/none"), send(url="http://127.0.0.1:1/")
+until(lambda: len(answers) == 3)
+say(answers.get(one, [])[0::2] == (200, b"<abc>") and [a[2] for a in asked if a[1] == "/a"] == ["t"] and answers[two][0] == 404 and answers[three][0] == 0,
+    f"requests are answered, and a server that is not there is said to be: {answers.get(three)}")
+say(send() == 0 and tell(op="nonsense") == -1 and tell(op="remote", path="/socket") == -1, "what makes no sense is refused")
+asked.clear()
+tell(op="configure", server=base, headers={"X-Token": "u"}, account="me")
+tell(op="report", path="/start", body={"ItemId": "x"}, counts=True, repeat={"path": "/progress", "body": {"ItemId": "x"}, "seconds": 5})
+until(lambda: len(asked) >= 2, 8.0)
+place = position(handle)
+told = json.loads(asked[1][3]) if len(asked) > 1 else {}
+say(asked[0][1:3] == ("/start", "u") and told.get("IsPaused") is False and abs(told["PositionTicks"] / 1e7 - place[1]) < 1.5,
+    f"a report goes out, and later the place playback has got to: {told}, {place}")
+command(handle, op="pause")
+until(lambda: len(asked) >= 3, 8.0)
+say(len(asked) > 2 and json.loads(asked[2][3])["IsPaused"] is True, "and that it is paused")
+lib.rustyamp_link_free(link)
+say(True, "the line is closed")
+
 started = time.time()
 lib.rustyamp_free(handle)
 say(time.time() - started < 2.0, f"the engine stops in {1000 * (time.time() - started):.0f} ms")

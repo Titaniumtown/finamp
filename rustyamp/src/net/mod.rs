@@ -13,20 +13,28 @@
 //! * [`stream`]: a track offered in several qualities, played in the
 //!   best the connection carries and changed on the way if that changes.
 //! * [`jellyfin`]: the addresses a Jellyfin server offers a track at.
+//! * [`calls`]: the application's own requests, over the same connection.
+//! * [`reports`]: telling the server what is being listened to.
+//! * [`remote`]: the connection other devices control this one over.
 
 pub(crate) mod fetch;
 pub mod jellyfin;
+pub mod calls;
+pub(crate) mod line;
 pub mod meter;
+pub mod remote;
+pub mod reports;
 pub mod stream;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
-use std::thread::{self, JoinHandle, ThreadId};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Duration;
 
-use tokio::sync::{oneshot, Notify};
+use tokio::sync::Notify;
 
-use crate::error::{Error, ErrorKind};
+use crate::error::Error;
+use line::Line;
 use meter::Meter;
 
 /// One thing to ask a server for.
@@ -190,8 +198,9 @@ impl Default for NetOptions {
 }
 
 struct Inner {
-    handle: tokio::runtime::Handle,
-    client: reqwest::Client,
+    line: Arc<Line>,
+    /// Sent with every request to the server.
+    headers: reqwest::header::HeaderMap,
     meter: Meter,
     options: NetOptions,
     /// The most bits a second a track is to be fetched at; 0 for no limit.
@@ -215,12 +224,6 @@ struct Inner {
     /// Whether more connections bring a file in sooner on this
     /// network: 0 not known, 1 they do, 2 they do not.
     pub(crate) parallel_helps: std::sync::atomic::AtomicU8,
-    /// By server ("host:port"): see [`Quic`].
-    #[cfg(feature = "http3")]
-    quic: Mutex<std::collections::HashMap<String, Quic>>,
-    /// By server: a request it answered over HTTP/3, to ask again.
-    #[cfg(feature = "http3")]
-    pub(crate) quic_asked: Mutex<std::collections::HashMap<String, Request>>,
     offline: AtomicBool,
     metered: AtomicBool,
     /// Bytes fetched over the network in use that are not yet in `networks`.
@@ -237,9 +240,6 @@ struct Inner {
     online_again: Notify,
     serial: AtomicU64,
     since: std::time::Instant,
-    stop: Mutex<Option<oneshot::Sender<()>>>,
-    thread: Mutex<Option<JoinHandle<()>>>,
-    thread_id: ThreadId,
 }
 
 /// The engine's network side. Cheap to clone; the thread stops when the
@@ -249,32 +249,12 @@ pub struct Net(Arc<Inner>);
 
 impl Net {
     pub fn new(options: NetOptions) -> Result<Self, Error> {
-        let (ready_tx, ready_rx) = mpsc::channel();
-        let (stop_tx, stop_rx) = oneshot::channel::<()>();
-        let for_client = options.clone();
-        let thread = thread::Builder::new()
-            .name("rustyamp-net".into())
-            .spawn(move || {
-                let runtime = match tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build() {
-                    Ok(runtime) => runtime,
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(Error::from(e).about("starting the network thread")));
-                        return;
-                    }
-                };
-                let client = runtime.block_on(async { client(&for_client) });
-                let _ = ready_tx.send(client.map(|client| (runtime.handle().clone(), client)));
-                // Runs the fetches until the engine's network side goes.
-                let _ = runtime.block_on(stop_rx);
-            })
-            .map_err(|e| Error::from(e).about("starting the network thread"))?;
-        let (handle, client) = ready_rx
-            .recv()
-            .map_err(|_| Error::new(ErrorKind::Other, "the network thread did not start"))??;
+        let line = Line::open(&options)?;
+        let headers = line::header_map(&options.headers)?;
         let remembered = Networks { known: recall(options.memory.as_deref()), ..Networks::default() };
         let net = Self(Arc::new(Inner {
-            handle,
-            client,
+            line,
+            headers,
             meter: Meter::new(options.told_bits_per_second),
             options,
             ceiling: AtomicU64::new(0),
@@ -283,10 +263,6 @@ impl Net {
             feeds: Mutex::new(std::collections::HashMap::new()),
             networks: Mutex::new(remembered),
             parallel_helps: std::sync::atomic::AtomicU8::new(0),
-            #[cfg(feature = "http3")]
-            quic: Mutex::new(std::collections::HashMap::new()),
-            #[cfg(feature = "http3")]
-            quic_asked: Mutex::new(std::collections::HashMap::new()),
             offline: AtomicBool::new(false),
             metered: AtomicBool::new(false),
             uncounted: AtomicU64::new(0),
@@ -296,9 +272,6 @@ impl Net {
             online_again: Notify::new(),
             serial: AtomicU64::new(1),
             since: std::time::Instant::now(),
-            stop: Mutex::new(Some(stop_tx)),
-            thread_id: thread.thread().id(),
-            thread: Mutex::new(Some(thread)),
         }));
         net.0.budgeted();
         Ok(net)
@@ -312,12 +285,20 @@ impl Net {
         &self.0.options
     }
 
-    pub(crate) fn client(&self) -> &reqwest::Client {
-        &self.0.client
+    /// The headers `request` goes out with: the server's, and its own.
+    pub(crate) fn headers_for(&self, request: &Request) -> Result<reqwest::header::HeaderMap, Error> {
+        let mut headers = self.0.headers.clone();
+        headers.extend(line::header_map(&request.headers)?);
+        Ok(headers)
+    }
+
+    /// `request`, to be finished and given to [`Line::send`].
+    pub(crate) fn ask(&self, method: reqwest::Method, request: &Request) -> Result<reqwest::RequestBuilder, Error> {
+        Ok(self.0.line.client().request(method, &request.url).headers(self.headers_for(request)?))
     }
 
     pub(crate) fn handle(&self) -> &tokio::runtime::Handle {
-        &self.0.handle
+        &self.0.line.handle
     }
 
     pub(crate) fn turns(&self) -> &Mutex<Vec<std::sync::Weak<fetch::Control>>> {
@@ -442,6 +423,9 @@ impl Net {
         self.0.metered.store(network.metered, Ordering::Release);
         self.0.budgeted();
         if network.online && (was_offline || !same) {
+            if !same {
+                self.0.line.moved(network.id.as_deref());
+            }
             // Connections over HTTP/3 are carried over to the new
             // network, and looked at to see that they came through.
             #[cfg(feature = "http3")]
@@ -455,30 +439,30 @@ impl Net {
 
     #[cfg(feature = "http3")]
     pub(crate) fn quic(&self, server: &str) -> Option<Quic> {
-        self.0.quic.lock().unwrap_or_else(|p| p.into_inner()).get(server).copied()
+        self.0.line.quic.lock().unwrap_or_else(|p| p.into_inner()).get(server).copied()
     }
 
     /// Every server and what is known of it.
     #[cfg(feature = "http3")]
     pub(crate) fn quic_all(&self) -> Vec<(String, Quic)> {
-        self.0.quic.lock().unwrap_or_else(|p| p.into_inner()).iter().map(|(k, v)| (k.clone(), *v)).collect()
+        self.0.line.quic.lock().unwrap_or_else(|p| p.into_inner()).iter().map(|(k, v)| (k.clone(), *v)).collect()
     }
 
     #[cfg(feature = "http3")]
     pub(crate) fn forget_quic(&self, server: &str) {
-        self.0.quic.lock().unwrap_or_else(|p| p.into_inner()).remove(server);
+        self.0.line.quic.lock().unwrap_or_else(|p| p.into_inner()).remove(server);
     }
 
     #[cfg(feature = "http3")]
     pub(crate) fn set_quic(&self, server: &str, state: Quic) {
-        self.0.quic.lock().unwrap_or_else(|p| p.into_inner()).insert(server.to_string(), state);
+        self.0.line.quic.lock().unwrap_or_else(|p| p.into_inner()).insert(server.to_string(), state);
     }
 
     /// The servers that are being talked to over HTTP/3.
     pub fn http3_servers(&self) -> Vec<String> {
         #[cfg(feature = "http3")]
         {
-            let quic = self.0.quic.lock().unwrap_or_else(|p| p.into_inner());
+            let quic = self.0.line.quic.lock().unwrap_or_else(|p| p.into_inner());
             return quic.iter().filter(|(_, state)| **state == Quic::Works).map(|(server, _)| server.clone()).collect();
         }
         #[cfg(not(feature = "http3"))]
@@ -509,6 +493,7 @@ impl Net {
     /// Counts bytes fetched, for [`Net::usage`].
     pub(crate) fn count(&self, bytes: usize) {
         self.0.uncounted.fetch_add(bytes as u64, Ordering::Relaxed);
+        self.0.line.stirred.notify_waiters();
         if self.0.budget_left.load(Ordering::Relaxed) != i64::MAX {
             let before = self.0.budget_left.fetch_sub(bytes as i64, Ordering::AcqRel);
             if before > 0 && before <= bytes as i64 {
@@ -641,54 +626,7 @@ fn recall(memory: Option<&crate::store::Namespace>) -> std::collections::BTreeMa
 impl Drop for Inner {
     fn drop(&mut self) {
         self.remember();
-        if let Some(stop) = self.stop.lock().unwrap_or_else(|p| p.into_inner()).take() {
-            let _ = stop.send(());
-        }
-        let thread = self.thread.lock().unwrap_or_else(|p| p.into_inner()).take();
-        if let Some(thread) = thread {
-            // The last clone may be let go by a fetch, on the thread itself.
-            if thread::current().id() != self.thread_id {
-                let _ = thread.join();
-            }
-        }
     }
-}
-
-fn client(options: &NetOptions) -> Result<reqwest::Client, Error> {
-    use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-    let mut headers = HeaderMap::new();
-    for (name, value) in &options.headers {
-        let name = HeaderName::from_bytes(name.as_bytes())
-            .map_err(|_| Error::new(ErrorKind::Other, format!("{name}: not a header's name")))?;
-        let mut value = HeaderValue::from_str(value)
-            .map_err(|_| Error::new(ErrorKind::Other, format!("{name}: not a header's value")))?;
-        // Kept out of anything the client logs.
-        value.set_sensitive(true);
-        headers.insert(name, value);
-    }
-    let mut trusted = Vec::new();
-    for pem in &options.trusted_pem {
-        let certificate = reqwest::Certificate::from_pem(pem)
-            .map_err(|e| Error::new(ErrorKind::Other, format!("a certificate to trust could not be read: {e}")))?;
-        trusted.push(certificate);
-    }
-    let mut builder = reqwest::Client::builder();
-    if !trusted.is_empty() {
-        builder = builder.tls_certs_merge(trusted);
-    }
-    builder
-        .user_agent(options.user_agent.clone())
-        .default_headers(headers)
-        .connect_timeout(options.connect_timeout)
-        .read_timeout(options.quiet_timeout)
-        // A connection is kept for the next track, and the one after.
-        .pool_idle_timeout(Duration::from_secs(300))
-        .pool_max_idle_per_host(4)
-        .tcp_keepalive(Duration::from_secs(60))
-        .tcp_nodelay(true)
-        .http2_adaptive_window(true)
-        .build()
-        .map_err(|e| Error::new(ErrorKind::Other, format!("setting up the HTTP client: {}", e.without_url())))
 }
 
 /// Android: certificates are checked by the system, which needs to be

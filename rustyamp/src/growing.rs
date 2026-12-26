@@ -60,6 +60,8 @@ struct State {
     cut: bool,
     /// Where the last read ended.
     read_end: u64,
+    /// The fetcher is to be woken when a reader has come this far.
+    wake_at: Option<u64>,
     /// What the server said of the file, for taking the download up
     /// again another time.
     validator: Option<String>,
@@ -231,6 +233,7 @@ fn start(
             readers: 1,
             cut: false,
             read_end: 0,
+            wake_at: None,
         }),
         changed: Condvar::new(),
         entry,
@@ -360,6 +363,15 @@ impl Filler {
     /// Where the last read by any reader ended.
     pub fn read_end(&self) -> u64 {
         self.shared.state().read_end
+    }
+
+    /// Has what [`Filler::on_wait`] was given called as well when a reader
+    /// has read up to `offset`. True if one has already.
+    pub fn wake_at(&self, offset: u64) -> bool {
+        let mut state = self.shared.state();
+        let there = state.read_end >= offset;
+        state.wake_at = (!there).then_some(offset);
+        there
     }
 
     /// How many bytes from `offset` on are there.
@@ -599,7 +611,13 @@ impl ByteSource for GrowingBytes {
         state.waiting.retain(|w| w.0 != self.id);
         let want = ready.min(buf.len() as u64) as usize;
         state.read_end = offset + want as u64;
+        let there = state.wake_at.take_if(|at| *at <= offset + want as u64).is_some();
         drop(state);
+        if there {
+            if let Some(call) = self.shared.on_wait.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+                call();
+            }
+        }
         if want == 0 {
             return Ok(0);
         }
@@ -641,6 +659,7 @@ mod tests {
             readers: 0,
             cut: false,
             read_end: 0,
+            wake_at: None,
             validator: None,
             unproven: false,
         };

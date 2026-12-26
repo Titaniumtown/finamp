@@ -396,6 +396,30 @@ struct Status {
     decode_bursts: AtomicU64,
 }
 
+impl Status {
+    fn position(&self) -> Option<Position> {
+        let shared = self.output.lock().ok()?.clone()?;
+        // What a jump is dropping counts as gone already: the position is
+        // where playback goes on, also while the output is not running.
+        let cut = shared.cut_frames();
+        let heard = shared.taken_frames().saturating_sub(shared.latency_frames()).max(cut);
+        let markers = self.markers.lock().ok()?;
+        let since_cut = || markers.iter().filter(|m| m.fed >= cut);
+        let marker = since_cut()
+            .rev()
+            .find(|m| m.fed <= heard)
+            .or(since_cut().next())
+            .or(markers.iter().rev().find(|m| m.fed <= heard))
+            .or(markers.first())?;
+        Some(Position {
+            id: marker.id,
+            index: marker.index,
+            frame: marker.frame + if marker.moving { heard.saturating_sub(marker.fed) } else { 0 },
+            rate: self.rate.load(Ordering::Acquire) as u32,
+        })
+    }
+}
+
 /// Plays a queue of tracks. Dropping it stops playback.
 pub struct Player {
     status: Arc<Status>,
@@ -673,25 +697,14 @@ impl Player {
     /// What the listener is hearing now: buffered audio and the output's
     /// own delay are taken into account.
     pub fn position(&self) -> Option<Position> {
-        let shared = self.status.output.lock().ok()?.clone()?;
-        // What a jump is dropping counts as gone already: the position is
-        // where playback goes on, also while the output is not running.
-        let cut = shared.cut_frames();
-        let heard = shared.taken_frames().saturating_sub(shared.latency_frames()).max(cut);
-        let markers = self.status.markers.lock().ok()?;
-        let since_cut = || markers.iter().filter(|m| m.fed >= cut);
-        let marker = since_cut()
-            .rev()
-            .find(|m| m.fed <= heard)
-            .or(since_cut().next())
-            .or(markers.iter().rev().find(|m| m.fed <= heard))
-            .or(markers.first())?;
-        Some(Position {
-            id: marker.id,
-            index: marker.index,
-            frame: marker.frame + if marker.moving { heard.saturating_sub(marker.fed) } else { 0 },
-            rate: self.rate(),
-        })
+        self.status.position()
+    }
+
+    /// [`Player::position`] and [`Player::is_paused`] for another thread.
+    /// It keeps nothing playing: once the player is gone the place stands.
+    pub fn place_reader(&self) -> impl Fn() -> Option<(Position, bool)> + Send + Sync + 'static {
+        let status = self.status.clone();
+        move || Some((status.position()?, status.paused.load(Ordering::Acquire)))
     }
 
     pub fn stats(&self) -> PlayerStats {

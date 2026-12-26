@@ -115,6 +115,15 @@
 //! "bytes": 123, "bits_per_second": 4.1e6}], "link_bits_per_second":
 //! 4.1e6, "cache_bytes": 456}`.
 //!
+//! A queue may be handed over in full, or some fifty tracks at a time and
+//! more when it runs low: the next three are analysed, the next six are
+//! fetched on a network that is not paid for by the byte, and the rest cost
+//! nothing until their turn comes. The application need not be awake for it.
+//!
+//! What the application itself has to do with the server can go through
+//! this library too, whether anything plays or not: see the functions that
+//! begin with `rustyamp_link_`, in `link.rs`.
+//!
 //! An item is `{"id": 7, "path": "/a/file.flac"}`, or `{"id": 7,
 //! "jellyfin": {"id": "…", "seconds": 201.3, "bits_per_second": 900000,
 //! "container": "flac", "revision": "…"}}`, or `{"id": 7, "url": "…",
@@ -179,6 +188,8 @@ pub struct RaPosition {
     pub paused: i32,
 }
 
+mod link;
+
 thread_local! {
     static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
 }
@@ -224,6 +235,40 @@ struct Study {
     /// The track that plays next, if it is a streamed one, and whether
     /// its ends have been asked for: see `Study::look_ahead`.
     next_up: Mutex<(Option<u64>, bool)>,
+    line_up: Mutex<LineUp>,
+}
+
+/// The queue as it was handed over, for doing at each track's turn what is
+/// too early to do for all of a long queue.
+#[derive(Default)]
+struct LineUp {
+    /// The track heard.
+    now: Option<u64>,
+    /// Those after it, in order.
+    upcoming: std::collections::VecDeque<u64>,
+    /// Files that have not been given to the analyzer yet.
+    files: HashMap<u64, AnalysisJob>,
+    /// Those that have been looked at.
+    looked_at: std::collections::HashSet<u64>,
+    /// Being fetched into the cache ahead of time.
+    stocked: HashMap<u64, Stocked>,
+}
+
+/// How many tracks to come are analysed.
+const STUDY_AHEAD: usize = 3;
+/// Of those to come, the player itself fetches the first; these are
+/// fetched into the cache as well, where the network is not paid for by
+/// the byte.
+const STOCK_AHEAD: std::ops::Range<usize> = 2..6;
+
+/// Drops all but the newest of what is kept by track.
+fn keep_newest<T>(map: &mut HashMap<u64, T>) {
+    if map.len() > 256 {
+        let mut ids: Vec<u64> = map.keys().copied().collect();
+        ids.sort_unstable();
+        let from = ids[ids.len() - 128];
+        map.retain(|id, _| *id >= from);
+    }
 }
 
 /// Tracks that were played in less than the file itself, which is
@@ -254,8 +299,70 @@ impl Study {
         }
     }
 
-    fn next_is(&self, item: Option<&Value>) {
-        let id = item.filter(|item| item.get("path").is_none()).and_then(|item| item["id"].as_u64());
+    /// What plays from here on: `now` if it is a new queue.
+    fn line_up(&self, now: Option<u64>, upcoming: impl Iterator<Item = u64>) {
+        if let Ok(mut line_up) = self.line_up.lock() {
+            line_up.now = now.or(line_up.now);
+            line_up.upcoming = upcoming.collect();
+            let LineUp { now, upcoming, files, looked_at, .. } = &mut *line_up;
+            let there: std::collections::HashSet<u64> = upcoming.iter().copied().chain(*now).collect();
+            files.retain(|id, _| there.contains(id));
+            looked_at.retain(|id| there.contains(id));
+            if let Ok(mut streams) = self.streams.lock() {
+                // Besides these, enough to cover what may still be playing.
+                if streams.len() > 256 {
+                    let newest = streams.keys().copied().max().unwrap_or(0);
+                    streams.retain(|id, _| id + 128 > newest || there.contains(id));
+                }
+            }
+        }
+        self.look_after_line_up();
+    }
+
+    /// `id` is heard now.
+    fn now_is(&self, id: u64) {
+        if let Ok(mut line_up) = self.line_up.lock() {
+            line_up.now = Some(id);
+            if let Some(at) = line_up.upcoming.iter().position(|next| *next == id) {
+                line_up.upcoming.drain(..=at);
+            }
+        }
+        self.look_after_line_up();
+    }
+
+    /// Has the next few analysed and fetched.
+    fn look_after_line_up(&self) {
+        let next = {
+            let (Ok(mut line_up), Ok(streams)) = (self.line_up.lock(), self.streams.lock()) else { return };
+            let line_up = &mut *line_up;
+            for id in line_up.now.iter().chain(line_up.upcoming.iter().take(STUDY_AHEAD)) {
+                if !line_up.looked_at.insert(*id) {
+                    continue;
+                }
+                let job = line_up.files.remove(id).or_else(|| streams.get(id)?.analysis(*id));
+                if let Some(job) = job {
+                    self.submit(job);
+                }
+            }
+            let wanted: Vec<u64> =
+                line_up.upcoming.iter().skip(STOCK_AHEAD.start).take(STOCK_AHEAD.len()).copied().collect();
+            // One whose turn has come is let go once the player has it:
+            // it is a fetch both share.
+            let near: Vec<u64> = line_up.upcoming.iter().take(STOCK_AHEAD.end).copied().chain(line_up.now).collect();
+            line_up.stocked.retain(|id, _| near.contains(id));
+            for id in wanted {
+                if !line_up.stocked.contains_key(&id) {
+                    if let Some(stocked) = streams.get(&id).and_then(|track| track.stock(false)) {
+                        line_up.stocked.insert(id, stocked);
+                    }
+                }
+            }
+            line_up.upcoming.front().copied().filter(|id| streams.contains_key(id))
+        };
+        self.next_is(next);
+    }
+
+    fn next_is(&self, id: Option<u64>) {
         if let Ok(mut next) = self.next_up.lock() {
             if next.0 != id {
                 *next = (id, false);
@@ -348,6 +455,8 @@ pub struct Handle {
     server: Option<Server>,
     ears: Arc<Ears>,
     events: Option<JoinHandle<()>>,
+    /// Tells this engine's place from another's: see `link::playing_at`.
+    place_token: u64,
 }
 
 fn text(value: &Value) -> Option<String> {
@@ -455,7 +564,8 @@ impl Handle {
                 }
             })
             .map_err(|e| e.to_string())?;
-        let study = Arc::new(Study { analyzer: Mutex::new(analyzer), streams: Mutex::new(HashMap::new()), better: Mutex::default(), next_up: Mutex::default() });
+        let study = Arc::new(Study { analyzer: Mutex::new(analyzer), streams: Mutex::new(HashMap::new()), better: Mutex::default(), next_up: Mutex::default(), line_up: Mutex::default() });
+        let heard = Arc::downgrade(&study);
         let incoming = player.take_events();
         let told = ears.clone();
         let events = std::thread::Builder::new()
@@ -463,7 +573,12 @@ impl Handle {
             .spawn(move || {
                 while let Ok(event) = incoming.recv() {
                     let event = match event {
-                        PlayerEvent::NowPlaying { id, .. } => json!({"event": "now_playing", "id": id}),
+                        PlayerEvent::NowPlaying { id, .. } => {
+                            if let Some(study) = heard.upgrade() {
+                                study.now_is(id);
+                            }
+                            json!({"event": "now_playing", "id": id})
+                        }
                         PlayerEvent::Started { id, .. } => json!({"event": "started", "id": id}),
                         PlayerEvent::Ended { id, .. } => json!({"event": "ended", "id": id}),
                         PlayerEvent::TrackError { id, error, .. } => json!({
@@ -484,6 +599,14 @@ impl Handle {
                 }
             })
             .map_err(|e| e.to_string())?;
+        let places: Arc<Mutex<HashMap<u64, Place>>> = Arc::default();
+        let (place, in_track) = (player.place_reader(), places.clone());
+        let place_token = link::playing_at(Arc::new(move || {
+            let (at, paused) = place()?;
+            let place = in_track.lock().ok().and_then(|places| places.get(&at.id).cloned());
+            let frame = place.map_or(at.frame, |place| place.track_frame(at.frame));
+            Some((frame as f64 / f64::from(at.rate.max(1)), paused))
+        }));
         let memory = Arc::new(store.namespace("net", 1, None));
         let network = Network::default();
         let server = if config.get("jellyfin").is_some() || config.get("headers").is_some() {
@@ -501,7 +624,8 @@ impl Handle {
             network,
             stocked: Vec::new(),
             speed: SpeedControl::new(),
-            places: Arc::default(),
+            places,
+            place_token,
             speech: SpeechControl::default(),
             spoken: Arc::default(),
             qualities: Arc::default(),
@@ -534,10 +658,7 @@ impl Handle {
                 None => Speeded::new(source, rate, control.clone()),
             };
             if let Ok(mut places) = places.lock() {
-                if places.len() > 256 {
-                    let newest = places.keys().copied().max().unwrap_or(0);
-                    places.retain(|id, _| id + 128 > newest);
-                }
+                keep_newest(&mut places);
                 places.insert(id, place);
             }
             Ok(Box::new(source) as Box<dyn rustyamp::source::PcmSource>)
@@ -569,7 +690,7 @@ impl Handle {
             if made.tag.long_form {
                 spoken.insert(made.id);
             }
-            while spoken.len() > 256 {
+            while spoken.len() > 4096 {
                 spoken.pop_first();
             }
         }
@@ -587,7 +708,10 @@ impl Handle {
         let id = item["id"].as_u64().ok_or("an item without an id")?;
         if let Some(path) = item["path"].as_str() {
             let item = QueueItem::file(id, path);
-            self.study.submit(AnalysisJob { id, open: item.open.clone(), key: file_key(path), ends: None });
+            let job = AnalysisJob { id, open: item.open.clone(), key: file_key(path), ends: None };
+            if let Ok(mut line_up) = self.study.line_up.lock() {
+                line_up.files.insert(id, job);
+            }
             return Ok(item);
         }
         let ears = self.ears.clone();
@@ -603,9 +727,7 @@ impl Handle {
                             }
                         }
                         if let Ok(mut qualities) = qualities.lock() {
-                            if qualities.len() > 256 {
-                                qualities.retain(|old, _| old + 128 > id);
-                            }
+                            keep_newest(&mut qualities);
                             qualities.insert(id, json!({"name": name, "cached": cached}));
                         }
                         json!({
@@ -658,9 +780,6 @@ impl Handle {
         };
         let track = StreamTrack::new(&server.net, &cache, spec, options);
         let item = track.item(id);
-        if let Some(job) = track.analysis(id) {
-            self.study.submit(job);
-        }
         if let Ok(mut streams) = self.study.streams.lock() {
             streams.insert(id, track);
         }
@@ -794,20 +913,16 @@ impl Handle {
                 let items = self.items(&command["items"])?;
                 let index = command["index"].as_u64().unwrap_or(0) as usize;
                 let frame = frames(&command["position_ms"], self.player.rate());
+                let ids: Vec<u64> = items.iter().map(|item| item.id).collect();
                 self.player.set_queue(items, index, frame);
-                self.study.next_is(command["items"].get(index + 1));
+                self.study.line_up(ids.get(index).copied(), ids.iter().skip(index + 1).copied());
+                link::playback_changed();
             }
             "set_upcoming" => {
-                if let Ok(mut streams) = self.study.streams.lock() {
-                    // Enough to cover what may still be playing.
-                    if streams.len() > 64 {
-                        let newest = streams.keys().copied().max().unwrap_or(0);
-                        streams.retain(|id, _| id + 64 > newest);
-                    }
-                }
                 let items = self.items(&command["items"])?;
+                let ids: Vec<u64> = items.iter().map(|item| item.id).collect();
                 self.player.set_upcoming(items);
-                self.study.next_is(command["items"].get(0));
+                self.study.line_up(None, ids.into_iter());
             }
             "precache" => {
                 // Those no longer asked for are let go; one that was
@@ -825,8 +940,14 @@ impl Handle {
                 }
                 self.stocked = stocked;
             }
-            "pause" => self.player.pause(),
-            "resume" => self.player.resume(),
+            "pause" => {
+                self.player.pause();
+                link::playback_changed();
+            }
+            "resume" => {
+                self.player.resume();
+                link::playback_changed();
+            }
             "seek" => self.player.seek(frames(&command["position_ms"], self.player.rate())),
             "next" => self.player.next(),
             "stop" => self.player.stop(),
@@ -989,6 +1110,7 @@ impl Handle {
                     server.net.set_network(self.network.clone());
                 }
                 self.study.fetch_better(None);
+                self.study.look_after_line_up();
             }
             "budget" => {
                 let id = text(&command["id"]).ok_or("a budget for no network")?;
@@ -1079,6 +1201,7 @@ pub unsafe extern "C" fn rustyamp_free(handle: *mut Handle) {
     }
     // SAFETY: as the caller promises.
     let mut handle = unsafe { Box::from_raw(handle) };
+    link::not_playing(handle.place_token);
     handle.ears.0.store(0, Ordering::Release);
     let events = handle.events.take();
     let studied = handle.studied.take();

@@ -292,6 +292,29 @@ arrive. A program makes one `Net` and hands it to its tracks.
   notification. Each named network's speed is remembered between runs,
   and bytes fetched are counted per network (`Net::usage`).
 
+### The application's own line
+
+What an application says to its server besides playing tracks goes over
+the same connection and thread, so that it need not be awake for it
+(`capi/src/link.rs` for programs not in Rust).
+
+* `line.rs`: the HTTP client and its thread, one per process for all that
+  ask with the same settings. On `Net::set_network` with a network not
+  seen before, connections are made anew. Followed redirects lose the
+  token when they lead to another host.
+* `calls.rs`: requests. The same question asked twice at once goes out
+  once; one nobody waits for is broken off. An answer may be remembered:
+  the next time it is given at once, the server is asked behind the
+  scenes, and word comes if it had changed. Anything that changes something
+  on a server ends what is remembered of that server. The token is not
+  written to disk; answers are, unencrypted, in the cache's directory.
+* `reports.rs`: what is played, for the server. Reports that count are
+  kept, on disk too, until the server has them, and sent in order. The
+  place in the track goes with a transfer that is under way where there is
+  one, so that the radio is not woken for it.
+* `remote.rs`: the WebSocket that other devices control this one over,
+  kept open and opened again with growing pauses.
+
 ### Changing quality while playing
 
 `net/stream.rs`. A `StreamTrack` is given the same track in several
@@ -375,7 +398,7 @@ Not done: qualities made on request are not kept in the cache.
 
 ## The cache
 
-`store.rs` is one directory of named namespaces (`analysis`, `audio`),
+`store.rs` is one directory of named namespaces (`analysis`, `audio`, `covers`, …),
 one file per entry, each with an optional size budget and
 least-recently-used eviction. Entries are written to a temporary file and
 renamed, and carry their length and a checksum, so an entry is whole or

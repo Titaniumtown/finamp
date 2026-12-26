@@ -23,7 +23,7 @@ use reqwest::header::{HeaderValue, ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_LENGT
 use reqwest::header::{LAST_MODIFIED, RANGE, RETRY_AFTER};
 use reqwest::{Response, StatusCode};
 use tokio::sync::Notify;
-use tokio::time::{sleep, timeout};
+use tokio::time::{sleep, timeout, timeout_at};
 
 use super::{Net, Request};
 use crate::error::{Error, ErrorKind};
@@ -334,10 +334,8 @@ async fn begin(
     validator: Option<&HeaderValue>,
     control: &Control,
 ) -> Result<Begun, Stop> {
-    let mut ask = net.client().get(&request.url).header(ACCEPT_ENCODING, "identity");
-    for (name, value) in &request.headers {
-        ask = ask.header(name.as_str(), value.as_str());
-    }
+    let ask = net.ask(reqwest::Method::GET, request).map_err(Stop::Fatal)?;
+    let mut ask = ask.header(ACCEPT_ENCODING, "identity");
     if let Some((start, end)) = range {
         let end = end.map(|e| (e - 1).to_string()).unwrap_or_default();
         ask = ask.header(RANGE, format!("bytes={start}-{end}"));
@@ -362,7 +360,8 @@ async fn begin(
     } else {
         patience
     };
-    let answer = timeout(patience, ask.send()).await;
+    let ask = ask.build().map_err(|e| Stop::Fatal(said(e)))?;
+    let answer = timeout(patience, net.0.line.send(ask, true)).await;
     #[cfg(feature = "http3")]
     if let (true, Some(server), true) = (over_quic, server.as_deref(), !matches!(answer, Ok(Ok(_)))) {
         // Back to what worked before; the next try goes that way.
@@ -444,12 +443,10 @@ pub(crate) mod quic {
     const MOVED_WITHIN: Duration = Duration::from_secs(3);
 
     async fn answers(net: &Net, request: &Request, within: Duration) -> bool {
-        let mut ask = net.client().head(&request.url).version(reqwest::Version::HTTP_3);
-        for (name, value) in &request.headers {
-            ask = ask.header(name.as_str(), value.as_str());
-        }
+        let Ok(ask) = net.ask(reqwest::Method::HEAD, request) else { return false };
+        let Ok(ask) = ask.version(reqwest::Version::HTTP_3).build() else { return false };
         // Any answer at all shows that it gets through.
-        matches!(timeout(within, ask.send()).await, Ok(Ok(_)))
+        matches!(timeout(within, net.0.line.send(ask, true)).await, Ok(Ok(_)))
     }
 
     /// The network changed, or came back.
@@ -460,7 +457,7 @@ pub(crate) mod quic {
                 net.forget_quic(&server);
                 continue;
             }
-            let asked = net.0.quic_asked.lock().unwrap_or_else(|p| p.into_inner()).get(&server).cloned();
+            let asked = net.0.line.quic_asked.lock().unwrap_or_else(|p| p.into_inner()).get(&server).cloned();
             let Some(request) = asked else { continue };
             let net = net.clone();
             net.clone().handle().spawn(async move {
@@ -502,7 +499,7 @@ pub(crate) mod quic {
         let (net, request, server) = (net.clone(), request.clone(), server.to_string());
         net.clone().handle().spawn(async move {
             let state = if answers(&net, &request, PROOF_WITHIN).await {
-                net.0.quic_asked.lock().unwrap_or_else(|p| p.into_inner()).insert(server.clone(), request);
+                net.0.line.quic_asked.lock().unwrap_or_else(|p| p.into_inner()).insert(server.clone(), request);
                 Quic::Works
             } else {
                 Quic::Failed(Instant::now() + AGAIN_AFTER)
@@ -520,12 +517,24 @@ struct Body {
     next: u64,
     /// Where the range that was asked for ends.
     end: Option<u64>,
+    /// When something last came.
+    heard: Instant,
 }
 
 impl Body {
     fn new(net: &Net, response: Response, next: u64, end: Option<u64>) -> Self {
         net.meter().begin();
-        Self { net: net.clone(), response, next, end }
+        Self { net: net.clone(), response, next, end, heard: Instant::now() }
+    }
+
+    /// The next bytes, or `None` at the end. An error as well if the
+    /// server has been quiet for too long, however often this was asked.
+    async fn chunk(&mut self) -> Result<Option<impl std::ops::Deref<Target = [u8]>>, Error> {
+        let until = self.heard + self.net.options().quiet_timeout;
+        let chunk = timeout_at(until.into(), self.response.chunk()).await;
+        let chunk = chunk.map_err(|_| io("the server went quiet"))?.map_err(said)?;
+        self.heard = Instant::now();
+        Ok(chunk)
     }
 }
 
@@ -763,12 +772,11 @@ mod help {
             }
             let mut body = Body::new(&net, begun.response, piece.start, Some(piece.end));
             while body.next < piece.end && wanted(&control) {
-                let quiet = net.options().quiet_timeout;
-                let Ok(Ok(Some(mut data))) = timeout(quiet, body.response.chunk()).await else { return };
-                data.truncate((piece.end - body.next).min(data.len() as u64) as usize);
+                let Ok(Some(data)) = body.chunk().await else { return };
+                let data = &data[..(piece.end - body.next).min(data.len() as u64) as usize];
                 // Counted before it is handed on: whoever reads it may look at once.
                 net.count(data.len());
-                if filler.write(body.next, &data).is_err() {
+                if filler.write(body.next, data).is_err() {
                     return;
                 }
                 body.next += data.len() as u64;
@@ -855,7 +863,12 @@ async fn ranged(net: Net, request: Request, filler: Arc<Filler>, control: Arc<Co
             && gap.start < filler.read_end().saturating_add(control.urgent.load(Ordering::Relaxed));
         if !awaited && (held || (!urgent && !net.my_turn(&control))) {
             body = None;
-            pause(&net, &control, Duration::from_secs(2)).await;
+            // Whatever changes this wakes it, the readers having come far
+            // enough as well. Looking on the clock is only in case.
+            if far && filler.wake_at(gap.start.saturating_sub(reach)) {
+                continue;
+            }
+            pause(&net, &control, Duration::from_secs(if far { 30 } else { 10 })).await;
             continue;
         }
         // A helper is bringing that in: unless a reader waits there, it
@@ -933,18 +946,17 @@ async fn ranged(net: Net, request: Request, filler: Arc<Filler>, control: Arc<Co
         }
         let Some(open) = body.as_mut() else { continue };
         let chunk = tokio::select! {
-            chunk = open.response.chunk() => chunk,
+            chunk = open.chunk() => chunk,
             // Something changed: a reader waits somewhere, or nobody is left.
             () = control.wake.notified() => continue,
         };
         match chunk {
-            Ok(Some(mut data)) => {
-                if let Some(len) = filler.len() {
-                    data.truncate(len.saturating_sub(open.next).min(data.len() as u64) as usize);
-                }
+            Ok(Some(data)) => {
+                let most = filler.len().map_or(u64::MAX, |len| len.saturating_sub(open.next));
+                let data = &data[..most.min(data.len() as u64) as usize];
                 // Counted before it is handed on: whoever reads it may look at once.
                 net.count(data.len());
-                if filler.write(open.next, &data).is_err() {
+                if filler.write(open.next, data).is_err() {
                     return;
                 }
                 open.next += data.len() as u64;
@@ -987,7 +999,7 @@ async fn ranged(net: Net, request: Request, filler: Arc<Filler>, control: Arc<Co
                 failures += 1;
                 control.retries.fetch_add(1, Ordering::Relaxed);
                 if progress.elapsed() >= net.options().give_up {
-                    filler.fail(said(e));
+                    filler.fail(e);
                     return;
                 }
                 if failures > 1 {
@@ -1043,7 +1055,7 @@ async fn timed(net: Net, request: Request, filler: Arc<Filler>, control: Arc<Con
     let _arriving = Arriving(&net);
     loop {
         let chunk = tokio::select! {
-            chunk = body.response.chunk() => chunk,
+            chunk = body.chunk() => chunk,
             () = control.wake.notified() => {
                 if control.orphan.load(Ordering::Acquire) {
                     return;
@@ -1074,7 +1086,7 @@ async fn timed(net: Net, request: Request, filler: Arc<Filler>, control: Arc<Con
             Err(e) => {
                 // It cannot be asked for from here on: whoever plays it
                 // asks for a new one from where they are.
-                filler.fail(said(e));
+                filler.fail(e);
                 return;
             }
         }
