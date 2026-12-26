@@ -301,6 +301,38 @@ fn sample_name(format: SampleFormat) -> Option<&'static str> {
     }
 }
 
+/// Whether PipeWire can be played through here at all.
+fn pipewire() -> bool {
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        crate::softpw::ready()
+    }
+    #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    {
+        true
+    }
+}
+
+/// The system's sound system: on Linux PipeWire where it runs and its
+/// library is there, ALSA where not.
+fn system() -> cpal::Host {
+    #[cfg(target_os = "linux")]
+    if !pipewire() {
+        if let Ok(alsa) = cpal::host_from_id(cpal::HostId::Alsa) {
+            return alsa;
+        }
+    }
+    cpal::default_host()
+}
+
+/// The sound system an output's name says it belongs to.
+fn system_of(id: &cpal::DeviceId) -> Option<cpal::Host> {
+    if id.host().name() == "PipeWire" && !pipewire() {
+        return None;
+    }
+    cpal::host_from_id(id.host()).ok()
+}
+
 fn lower(debug: impl std::fmt::Debug) -> String {
     format!("{debug:?}").to_lowercase()
 }
@@ -308,7 +340,7 @@ fn lower(debug: impl std::fmt::Debug) -> String {
 /// Whether the device is the sound card itself and not a system's
 /// mixer in front of it.
 fn is_exclusive(id: &str) -> bool {
-    id.starts_with("alsa:hw:") || id.starts_with("alsa:plughw:")
+    id.starts_with("alsa:hw:")
 }
 
 /// What a device said of itself when last it could be asked. A sound
@@ -332,14 +364,21 @@ fn look(device: &cpal::Device, seen: Option<&Seen>) -> Option<Seen> {
     }
 }
 
-/// Whether the device is somewhere to play to. PipeWire lists what other
-/// programs are playing among its outputs, and its default twice.
+/// Whether the device is somewhere to play to, worth showing. PipeWire
+/// lists what other programs are playing among its outputs, and its
+/// default twice.
 fn is_output(device: &cpal::Device) -> bool {
     let Ok(id) = device.id() else { return false };
+    let text = id.to_string();
+    if id.host().name() == "ALSA" {
+        // ALSA names every card many times over, by every way there is
+        // of reaching it: the system's choice and the cards themselves
+        // are the ones that say something.
+        return text == "alsa:default" || text.starts_with("alsa:hw:");
+    }
     if id.host().name() != "PipeWire" {
         return true;
     }
-    let text = id.to_string();
     if text == "pipewire:output_default" {
         return true;
     }
@@ -375,7 +414,7 @@ fn describe(device: &cpal::Device, is_default: bool, seen: &Seen) -> Option<Outp
 /// `exclusive`, the sound cards themselves.
 pub fn outputs() -> Vec<OutputInfo> {
     let mut found = Vec::new();
-    let host = cpal::default_host();
+    let host = system();
     let default = host.default_output_device().and_then(|device| device.id().ok());
     for device in host.output_devices().into_iter().flatten() {
         if !is_output(&device) {
@@ -422,17 +461,21 @@ fn pick(
 ) -> Result<(cpal::Device, StreamConfig, SampleFormat, OutputInfo), String> {
     let chosen = choice.device.as_ref().and_then(|id| {
         let id: cpal::DeviceId = id.parse().ok()?;
-        cpal::host_from_id(id.host()).ok()?.device_by_id(&id)
+        system_of(&id)?.device_by_id(&id)
     });
     let follows = chosen.is_none();
     let device = match chosen {
         Some(device) => device,
-        None => cpal::default_host().default_output_device().ok_or("no audio output device")?,
+        None => system().default_output_device().ok_or("no audio output device")?,
     };
     *seen = look(&device, seen.as_ref());
     let known = seen.as_ref().ok_or("the output does not say what it takes")?;
     let mut supported = known.default;
-    let exclusive = device.id().is_ok_and(|id| is_exclusive(&id.to_string()));
+    let id = device.id().map(|id| id.to_string()).unwrap_or_default();
+    let exclusive = is_exclusive(&id);
+    // ALSA's own ways to a card take any rate and convert it themselves,
+    // badly: only the card itself is asked to follow a track.
+    let asked = asked.filter(|_| exclusive || !id.starts_with("alsa:"));
     // A rate the listener fixed comes before one asked for to match a
     // track.
     let wanted = choice.rate.or(asked).filter(|rate| *rate != supported.sample_rate());

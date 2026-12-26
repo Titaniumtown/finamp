@@ -8,6 +8,8 @@ pub mod cache;
 pub mod decode;
 #[cfg(feature = "device")]
 pub mod device;
+#[cfg(all(feature = "device", target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+mod softpw;
 pub mod error;
 pub mod dsp;
 pub mod fades;
