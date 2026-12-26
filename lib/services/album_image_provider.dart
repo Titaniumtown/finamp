@@ -3,7 +3,11 @@ import 'dart:io';
 
 import 'package:file/file.dart' as cache;
 import 'package:file/local.dart';
+import 'package:collection/collection.dart';
 import 'package:finamp/services/finamp_user_helper.dart';
+import 'package:finamp/services/rustyamp/rustyamp_link.dart';
+import 'package:finamp/services/server_image.dart';
+import 'package:finamp/services/server_line.dart';
 import 'package:finamp/services/theme_provider.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart';
@@ -68,7 +72,23 @@ final Map<String?, AlbumImageRequest> albumRequestsCache = {};
 // the cached file actually exists when transitioning between non-precached items with identical images.
 final Map<String?, FileInfo?> _playerImageCache = {};
 
-final _imageCache = DefaultCacheManager();
+// The default one's folder, filled over the connection everything else goes over.
+final _imageCache = CacheManager(
+  Config(DefaultCacheManager.key, fileService: HttpFileService(httpClient: ServerLine.client())),
+);
+
+/// The sizes that have been fetched of each cover since the app was started, for using one that is there for a smaller
+/// one as well.
+final Map<String, Set<int>> _fetchedSizes = {};
+
+/// The size to fetch a cover at that is wanted at [size]: one that is there already, unless it is so much larger that
+/// making it small again costs more than fetching it.
+@visibleForTesting
+int coverSizeToFetch(int size, Set<int> fetched) =>
+    fetched.where((other) => other >= size && other <= size * 4).minOrNull ?? size;
+
+/// A cover in full is used for a small one only if it is no larger than this.
+const _smallEnoughToShrink = 1024 * 1024;
 
 const _infiniteHeight = 999999;
 
@@ -116,6 +136,14 @@ albumImageProvider = Provider.autoDispose.family<AlbumImageInfo, AlbumImageReque
     final isValid = cacheEntry?.validTill.isAfter(DateTime.now()) ?? false;
     if (isValid && cacheEntry!.file.existsSync()) {
       downloadedImage = cacheEntry.file;
+    } else if (!request.fullQuality) {
+      final whole = _playerImageCache["${request.item.blurHash ?? request.item.imageId!}nullnull"];
+      if (whole != null &&
+          whole.validTill.isAfter(DateTime.now()) &&
+          whole.file.existsSync() &&
+          whole.file.lengthSync() <= _smallEnoughToShrink) {
+        downloadedImage = whole.file;
+      }
     }
   }
 
@@ -124,18 +152,17 @@ albumImageProvider = Provider.autoDispose.family<AlbumImageInfo, AlbumImageReque
       return AlbumImageInfo.empty(request);
     }
 
-    // TODO maybe we can reuse cached player images or existing sufficiently larger image requests instead of fetching from server
-
     Uri? imageUrl;
+    int? size = request.maxWidth;
+    final cover = request.item.blurHash ?? request.item.imageId!;
+    if (size != null && RustyAmpLink.main != null) {
+      size = coverSizeToFetch(size, _fetchedSizes[cover] ?? const {});
+    }
 
     if (request.fullQuality) {
       imageUrl = jellyfinApiHelper.getImageUrl(item: request.item, quality: null, format: null);
     } else {
-      imageUrl = jellyfinApiHelper.getImageUrl(
-        item: request.item,
-        maxWidth: request.maxWidth,
-        maxHeight: request.maxHeight,
-      );
+      imageUrl = jellyfinApiHelper.getImageUrl(item: request.item, maxWidth: size, maxHeight: size);
     }
 
     if (imageUrl == null) {
@@ -167,6 +194,29 @@ albumImageProvider = Provider.autoDispose.family<AlbumImageInfo, AlbumImageReque
       // Temporary result for the frame or so the cache loads
       return AlbumImageInfo(null, request, null, fullQuality: true);
     } else {
+      if (RustyAmpLink.main != null && size != null) {
+        final fetched = size;
+        ImageProvider image = CachedImage(
+          ServerImage(
+            imageUrl,
+            // Without a blurhash there is no telling when the picture is replaced by another.
+            keep: blurhashKey ? "$cover $size" : null,
+            headers: headers,
+            scale: 0.25,
+            onFetched: () => _fetchedSizes.putIfAbsent(cover, () => {}).add(fetched),
+          ),
+          "$cover $size",
+        );
+        if (size > request.maxWidth!) {
+          image = ResizeImage(
+            image,
+            width: request.maxWidth! * 2,
+            height: request.maxHeight! * 2,
+            policy: ResizeImagePolicy.fit,
+          );
+        }
+        return AlbumImageInfo(image, request, imageUrl, fullQuality: false);
+      }
       // Allow drawing albums up to 4X intrinsic size by setting scale
       return AlbumImageInfo(
         CachedImage(NetworkImage(imageUrl.toString(), scale: 0.25, headers: headers), key),
@@ -200,12 +250,14 @@ class CachedImage extends ImageProvider<CachedImage> {
   double get scale => switch (_base) {
     NetworkImage() => _base.scale,
     FileImage() => _base.scale,
+    ServerImage() => _base.scale,
     _ => throw UnsupportedError("Unsupported base image provider $_base"),
   };
 
   String get location => switch (_base) {
     NetworkImage() => _base.url,
     FileImage() => _base.file.path,
+    ServerImage() => _base.url.toString(),
     _ => throw UnsupportedError("Unsupported base image provider $_base"),
   };
 

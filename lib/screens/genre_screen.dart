@@ -1,3 +1,4 @@
+import 'package:finamp/services/screen_requests.dart';
 import 'package:finamp/services/finamp_user_helper.dart';
 import 'package:finamp/services/genre_screen_provider.dart';
 import 'package:flutter/material.dart';
@@ -25,6 +26,7 @@ class _GenreScreenState extends ConsumerState<GenreScreen> {
   Key _contentKey = UniqueKey();
 
   Future<void> _refresh() async {
+    forgetAnswers();
     ref.invalidate(genreCuratedItemsProvider);
     setState(() {
       _contentKey = UniqueKey();

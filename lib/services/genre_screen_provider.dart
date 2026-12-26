@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:finamp/services/screen_requests.dart';
 import 'package:finamp/components/curated_item_filter_row.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:get_it/get_it.dart';
@@ -53,6 +54,7 @@ Future<(List<BaseItemDto>, int, CuratedItemSelectionType, Set<CuratedItemSelecti
       return (result.$1, result.$2);
     } else {
       final result = await getCuratedItemsOnline(
+        ref: ref,
         parent: parent,
         genreCuratedItemSelectionType: selectionType,
         baseItemType: baseItemType,
@@ -104,6 +106,7 @@ Future<(List<BaseItemDto>, int, CuratedItemSelectionType, Set<CuratedItemSelecti
 }
 
 Future<(List<BaseItemDto>, int)> getCuratedItemsOnline({
+  required Ref ref,
   required BaseItemDto parent,
   required CuratedItemSelectionType genreCuratedItemSelectionType,
   required BaseItemDtoType baseItemType,
@@ -120,26 +123,30 @@ Future<(List<BaseItemDto>, int)> getCuratedItemsOnline({
   };
   int itemCount;
 
-  final fetchedItems = await jellyfinApiHelper.getItemsWithTotalRecordCount(
-    parentItem: library,
-    genreFilter: parent.id,
-    sortBy: sortBy.jellyfinName(tabType),
-    sortOrder: "Descending",
-    isFavorite: (genreCuratedItemSelectionType == CuratedItemSelectionType.favorites) ? true : null,
-    limit: 5,
-    includeItemTypes: baseItemType.jellyfinName,
-    artistType: (baseItemType == BaseItemDtoType.artist) ? artistType : null,
+  final fetchedItems = await ref.forScreen(
+    () => jellyfinApiHelper.getItemsWithTotalRecordCount(
+      parentItem: library,
+      genreFilter: parent.id,
+      sortBy: sortBy.jellyfinName(tabType),
+      sortOrder: "Descending",
+      isFavorite: (genreCuratedItemSelectionType == CuratedItemSelectionType.favorites) ? true : null,
+      limit: 5,
+      includeItemTypes: baseItemType.jellyfinName,
+      artistType: (baseItemType == BaseItemDtoType.artist) ? artistType : null,
+    ),
   );
   // Set the Item Count
   if (genreCuratedItemSelectionType == CuratedItemSelectionType.favorites) {
     // When we filter the favorites, we have to make an additional request to get the correct number
     // otherwise we would only get the totalRecordCount of Favorites of that genre
-    final fetchedItemCountWithoutFavorites = await jellyfinApiHelper.getItemsWithTotalRecordCount(
-      parentItem: library,
-      genreFilter: parent.id,
-      limit: 1,
-      includeItemTypes: baseItemType.jellyfinName,
-      artistType: (baseItemType == BaseItemDtoType.artist) ? artistType : null,
+    final fetchedItemCountWithoutFavorites = await ref.forScreen(
+      () => jellyfinApiHelper.getItemsWithTotalRecordCount(
+        parentItem: library,
+        genreFilter: parent.id,
+        limit: 1,
+        includeItemTypes: baseItemType.jellyfinName,
+        artistType: (baseItemType == BaseItemDtoType.artist) ? artistType : null,
+      ),
     );
     itemCount = fetchedItemCountWithoutFavorites.totalRecordCount;
   } else {

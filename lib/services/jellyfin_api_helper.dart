@@ -3,6 +3,9 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 
+import 'package:finamp/services/rustyamp/rustyamp_just_audio.dart';
+import 'package:finamp/services/rustyamp/rustyamp_link.dart';
+import 'package:finamp/services/server_line.dart';
 import 'package:chopper/chopper.dart' hide Level;
 import 'package:collection/collection.dart';
 import 'package:finamp/components/global_snackbar.dart';
@@ -82,6 +85,7 @@ class JellyfinApiHelper {
       loggingPort.sendPort,
       FinampSettingsHelper.finampSettings.verboseLogging,
       FinampSettingsHelper.finampSettings.followRedirects,
+      ServerLine.config,
     ));
     Future.sync(() async {
       _workerIsolatePort = await startupPort.first as SendPort?;
@@ -99,7 +103,7 @@ class JellyfinApiHelper {
   /// This should only be run in a worker isolate
   /// Sets up singletons and listens for work.
   static Future<void> _processRequestsBackground(
-    (SendPort, RootIsolateToken, ClientCertificate?, String, SendPort, bool, bool) input,
+    (SendPort, RootIsolateToken, ClientCertificate?, String, SendPort, bool, bool, Map<String, dynamic>?) input,
   ) async {
     BackgroundIsolateBinaryMessenger.ensureInitialized(input.$2);
     ReceivePort requestPort = ReceivePort();
@@ -127,6 +131,8 @@ class JellyfinApiHelper {
       ClientCertificateInstaller().installCertificateInSecurityContext(input.$3!, SecurityContext.defaultContext);
     }
 
+    ServerLine.startWorker(input.$8);
+
     input.$1.send(requestPort.sendPort);
     final dir = (Platform.isAndroid || Platform.isIOS)
         ? await getApplicationDocumentsDirectory()
@@ -152,7 +158,9 @@ class JellyfinApiHelper {
     requestPort.listen((request) {
       var (func, outputPort) = request as (Future<dynamic> Function(jellyfin_api.JellyfinApi), SendPort);
       Future.sync(() => func(backgroundApi)).then(outputPort.send).catchError((Object error, StackTrace stack) {
-        _jellyfinApiHelperLogger.severe("Error processing background request - $error", error, stack);
+        // What a screen asked for before it was left is no fault.
+        final level = error.toString().contains("broken off") ? Level.FINE : Level.SEVERE;
+        _jellyfinApiHelperLogger.log(level, "Error processing background request - $error", error, stack);
         outputPort.send(error);
       });
     });
@@ -208,7 +216,7 @@ class JellyfinApiHelper {
     }
     ReceivePort port = ReceivePort();
     try {
-      _workerIsolatePort!.send((func, port.sendPort));
+      _workerIsolatePort!.send((ScreenRequests.carrying(func), port.sendPort));
     } catch (e) {
       GlobalSnackbar.error(e);
       port.close();
@@ -852,9 +860,34 @@ class JellyfinApiHelper {
     await jellyfinApi.updateCapabilitiesFull(capabilities);
   }
 
+  /// Whether RustyAmp plays and tells the server about it: it then says by itself, every so often, where playback is,
+  /// and keeps what could not be sent for when it can.
+  static bool get reportsThroughLine => RustyAmpJustAudio.isActive && RustyAmpLink.main != null;
+
+  bool _reportThroughLine(String path, PlaybackProgressInfo info, {required bool counts, required bool goesOn}) {
+    final line = reportsThroughLine ? ServerLine.ready : null;
+    if (line == null) return false;
+    final body = info.toJson();
+    line.report(
+      path,
+      body,
+      counts: counts,
+      repeat: goesOn
+          ? RustyAmpRepeat(
+              "/Sessions/Playing/Progress",
+              // The server has the queue from this report.
+              {...body, "NowPlayingQueue": null},
+              Duration(seconds: FinampSettingsHelper.finampSettings.periodicPlaybackSessionUpdateFrequencySeconds),
+            )
+          : null,
+    );
+    return true;
+  }
+
   /// Tells the Jellyfin server that playback has started
   Future<void> reportPlaybackStart(PlaybackProgressInfo playbackProgressInfo) async {
     assert(_verifyCallable());
+    if (_reportThroughLine("/Sessions/Playing", playbackProgressInfo, counts: true, goesOn: true)) return;
     final response = await jellyfinApi.startPlayback(playbackProgressInfo);
     if (response.toString().isNotEmpty) {
       throw response as Object;
@@ -864,6 +897,7 @@ class JellyfinApiHelper {
   /// Updates player progress so that Jellyfin can track what we're listening to
   Future<void> updatePlaybackProgress(PlaybackProgressInfo playbackProgressInfo) async {
     assert(_verifyCallable());
+    if (_reportThroughLine("/Sessions/Playing/Progress", playbackProgressInfo, counts: false, goesOn: true)) return;
     final response = await jellyfinApi.playbackStatusUpdate(playbackProgressInfo);
     if (response.toString().isNotEmpty) {
       throw response as Object;
@@ -873,6 +907,7 @@ class JellyfinApiHelper {
   /// Tells Jellyfin that we've stopped listening to music (called when the audio service is stopped)
   Future<void> stopPlaybackProgress(PlaybackProgressInfo playbackProgressInfo) async {
     assert(_verifyCallable());
+    if (_reportThroughLine("/Sessions/Playing/Stopped", playbackProgressInfo, counts: true, goesOn: false)) return;
     final response = await jellyfinApi.playbackStatusStopped(playbackProgressInfo);
     if (response.toString().isNotEmpty) {
       throw response as Object;

@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:finamp/services/screen_requests.dart';
 import 'package:finamp/components/curated_item_filter_row.dart';
 import 'package:finamp/models/finamp_models.dart';
 import 'package:finamp/models/jellyfin_models.dart';
@@ -60,29 +61,33 @@ Future<(List<BaseItemDto>, CuratedItemSelectionType, Set<CuratedItemSelectionTyp
       return items;
     } else {
       // In Online Mode:
-      final List<BaseItemDto>? topAlbumArtistTracks = await jellyfinApiHelper.getItems(
-        libraryFilter: libraryFilter?.id,
-        parentItem: artist,
-        genreFilter: genreFilter,
-        artistType: ArtistType.albumArtist,
-        sortBy: sortBy.jellyfinName(ContentType.tracks),
-        sortOrder: SortOrder.descending.name,
-        isFavorite: (selectionType == CuratedItemSelectionType.favorites) ? true : null,
-        limit: 5,
-        includeItemTypes: [BaseItemDtoType.track.jellyfinName].join(","),
+      final List<BaseItemDto>? topAlbumArtistTracks = await ref.forScreen(
+        () => jellyfinApiHelper.getItems(
+          libraryFilter: libraryFilter?.id,
+          parentItem: artist,
+          genreFilter: genreFilter,
+          artistType: ArtistType.albumArtist,
+          sortBy: sortBy.jellyfinName(ContentType.tracks),
+          sortOrder: SortOrder.descending.name,
+          isFavorite: (selectionType == CuratedItemSelectionType.favorites) ? true : null,
+          limit: 5,
+          includeItemTypes: [BaseItemDtoType.track.jellyfinName].join(","),
+        ),
       );
       // The preview only needs the top five from each set, with the same ordering.
       // Leave full-discography loading to playback actions.
-      final List<BaseItemDto>? topPerformingArtistTracks = await jellyfinApiHelper.getItems(
-        libraryFilter: libraryFilter?.id,
-        parentItem: artist,
-        genreFilter: genreFilter,
-        artistType: ArtistType.artist,
-        sortBy: sortBy.jellyfinName(ContentType.tracks),
-        sortOrder: SortOrder.descending.name,
-        isFavorite: (selectionType == CuratedItemSelectionType.favorites) ? true : null,
-        limit: 5,
-        includeItemTypes: BaseItemDtoType.track.jellyfinName,
+      final List<BaseItemDto>? topPerformingArtistTracks = await ref.forScreen(
+        () => jellyfinApiHelper.getItems(
+          libraryFilter: libraryFilter?.id,
+          parentItem: artist,
+          genreFilter: genreFilter,
+          artistType: ArtistType.artist,
+          sortBy: sortBy.jellyfinName(ContentType.tracks),
+          sortOrder: SortOrder.descending.name,
+          isFavorite: (selectionType == CuratedItemSelectionType.favorites) ? true : null,
+          limit: 5,
+          includeItemTypes: BaseItemDtoType.track.jellyfinName,
+        ),
       );
 
       final Map<String, BaseItemDto> distinctMap = {
@@ -200,14 +205,16 @@ Future<List<BaseItemDto>> getArtistAlbums(
   } else {
     // In Online Mode:
     // Get Albums where artist is Album Artist sorted by Premiere Date
-    final List<BaseItemDto>? artistAlbums = await jellyfinApiHelper.getItems(
-      libraryFilter: libraryFilter?.resolve(ref),
-      parentItem: artist,
-      genreFilter: genreFilter,
-      sortBy: sortBy.jellyfinName(ContentType.albums),
-      sortOrder: sortOrder.name,
-      includeItemTypes: [BaseItemDtoType.album.jellyfinName].join(","),
-      artistType: ArtistType.albumArtist,
+    final List<BaseItemDto>? artistAlbums = await ref.forScreen(
+      () => jellyfinApiHelper.getItems(
+        libraryFilter: libraryFilter?.resolve(ref),
+        parentItem: artist,
+        genreFilter: genreFilter,
+        sortBy: sortBy.jellyfinName(ContentType.albums),
+        sortOrder: sortOrder.name,
+        includeItemTypes: [BaseItemDtoType.album.jellyfinName].join(","),
+        artistType: ArtistType.albumArtist,
+      ),
     );
     return artistAlbums ?? [];
   }
@@ -246,14 +253,16 @@ Future<List<BaseItemDto>> getPerformingArtistAlbums(
   } else {
     // In Online Mode:
     // Get Albums where artist is Performing Artist sorted by Premiere Date
-    final List<BaseItemDto>? performingArtistAlbums = await jellyfinApiHelper.getItems(
-      libraryFilter: libraryFilter?.resolve(ref),
-      parentItem: artist,
-      genreFilter: genreFilter,
-      sortBy: sortBy.jellyfinName(ContentType.albums),
-      sortOrder: sortOrder.name,
-      includeItemTypes: [BaseItemDtoType.album.jellyfinName].join(","),
-      artistType: ArtistType.artist,
+    final List<BaseItemDto>? performingArtistAlbums = await ref.forScreen(
+      () => jellyfinApiHelper.getItems(
+        libraryFilter: libraryFilter?.resolve(ref),
+        parentItem: artist,
+        genreFilter: genreFilter,
+        sortBy: sortBy.jellyfinName(ContentType.albums),
+        sortOrder: sortOrder.name,
+        includeItemTypes: [BaseItemDtoType.album.jellyfinName].join(","),
+        artistType: ArtistType.artist,
+      ),
     );
     return performingArtistAlbums ?? [];
   }
@@ -299,14 +308,16 @@ Future<List<BaseItemDto>> getPerformingArtistTracks(
     return performingArtistTracks;
   } else {
     // In Online Mode:
-    final List<BaseItemDto>? allPerformingArtistTracks = await jellyfinApiHelper.getItems(
-      libraryFilter: libraryFilter?.resolve(ref),
-      parentItem: artist,
-      genreFilter: genreFilter,
-      sortBy: SortBy.premiereDate.jellyfinName(ContentType.tracks),
-      includeItemTypes: [BaseItemDtoType.track.jellyfinName].join(","),
-      artistType: ArtistType.artist,
-      isFavorite: (onlyFavorites == true) ? true : null,
+    final List<BaseItemDto>? allPerformingArtistTracks = await ref.forScreen(
+      () => jellyfinApiHelper.getItems(
+        libraryFilter: libraryFilter?.resolve(ref),
+        parentItem: artist,
+        genreFilter: genreFilter,
+        sortBy: SortBy.premiereDate.jellyfinName(ContentType.tracks),
+        includeItemTypes: [BaseItemDtoType.track.jellyfinName].join(","),
+        artistType: ArtistType.artist,
+        isFavorite: (onlyFavorites == true) ? true : null,
+      ),
     );
     return allPerformingArtistTracks ?? [];
   }
@@ -372,14 +383,16 @@ Future<List<BaseItemDto>> getArtistTracks(
   } else {
     // In Online Mode:
     // Fetch every album artist track
-    final allAlbumArtistTracksResponse = await jellyfinApiHelper.getItems(
-      libraryFilter: libraryFilter?.resolve(ref),
-      parentItem: artist,
-      genreFilter: genreFilter,
-      sortBy: SortBy.premiereDate.jellyfinName(ContentType.tracks),
-      includeItemTypes: [BaseItemDtoType.track.jellyfinName].join(","),
-      artistType: ArtistType.albumArtist,
-      isFavorite: (onlyFavorites == true) ? true : null,
+    final allAlbumArtistTracksResponse = await ref.forScreen(
+      () => jellyfinApiHelper.getItems(
+        libraryFilter: libraryFilter?.resolve(ref),
+        parentItem: artist,
+        genreFilter: genreFilter,
+        sortBy: SortBy.premiereDate.jellyfinName(ContentType.tracks),
+        includeItemTypes: [BaseItemDtoType.track.jellyfinName].join(","),
+        artistType: ArtistType.albumArtist,
+        isFavorite: (onlyFavorites == true) ? true : null,
+      ),
     );
     // Get all performing artist tracks
     final List<BaseItemDto> allPerformingArtistTracks = await ref.watch(

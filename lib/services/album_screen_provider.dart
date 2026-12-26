@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:finamp/services/screen_requests.dart';
 import 'package:finamp/models/finamp_models.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:get_it/get_it.dart';
@@ -28,10 +29,12 @@ Future<(List<BaseItemDto>, List<BaseItemDto>)> getAlbumOrPlaylistTracks(Ref ref,
     playableTracks = await downloadsService.getCollectionTracks(parent, playable: true);
   } else {
     allTracks =
-        await jellyfinApiHelper.getItems(
-          parentItem: parent,
-          sortBy: SortBy.inAlbumOrPlaylist.jellyfinName(ContentType.tracks),
-          includeItemTypes: "Audio",
+        await ref.forScreen(
+          () => jellyfinApiHelper.getItems(
+            parentItem: parent,
+            sortBy: SortBy.inAlbumOrPlaylist.jellyfinName(ContentType.tracks),
+            includeItemTypes: "Audio",
+          ),
         ) ??
         [];
     playableTracks = allTracks;

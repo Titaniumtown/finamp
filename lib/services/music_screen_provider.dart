@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:finamp/services/screen_requests.dart';
 import 'package:collection/collection.dart';
 import 'package:finamp/extensions/list.dart';
 import 'package:finamp/models/music_models.dart';
@@ -102,7 +103,10 @@ class PagedContent extends _$PagedContent {
       final provider = loadHomeSectionItemsProvider(request: musicRequest, startIndex: offset, limit: _pageSizes[i]);
       providers.add(provider);
 
-      final page = ref.watch(provider).unwrapPrevious();
+      final watched = ref.watch(provider);
+      final page = watched.hasValue && _pagesPutRight.contains((musicRequest, offset, _pageSizes[i]))
+          ? AsyncData(watched.requireValue)
+          : watched.unwrapPrevious();
 
       if (page is AsyncData) {
         if (page.value != null) {
@@ -271,6 +275,10 @@ class PagedContent extends _$PagedContent {
   }
 }
 
+/// Pages whose remembered answer turned out not to hold: until the new one is there, which is at once, the old one stays
+/// on the screen.
+final Set<(MusicScreenPlayable, int, int)> _pagesPutRight = {};
+
 @riverpod
 Future<List<BaseItemDto>?> loadHomeSectionItems(
   Ref ref, {
@@ -284,8 +292,22 @@ Future<List<BaseItemDto>?> loadHomeSectionItems(
     return loadHomeSectionItemsOffline(ref: ref, request: request, startIndex: startIndex, limit: limit);
   }
 
-  final result = await _fetchMusicScreenPageOnline(ref, request: request, startIndex: startIndex, limit: limit);
-  return result.items;
+  final page = (request, startIndex, limit);
+  try {
+    final result = await _fetchMusicScreenPageOnline(
+      ref,
+      request: request,
+      startIndex: startIndex,
+      limit: limit,
+      onChanged: () {
+        _pagesPutRight.add(page);
+        ref.invalidateSelf();
+      },
+    );
+    return result.items;
+  } finally {
+    _pagesPutRight.remove(page);
+  }
 }
 
 /// Total item count for [request], ignoring pagination. CarPlay uses this to
@@ -310,6 +332,7 @@ Future<QueryResult_BaseItemDto> _fetchMusicScreenPageOnline(
   required MusicScreenPlayable request,
   required int startIndex,
   required int limit,
+  void Function()? onChanged,
 }) async {
   final jellyfinApiHelper = GetIt.instance<JellyfinApiHelper>();
 
@@ -354,39 +377,44 @@ Future<QueryResult_BaseItemDto> _fetchMusicScreenPageOnline(
 
   final letterFilter = request.sortConfig.filters.firstWhereOrNull((x) => x.type == ItemFilterType.startsWithCharacter);
   final letter = letterFilter?.extraString;
-  return jellyfinApiHelper.getItemsWithTotalRecordCount(
-    libraryFilter: library?.id,
-    parentItem: request.tab == ContentType.playlists ? null : (artistFilter?.extraBaseItem ?? library),
-    includeItemTypes: [request.tab.itemType?.jellyfinName].join(","),
-    sortBy: request.sortConfig.sortBy.jellyfinName(request.tab),
-    sortOrder: request.sortConfig.sortOrder.toString(),
-    searchTerm: searchFilter?.extraString.trim(),
-    filters: request.sortConfig.filters
-        .map(
-          (filter) => switch (filter.type) {
-            ItemFilterType.isFavorite => "IsFavorite",
-            ItemFilterType.isFullyDownloaded => null, // only applicable for offline mode
-            ItemFilterType.startsWithCharacter => null, // handled via nameStartsWith/nameLessThan below
-            ItemFilterType.genreFilter => null,
-            ItemFilterType.artistFilter => null,
-            ItemFilterType.searchTerm => null,
-            ItemFilterType.isUnplayed => "IsUnplayed",
-          },
-        )
-        .nonNulls
-        .join(","),
-    startIndex: request.sortConfig.sortBy == SortBy.random ? 0 : startIndex,
-    limit: limit,
-    isFavorite: JellyfinApiHelper.getIsFavoriteFilter(request.tab, request.sortConfig.filters),
-    //(widget.tabContentType.itemType == BaseItemDtoType.genre &&
-    //    sortAndFilterConfig.filters.any((filter) => filter.type == ItemFilterType.isFavorite))
-    //     ? true
-    //    : null,
-    artistType: artistType,
-    genreFilter: genreFilter?.extraBaseItem.id,
-    // "#" follows jellyfin-web and maps to NameLessThan=A, so names sorting after "z" are missed.
-    nameStartsWith: letter == null || letter == "#" ? null : letter,
-    nameLessThan: letter == "#" ? "A" : null,
+  return ref.forScreen(
+    // A search is made anew with every letter, and a random order is another each time.
+    remember: searchFilter == null && request.sortConfig.sortBy != SortBy.random,
+    onChanged: onChanged,
+    () => jellyfinApiHelper.getItemsWithTotalRecordCount(
+      libraryFilter: library?.id,
+      parentItem: request.tab == ContentType.playlists ? null : (artistFilter?.extraBaseItem ?? library),
+      includeItemTypes: [request.tab.itemType?.jellyfinName].join(","),
+      sortBy: request.sortConfig.sortBy.jellyfinName(request.tab),
+      sortOrder: request.sortConfig.sortOrder.toString(),
+      searchTerm: searchFilter?.extraString.trim(),
+      filters: request.sortConfig.filters
+          .map(
+            (filter) => switch (filter.type) {
+              ItemFilterType.isFavorite => "IsFavorite",
+              ItemFilterType.isFullyDownloaded => null, // only applicable for offline mode
+              ItemFilterType.startsWithCharacter => null, // handled via nameStartsWith/nameLessThan below
+              ItemFilterType.genreFilter => null,
+              ItemFilterType.artistFilter => null,
+              ItemFilterType.searchTerm => null,
+              ItemFilterType.isUnplayed => "IsUnplayed",
+            },
+          )
+          .nonNulls
+          .join(","),
+      startIndex: request.sortConfig.sortBy == SortBy.random ? 0 : startIndex,
+      limit: limit,
+      isFavorite: JellyfinApiHelper.getIsFavoriteFilter(request.tab, request.sortConfig.filters),
+      //(widget.tabContentType.itemType == BaseItemDtoType.genre &&
+      //    sortAndFilterConfig.filters.any((filter) => filter.type == ItemFilterType.isFavorite))
+      //     ? true
+      //    : null,
+      artistType: artistType,
+      genreFilter: genreFilter?.extraBaseItem.id,
+      // "#" follows jellyfin-web and maps to NameLessThan=A, so names sorting after "z" are missed.
+      nameStartsWith: letter == null || letter == "#" ? null : letter,
+      nameLessThan: letter == "#" ? "A" : null,
+    ),
   );
 }
 

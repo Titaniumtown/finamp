@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:finamp/services/rustyamp/rustyamp_link.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:finamp/components/global_snackbar.dart';
 import 'package:finamp/l10n/app_localizations.dart';
@@ -61,6 +62,8 @@ Future<void> startNetworkAutomation() async {
       );
     }
   }, fireImmediately: true);
+
+  container.listen(finampSettingsProvider.isOffline, (_, _) => _tellLine());
 
   container.listen(networkConnectivityProvider, (previous, value) {
     final state = value.value;
@@ -179,9 +182,26 @@ bool? setLocalUrl(Ref ref) {
   return ref.watch(serverReachabilityProvider(ServerPingType.local)).value;
 }
 
+bool _toldOnline = true;
+
+/// Tells RustyAmp's line what the device is connected through. In offline mode it is to leave the server alone.
+void _tellLine() => RustyAmpLink.main?.networkChanged(
+  online: !_latestConnectivity.contains(ConnectivityResult.none) && !FinampSettingsHelper.finampSettings.isOffline,
+  metered:
+      _latestConnectivity.isNotEmpty &&
+      !_latestConnectivity.contains(ConnectivityResult.wifi) &&
+      !_latestConnectivity.contains(ConnectivityResult.ethernet),
+);
+
 Future<void> _onConnectivityChange(List<ConnectivityResult> connections) async {
   _networkAutomationLogger.info('Network change: ${connections.join(', ')}');
   _latestConnectivity = connections;
+
+  final online = !connections.contains(ConnectivityResult.none);
+  if (online != _toldOnline || online) {
+    _tellLine();
+    _toldOnline = online;
+  }
 
   // Drop stale pooled sockets straight away. The background worker handles
   // this as a normal task, so a reset can run while an older request unwinds.

@@ -1,13 +1,13 @@
 import 'dart:async';
-import 'dart:io' show HttpClient, Platform;
+import 'dart:io' show Platform;
 
+import 'package:finamp/services/server_line.dart';
 import 'package:chopper/chopper.dart';
 import 'package:device_info_plus/device_info_plus.dart';
 import 'package:finamp/models/finamp_models.dart';
 import 'package:finamp/services/http_aggregate_logging_interceptor.dart';
 import 'package:flutter/foundation.dart';
 import 'package:get_it/get_it.dart';
-import 'package:http/io_client.dart' as http;
 import 'package:package_info_plus/package_info_plus.dart';
 
 import '../models/jellyfin_models.dart';
@@ -16,7 +16,7 @@ import 'jellyfin_api_helper.dart';
 
 part 'jellyfin_api.chopper.dart';
 
-const String defaultFields = "ChildCount,DateCreated,DateLastMediaAdded,Etag,Genres,ParentId,ProviderIds,Tags,SortName";
+const String defaultFields = "ChildCount,DateCreated,Etag,Genres,ParentId,ProviderIds,SortName";
 
 @ChopperApi()
 abstract class JellyfinApi extends ChopperService {
@@ -608,12 +608,7 @@ abstract class JellyfinApi extends ChopperService {
         : Level.headers;
 
     return ChopperClient(
-      client: http.IOClient(
-        HttpClient()
-          ..connectionTimeout = const Duration(
-            seconds: 10,
-          ), // if we don't get a response by then, it's probably not worth it to wait any longer. this prevents the server connection test from taking too long
-      ),
+      client: ServerLine.client(),
       // The first part of the URL is now here
       services: [
         // The generated implementation

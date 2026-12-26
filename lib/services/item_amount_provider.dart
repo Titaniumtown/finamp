@@ -1,3 +1,4 @@
+import 'package:finamp/services/screen_requests.dart';
 import 'package:finamp/models/finamp_models.dart';
 import 'package:finamp/models/jellyfin_models.dart';
 import 'package:finamp/services/artist_content_provider.dart';
@@ -35,14 +36,16 @@ Future<(int, BaseItemDtoType)> itemAmount(
             : ref.watch(getPerformingArtistTracksProvider(artist: baseItem, libraryFilter: library?.id).future));
         itemCount = items.length;
       } else {
-        var items = await jellyfinApiHelper.getItemsWithTotalRecordCount(
-          libraryFilter: library?.id,
-          parentItem: baseItem,
-          includeItemTypes: showTrackCountForArtists
-              ? BaseItemDtoType.track.jellyfinName
-              : BaseItemDtoType.album.jellyfinName,
-          limit: 1,
-          artistType: showTrackCountForArtists ? ArtistType.artist : ArtistType.albumArtist,
+        var items = await ref.forScreen(
+          () => jellyfinApiHelper.getItemsWithTotalRecordCount(
+            libraryFilter: library?.id,
+            parentItem: baseItem,
+            includeItemTypes: showTrackCountForArtists
+                ? BaseItemDtoType.track.jellyfinName
+                : BaseItemDtoType.album.jellyfinName,
+            limit: 1,
+            artistType: showTrackCountForArtists ? ArtistType.artist : ArtistType.albumArtist,
+          ),
         );
         itemCount = items.totalRecordCount;
       }
@@ -64,11 +67,13 @@ Future<(int, BaseItemDtoType)> itemAmount(
         );
         itemCount = items.nonNulls.length;
       } else {
-        var items = await jellyfinApiHelper.getItemsWithTotalRecordCount(
-          parentItem: library,
-          genreFilter: baseItem.id,
-          limit: 1,
-          includeItemTypes: BaseItemDtoType.album.jellyfinName,
+        var items = await ref.forScreen(
+          () => jellyfinApiHelper.getItemsWithTotalRecordCount(
+            parentItem: library,
+            genreFilter: baseItem.id,
+            limit: 1,
+            includeItemTypes: BaseItemDtoType.album.jellyfinName,
+          ),
         );
         itemCount = items.totalRecordCount;
       }

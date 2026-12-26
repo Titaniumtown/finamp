@@ -17,8 +17,42 @@ import 'package:flutter/services.dart';
 import 'package:get_it/get_it.dart';
 
 /// Measures what the app costs in the situations a phone spends its day in: processor time, how often its threads
-/// wake up, and frames drawn. Started by run.sh, which gives it a display and a server of its own. Plays to nowhere.
-Future<void> main() async {
+/// wake up, and frames drawn; and out of sight, which of the app's own timers went off. Started by run.sh, which gives
+/// it a display and a server of its own. Plays to nowhere.
+Future<void> main() => runZoned(
+  _main,
+  zoneSpecification: ZoneSpecification(
+    createTimer: (self, parent, zone, duration, call) {
+      final trace = StackTrace.current;
+      return parent.createTimer(zone, duration, () {
+        _wentOff(trace);
+        call();
+      });
+    },
+    createPeriodicTimer: (self, parent, zone, period, call) {
+      final trace = StackTrace.current;
+      return parent.createPeriodicTimer(zone, period, (timer) {
+        _wentOff(trace);
+        call(timer);
+      });
+    },
+  ),
+)!;
+
+/// How often timers went off, by where in the app they were made.
+final _timers = <String, int>{};
+
+void _wentOff(StackTrace trace) {
+  final from = "$trace"
+      .split("\n")
+      .where((line) => line.contains("package:") && !line.contains("tool/battery") && !line.contains("main.dart"))
+      .take(3)
+      .map((line) => line.replaceFirst(RegExp(r"^#\d+\s+"), ""))
+      .join(" < ");
+  _timers[from] = (_timers[from] ?? 0) + 1;
+}
+
+Future<void> _main() async {
   await app.main([], integrationTesting: true, loginTesting: true);
   final api = GetIt.instance<JellyfinApiHelper>();
   final environment = Platform.environment;
@@ -40,6 +74,7 @@ Future<void> main() async {
     await wait(settle);
     final before = _Usage.now();
     final framesBefore = frames;
+    _timers.clear();
     await wait(seconds);
     final used = _Usage.now().since(before);
     print(
@@ -47,6 +82,11 @@ Future<void> main() async {
     );
     for (final line in used.threads(seconds)) {
       print("      $line");
+    }
+    if (name.contains("out of sight")) {
+      for (final MapEntry(key: from, value: times) in _timers.entries) {
+        print("      timer $times× $from");
+      }
     }
   }
 

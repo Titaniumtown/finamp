@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:finamp/services/screen_requests.dart';
 import 'package:finamp/components/AlbumScreen/download_button.dart';
 import 'package:finamp/components/ArtistScreen/artist_screen_content_flexible_space_bar.dart';
 import 'package:finamp/components/MusicScreen/item_wrapper.dart';
@@ -70,6 +71,7 @@ class _ArtistScreenContentState extends ConsumerState<ArtistScreenContent> {
   }
 
   Future<void> _refresh() async {
+    forgetAnswers();
     ref.invalidate(getArtistTracksSectionProvider);
     ref.invalidate(getArtistTrackCountProvider);
     ref.invalidate(getArtistAlbumsProvider);

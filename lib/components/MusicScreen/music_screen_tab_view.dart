@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math';
 
+import 'package:finamp/services/screen_requests.dart';
 import 'package:collection/collection.dart';
 import 'package:diacritic/diacritic.dart';
 import 'package:finamp/components/Buttons/cta_medium.dart';
@@ -213,6 +214,7 @@ class _MusicScreenTabViewState extends ConsumerState<MusicScreenTabView>
   void _refresh() {
     // TODO this has ref.watch, does it explode?
     if (!context.mounted) return;
+    forgetAnswers();
     ref.read(pageControl.notifier).refresh();
     // TODO test error cases?
   }

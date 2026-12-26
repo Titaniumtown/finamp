@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:finamp/services/app_visibility.dart';
 import 'package:finamp/components/MusicScreen/item_wrapper.dart';
 import 'package:finamp/components/finamp_app_bar_back_button.dart';
 import 'package:finamp/components/finamp_icon.dart';
@@ -468,8 +469,14 @@ class FinampMusicScreenHeader extends ConsumerWidget implements PreferredSizeWid
 
 final isDownloadingOrSyncingPollingProvider = Provider((Ref ref) {
   final downloadsService = GetIt.instance<DownloadsService>();
-  // Schedule this provider to be re-polled in 4 seconds
-  Timer(Duration(seconds: 4), ref.invalidateSelf);
+  // Schedule this provider to be re-polled in 4 seconds, or when somebody can see it again
+  if (AppVisibility.instance.value) {
+    final timer = Timer(const Duration(seconds: 4), ref.invalidateSelf);
+    ref.onDispose(timer.cancel);
+  } else {
+    AppVisibility.instance.addListener(ref.invalidateSelf);
+    ref.onDispose(() => AppVisibility.instance.removeListener(ref.invalidateSelf));
+  }
   // TODO do we want to show downloading separate from syncing?
   return downloadsService.syncBuffer.isRunning ||
       downloadsService.deleteBuffer.isRunning ||

@@ -5,6 +5,7 @@ import 'dart:math';
 import 'package:app_links/app_links.dart';
 import 'package:audio_service/audio_service.dart';
 import 'package:collection/collection.dart';
+import 'package:finamp/services/app_visibility.dart';
 import 'package:finamp/components/PlayerScreen/queue_source_helper.dart';
 import 'package:finamp/components/global_snackbar.dart';
 import 'package:finamp/components/now_playing_bar.dart';
@@ -105,6 +106,42 @@ class QueueService {
 
   final _initialQueueLoad = Completer<void>();
 
+  Timer? _queueCare;
+  Timer? _saveSoon;
+
+  /// Looks after the queue every ten seconds while the app can be seen. Out of sight a track change, a pause and a jump
+  /// each do so by themselves, and it is only for a long recording that the clock does as well: every timer wakes the
+  /// processor several times over.
+  void _paceQueueCare() {
+    _queueCare?.cancel();
+    final visible = AppVisibility.instance.value;
+    _queueCare = Timer.periodic(visible ? const Duration(seconds: 10) : const Duration(minutes: 10), (_) {
+      if (!visible && !_audioHandler.paused) _saveUpdateImmediate = true;
+      _lookAfterQueue();
+    });
+  }
+
+  void _lookAfterQueue() {
+    // Update once per minute while playing in sight, and up to once every ten seconds if
+    // pausing/seeking is occurring
+    // We also update on every track switch.
+    if ((_saveUpdateCycleCount >= 5 && !_audioHandler.paused) || _saveUpdateImmediate) {
+      if (_savedQueueState.isPending && !_audioHandler.paused) {
+        _savedQueueState = SavedQueueState.saving;
+      }
+      if (_savedQueueState == SavedQueueState.saving) {
+        _saveUpdateImmediate = false;
+        _saveUpdateCycleCount = 0;
+        final info = _saveCurrentQueue(withPosition: true);
+        _queueServiceLogger.finest("Saved new periodic queue $info");
+      }
+    } else {
+      _saveUpdateCycleCount++;
+    }
+    // just in case, check if there are radio tracks missing (due to errors, race conditions, etc.)
+    unawaited(maybeAddRadioTracks());
+  }
+
   static int get queueRadioLimit =>
       ((FinampSettingsHelper.finampSettings.playerQueueLimit ?? DefaultSettings.playerQueueLimit) * 0.5).ceil();
 
@@ -133,28 +170,22 @@ class QueueService {
         _buildQueueFromNativePlayerQueue();
       } else {
         _saveUpdateImmediate = true;
+        // Nothing looks for this by itself while the app is out of sight.
+        if (!AppVisibility.instance.value) {
+          _saveSoon ??= Timer(const Duration(seconds: 3), () {
+            _saveSoon = null;
+            _lookAfterQueue();
+          });
+        }
       }
     });
 
-    Stream<void>.periodic(const Duration(seconds: 10)).listen((event) {
-      // Update once per minute while playing in background, and up to once every ten seconds if
-      // pausing/seeking is occurring
-      // We also update on every track switch.
-      if ((_saveUpdateCycleCount >= 5 && !_audioHandler.paused) || _saveUpdateImmediate) {
-        if (_savedQueueState.isPending && !_audioHandler.paused) {
-          _savedQueueState = SavedQueueState.saving;
-        }
-        if (_savedQueueState == SavedQueueState.saving) {
-          _saveUpdateImmediate = false;
-          _saveUpdateCycleCount = 0;
-          final info = _saveCurrentQueue(withPosition: true);
-          _queueServiceLogger.finest("Saved new periodic queue $info");
-        }
-      } else {
-        _saveUpdateCycleCount++;
-      }
-      // just in case, check if there are radio tracks missing (due to errors, race conditions, etc.)
-      unawaited(maybeAddRadioTracks());
+    _paceQueueCare();
+    AppVisibility.instance.addListener(() {
+      // Going out of sight, the place is noted at once: the system may end the app at any time from here.
+      if (!AppVisibility.instance.value && !_audioHandler.paused) _saveUpdateImmediate = true;
+      _lookAfterQueue();
+      _paceQueueCare();
     });
 
     // check if new radio tracks are needed whenever the queue changes in some way

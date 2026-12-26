@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math';
 import 'dart:ui';
 
+import 'package:finamp/services/screen_requests.dart';
 import 'package:balanced_text/balanced_text.dart';
 import 'package:finamp/components/AlbumScreen/download_button.dart';
 import 'package:finamp/components/Buttons/cta_small.dart';
@@ -67,6 +68,7 @@ class _HomeScreenContentState extends ConsumerState<HomeScreenContent>
   bool get wantKeepAlive => true;
 
   void _refresh() async {
+    forgetAnswers();
     for (var section in ref.watch(finampSettingsProvider.homeScreenConfiguration).sections) {
       final displayable = await ref.watch(resolveSectionProvider(section).future);
       ref.read(pagedContentProvider(displayable).notifier).refresh();

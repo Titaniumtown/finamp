@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:finamp/services/screen_requests.dart';
 import 'package:finamp/models/jellyfin_models.dart';
 import 'package:finamp/services/downloads_service.dart';
 import 'package:finamp/services/finamp_settings_helper.dart';
@@ -27,7 +28,7 @@ Future<BaseItemDto?> itemById(Ref ref, BaseItemId baseItemId) async {
       baseItem = (await downloadsService.getCollectionInfo(id: baseItemId))?.baseItem;
       baseItem ??= (await downloadsService.getTrackInfo(id: baseItemId))?.baseItem;
     } else {
-      baseItem = await jellyfinApiHelper.getItemById(baseItemId);
+      baseItem = await ref.forScreen(() => jellyfinApiHelper.getItemById(baseItemId));
     }
 
     return baseItem;

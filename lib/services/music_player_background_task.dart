@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:finamp/services/server_line.dart';
 import 'package:audio_service/audio_service.dart';
 import 'package:audio_session/audio_session.dart';
 import 'package:finamp/services/app_visibility.dart';
@@ -303,9 +304,6 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
     );
   }
 
-  /// Where the RustyAmp engine keeps what it has fetched. Set before the audio service starts.
-  static String? rustyAmpCacheDirectory;
-
   MusicPlayerBackgroundTask() {
     _audioServiceBackgroundTaskLogger.info("Starting audio service");
 
@@ -313,8 +311,7 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
       _audioServiceBackgroundTaskLogger.info("Using the RustyAmp audio engine");
       RustyAmpJustAudio.registerWith(
         config: {
-          "cache_dir": rustyAmpCacheDirectory,
-          "user_agent": "Finamp",
+          ...ServerLine.shared,
           // "null" plays to nowhere: see tool/battery.
           "output": ?Platform.environment["RUSTYAMP_OUTPUT"],
         },

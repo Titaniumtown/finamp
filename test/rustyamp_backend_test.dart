@@ -173,11 +173,8 @@ void main() {
         return {"track_gain_db": -3.0};
       };
       addTearDown(() => RustyAmpJustAudio.levelOf = null);
-      AudioSourceMessage tagged(int number) => ProgressiveAudioSourceMessage(
-        id: "source$number",
-        uri: Uri.file(tracks[number]).toString(),
-        tag: "t$number",
-      );
+      AudioSourceMessage tagged(int number) =>
+          ProgressiveAudioSourceMessage(id: "source$number", uri: Uri.file(tracks[number]).toString(), tag: "t$number");
       await player.load(
         LoadRequest(
           audioSourceMessage: ConcatenatingAudioSourceMessage(
@@ -271,6 +268,18 @@ void main() {
       seen = events.length;
       await event((e) => e.currentIndex == 1, from: seen);
       await event((e) => e.processingState == ProcessingStateMessage.completed, from: seen);
+    });
+
+    test("goes through a long queue by itself, and is told of more in good time", () async {
+      final long = List.generate(120, (i) => i % 5);
+      await player.load(LoadRequest(audioSourceMessage: queue(long)));
+      await player.play(PlayRequest());
+      final from = events.length;
+      // Far beyond what it was told of first.
+      for (final target in [40, 80, 118]) {
+        await player.seek(SeekRequest(index: target));
+        await event((e) => e.currentIndex == target + 1, from: from);
+      }
     });
 
     test("repeats one track, and the whole queue", () async {

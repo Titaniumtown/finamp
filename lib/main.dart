@@ -3,6 +3,8 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:ui';
 
+import 'package:finamp/services/rustyamp/rustyamp_just_audio.dart';
+import 'package:finamp/services/server_line.dart';
 import 'package:finamp/services/app_visibility.dart';
 import 'package:app_links/app_links.dart';
 import 'package:audio_service/audio_service.dart';
@@ -246,6 +248,7 @@ Future<void> _setupEdgeToEdgeOverlayStyle() async {
 }
 
 Future<void> _setupJellyfinApiData() async {
+  await ServerLine.start();
   GetIt.instance.registerSingleton(JellyfinApiHelper());
 }
 
@@ -496,15 +499,16 @@ Future<void> _setupPlaybackServices() async {
 
   await MusicPlayerBackgroundTask.configureAudioSession();
 
-  if (Platform.isLinux || Platform.isAndroid) {
-    // Streams the RustyAmp engine has fetched are kept here; it does nothing with this unless it is turned on.
-    MusicPlayerBackgroundTask.rustyAmpCacheDirectory = path_helper.join(
-      (await getApplicationCacheDirectory()).path,
-      "rustyamp",
-    );
-  }
-
   GetIt.instance.registerSingleton<AndroidAutoHelper>(AndroidAutoHelper());
+
+  if (Platform.isAndroid) {
+    // RustyAmp's audio keeps the device awake as far as the system finds that necessary, and no further: with audio
+    // offloading, the processor sleeps while the hardware plays.
+    final usesRustyAmp = RustyAmpJustAudio.isAvailable && FinampSettingsHelper.finampSettings.useRustyAmp;
+    await const MethodChannel(
+      "com.unicornsonlsd.finamp/wake_lock",
+    ).invokeMethod<void>("setHoldsWakeLock", !usesRustyAmp);
+  }
 
   final audioHandler = await AudioService.init(
     builder: () => MusicPlayerBackgroundTask(),

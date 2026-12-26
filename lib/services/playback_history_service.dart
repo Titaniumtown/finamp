@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:collection/collection.dart';
+import 'package:finamp/services/server_line.dart';
 import 'package:audio_service/audio_service.dart';
 import 'package:finamp/services/discord_rpc.dart';
 import 'package:finamp/services/music_player_background_task.dart';
@@ -197,6 +199,16 @@ class PlaybackHistoryService {
       }
     });
 
+    ServerLine.listen("report_refused", (event) {
+      // The server will never take it, so it is noted here for the listener to submit otherwise.
+      final itemId = (event["body"] as Map?)?["ItemId"];
+      _playbackHistoryServiceLogger.warning("The server refused ${event["path"]}: ${event["status"]}");
+      final stopped = event["path"] == "/Sessions/Playing/Stopped"
+          ? _history.lastWhereOrNull((listen) => listen.item.baseItem.id.raw == itemId)
+          : null;
+      if (stopped != null) unawaited(_offlineListenLogHelper.logOfflineListen(stopped.item.item, stopped.endTime));
+    });
+
     // initialize periodic session updates
     _resetPeriodicUpdates();
 
@@ -218,6 +230,8 @@ class PlaybackHistoryService {
 
   void _resetPeriodicUpdates() {
     _periodicUpdateTimer?.cancel(); // remove old timer
+    // RustyAmp does this by itself, without waking the app
+    if (JellyfinApiHelper.reportsThroughLine) return;
 
     _periodicUpdateTimer = Timer.periodic(
       Duration(seconds: FinampSettingsHelper.finampSettings.periodicPlaybackSessionUpdateFrequencySeconds),

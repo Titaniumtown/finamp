@@ -234,12 +234,12 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
   }
 
   /// How many tracks after the playing one the engine is told of. It
-  /// starts fetching and decoding the first of them ahead of time.
-  static const _lookAhead = 2;
+  /// fetches the next few ahead of time and goes from one to the next by
+  /// itself, so the app may sleep meanwhile.
+  static const _lookAhead = 50;
 
-  /// How many tracks beyond those are fetched into the engine's cache
-  /// ahead of time, when the connection is not paid for by the byte.
-  static const _cacheAhead = 4;
+  /// It is told of more when fewer than this many are left.
+  static const _enough = 25;
 
   final RustyAmp _engine;
   final Map<String, dynamic> Function() _server;
@@ -257,7 +257,6 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
   /// after it.
   _Entry? _current;
   List<_Entry> _upcoming = [];
-  List<_Entry> _cachedAhead = [];
 
   /// Which entry each id handed to the engine stands for. The engine is
   /// given a fresh id every time, so that an entry may come up again.
@@ -305,19 +304,16 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
   }
 
   /// What plays after [_current], as far as the engine is told.
-  List<_Entry> _after() => _following(1, _lookAhead);
-
-  /// The [count] entries that play from [first] places after [_current].
-  List<_Entry> _following(int first, int count) {
+  List<_Entry> _after() {
     final current = _current;
     final place = _place;
     if (current == null || place == null) return [];
     if (_loopMode == LoopModeMessage.one) {
-      return first > _lookAhead ? [] : List.filled(count, current);
+      return List.filled(_lookAhead, current);
     }
     final order = _order;
     final after = <_Entry>[];
-    for (var step = first; step < first + count && step <= order.length; step++) {
+    for (var step = 1; step <= _lookAhead && step <= order.length; step++) {
       var next = place + step;
       if (_loopMode == LoopModeMessage.all) {
         next %= order.length;
@@ -398,7 +394,9 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
   Map<String, dynamic> _describeSource(_Entry entry) {
     final id = _nextId++;
     _handedOver[id] = entry;
-    _handedOver.removeWhere((old, _) => old < id - 64);
+    if (_handedOver.length > 1024) {
+      _handedOver.removeWhere((old, entry) => old < id - 512 && entry != _current);
+    }
     final source = entry.source;
     if (source is! UriAudioSourceMessage) {
       return {"id": id, "path": ""};
@@ -529,40 +527,20 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
     _errorCode = null;
     _errorMessage = null;
     _jump(position);
-    _syncCacheAhead();
-  }
-
-  /// Has the engine fetch the tracks that come after the ones it is told
-  /// of, so that they are there, and their fades planned, in good time.
-  void _syncCacheAhead() {
-    final ahead = _following(_lookAhead + 1, _cacheAhead).where((entry) {
-      final source = entry.source;
-      return source is UriAudioSourceMessage && !source.uri.startsWith("file:");
-    }).toList();
-    if (ahead.length == _cachedAhead.length &&
-        Iterable<int>.generate(ahead.length, (i) => i).every((i) => ahead[i] == _cachedAhead[i])) {
-      return;
-    }
-    _cachedAhead = ahead;
-    try {
-      _engine.command({"op": "precache", "items": ahead.map(_describe).toList()});
-    } on RustyAmpException catch (e) {
-      _logger.warning("RustyAmp could not fetch ahead: ${e.message}");
-    }
   }
 
   /// Brings what the engine has lined up into step with the queue, after
   /// the queue, its order or a mode has changed.
   void _syncUpcoming() {
-    _syncCacheAhead();
     _sendAlbums();
     if (_current != null && _place == null) {
       // What was playing is no longer in the queue.
       return;
     }
     final after = _after();
-    if (after.length == _upcoming.length &&
-        Iterable<int>.generate(after.length, (i) => i).every((i) => after[i] == _upcoming[i])) {
+    // What it has is still right, and all there is or enough for now.
+    if ((_upcoming.length == after.length || (_upcoming.length >= _enough && _upcoming.length < after.length)) &&
+        Iterable<int>.generate(_upcoming.length, (i) => i).every((i) => after[i] == _upcoming[i])) {
       _syncLevels();
       return;
     }

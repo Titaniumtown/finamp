@@ -1,5 +1,6 @@
 import 'dart:math';
 
+import 'package:finamp/services/screen_requests.dart';
 import 'package:collection/collection.dart';
 import 'package:finamp/components/MusicScreen/sort_and_filter_row.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -25,31 +26,40 @@ part 'music_providers.g.dart';
 @riverpod
 Future<List<BaseItemDto>> globalSearch(Ref ref, String searchTerm, {required bool includeTracks}) async {
   final jellyfinApiHelper = GetIt.instance<JellyfinApiHelper>();
-  final baseFuture = jellyfinApiHelper.getItems(
-    includeItemTypes: [
-      BaseItemDtoType.album.jellyfinName,
-      BaseItemDtoType.playlist.jellyfinName,
-      BaseItemDtoType.collection.jellyfinName,
-      if (includeTracks) BaseItemDtoType.track.jellyfinName,
-    ].join(","),
-    recursive: true,
-    searchTerm: searchTerm,
-    limit: 30,
+  final baseFuture = ref.forScreen(
+    remember: false,
+    () => jellyfinApiHelper.getItems(
+      includeItemTypes: [
+        BaseItemDtoType.album.jellyfinName,
+        BaseItemDtoType.playlist.jellyfinName,
+        BaseItemDtoType.collection.jellyfinName,
+        if (includeTracks) BaseItemDtoType.track.jellyfinName,
+      ].join(","),
+      recursive: true,
+      searchTerm: searchTerm,
+      limit: 30,
+    ),
   );
   // TODO handle album artists?
-  final artistFuture = jellyfinApiHelper.getItems(
-    includeItemTypes: [BaseItemDtoType.artist.jellyfinName].join(","),
-    recursive: false,
-    searchTerm: searchTerm,
-    limit: 10,
+  final artistFuture = ref.forScreen(
+    remember: false,
+    () => jellyfinApiHelper.getItems(
+      includeItemTypes: [BaseItemDtoType.artist.jellyfinName].join(","),
+      recursive: false,
+      searchTerm: searchTerm,
+      limit: 10,
+    ),
   );
   // TODO handle genres for all libraries?  Or just use current?  We could just warn on no/low results?
-  final genreFuture = jellyfinApiHelper.getItems(
-    parentItem: GetIt.instance<FinampUserHelper>().currentUser!.currentView!,
-    includeItemTypes: [BaseItemDtoType.genre.jellyfinName].join(","),
-    recursive: false,
-    searchTerm: searchTerm,
-    limit: 10,
+  final genreFuture = ref.forScreen(
+    remember: false,
+    () => jellyfinApiHelper.getItems(
+      parentItem: GetIt.instance<FinampUserHelper>().currentUser!.currentView!,
+      includeItemTypes: [BaseItemDtoType.genre.jellyfinName].join(","),
+      recursive: false,
+      searchTerm: searchTerm,
+      limit: 10,
+    ),
   );
   final values = await Future.wait([baseFuture, artistFuture, genreFuture]);
   final out = <BaseItemDto>[];
