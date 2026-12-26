@@ -27,6 +27,7 @@ struct Room {
     /// How long the hardware takes to begin, and since when nothing plays:
     /// that time is heard as silence.
     begins_after: Mutex<Duration>,
+    misleads: AtomicBool,
     stopped: Mutex<Option<Instant>>,
 }
 
@@ -78,7 +79,10 @@ impl Track for Hardware {
     }
     fn heard(&self) -> Option<u64> {
         let state = self.state.lock().unwrap();
-        state.1.map(|_| Self::played(&state) as u64)
+        // To begin with it says what it has taken in, and not what is heard.
+        let new = state.1.is_some_and(|since| Instant::now().saturating_duration_since(since) < Duration::from_millis(150));
+        let frames = if new && self.room.misleads.load(Ordering::Acquire) { state.0.len() / CHANNELS } else { Self::played(&state) };
+        state.1.map(|_| frames as u64)
     }
     fn halt(&self) {
         let mut state = self.state.lock().unwrap();
@@ -383,6 +387,7 @@ fn longest_silence(heard: &[f32]) -> f64 {
 fn the_silence_it_goes_ahead_in_is_as_long_as_it_was() {
     let (player, room) = setup();
     *room.begins_after.lock().unwrap() = Duration::from_millis(90);
+    room.misleads.store(true, Ordering::Release);
     player.set_queue(vec![track(1, 60, 1.0)], 0, 0);
     let (mut lengths, mut from) = (Vec::new(), 0);
     for _ in 0..2 {

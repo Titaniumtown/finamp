@@ -39,6 +39,12 @@ pub trait Track: Send + Sync {
     /// Frames heard since the start, as of now. `None` while unknown.
     fn heard(&self) -> Option<u64>;
 
+    /// The same, but only where the hardware says so itself: a count of
+    /// what it has taken in runs ahead of what is heard.
+    fn heard_for_sure(&self) -> Option<u64> {
+        self.heard()
+    }
+
     /// Silence at once; what has not been heard is dropped, and a waiting
     /// [`Track::write`] returns.
     fn halt(&self);
@@ -103,6 +109,7 @@ impl Offload {
             handed: 0,
             started: false,
             asked: Some(Instant::now()),
+            looked: None,
         };
         let thread = thread::Builder::new()
             .name("rustyamp-offload".into())
@@ -143,8 +150,10 @@ struct Writer {
     /// Frames made ready for the track so far.
     handed: u64,
     started: bool,
-    /// When this was started, until it is known when the track began.
+    /// When this was started, until it is known when the track began; and
+    /// what was heard at an earlier look, and when that was.
     asked: Option<Instant>,
+    looked: Option<(u64, Instant)>,
 }
 
 impl Writer {
@@ -204,16 +213,34 @@ impl Writer {
         self.track.start()
     }
 
+    /// Finds out how long the track took to begin. The first times that
+    /// hardware gives can be anything: they count once they move on as the
+    /// clock does.
+    fn time_beginning(&mut self) {
+        const APART: Duration = Duration::from_millis(200);
+        const OFF_BY: f64 = 0.01;
+        let Some(asked) = self.asked else { return };
+        let Some(heard) = self.track.heard_for_sure().filter(|heard| *heard > 0) else { return };
+        let now = Instant::now();
+        let secs = |frames: u64| frames as f64 / f64::from(self.rate);
+        match self.looked {
+            Some((_, at)) if now - at < APART => {}
+            Some((before, at)) if (secs(heard.saturating_sub(before)) - (now - at).as_secs_f64()).abs() < OFF_BY => {
+                let took = (now - asked).saturating_sub(Duration::from_secs_f64(secs(heard)));
+                if let Ok(drain) = self.drain.lock() {
+                    drain.note_beginning(took);
+                }
+                self.asked = None;
+            }
+            _ => self.looked = Some((heard, now)),
+        }
+    }
+
     /// Lets the engine know what is being heard, and that it moves on by
     /// itself.
     fn tell_time(&mut self, heard: Option<u64>) {
         let Some(heard) = heard.filter(|_| self.started) else { return };
-        if heard > 0 {
-            if let (Some(asked), Ok(drain)) = (self.asked.take(), self.drain.lock()) {
-                let since = Duration::from_secs_f64(heard as f64 / f64::from(self.rate));
-                drain.note_beginning(asked.elapsed().saturating_sub(since));
-            }
-        }
+        self.time_beginning();
         let frame = self.ledger.lock().map(|mut ledger| ledger.frame(heard));
         if let (Ok(frame), Ok(drain)) = (frame, self.drain.lock()) {
             drain.set_clock(Some((frame, Instant::now())));

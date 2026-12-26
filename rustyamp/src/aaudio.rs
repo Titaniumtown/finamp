@@ -213,6 +213,10 @@ impl Track for Ahead {
         heard(&self.stream, self.rate).or_else(|| Some(self.stream.frames_read()).filter(|n| *n > 0).map(|n| n as u64))
     }
 
+    fn heard_for_sure(&self) -> Option<u64> {
+        heard(&self.stream, self.rate)
+    }
+
     fn halt(&self) {
         // Pausing ends a waiting write; flushing drops what is left.
         let _ = self.stream.request_pause();
