@@ -33,6 +33,8 @@ libc = "0.2"
 # rate and period and names the outputs; ALSA otherwise, found when run.
 [target.'cfg(target_os = "linux")'.dependencies]
 cpal = { version = "0.18.2", optional = true, features = ["pipewire"] }
+# For asking PipeWire which output the system's choice is.
+pipewire = { version = "0.10.1", optional = true }
 
 [features]
 default = ["device", "net", "http3", "opus", "mp3", "aac", "alac", "vorbis", "matroska", "more-formats"]
@@ -66,7 +68,7 @@ more-formats = ["symphonia/aiff", "symphonia/caf", "symphonia/adpcm", "symphonia
 opus = ["dep:opusic-sys"]
 # Output to the system's audio device. Leave it out to
 # build the engine without an audio backend, for instance when cross-compiling.
-device = ["dep:cpal"]
+device = ["dep:cpal", "dep:pipewire"]
 # Development only: run a reference vocal network from an external parameter
 # file (never shipped). See src/sweeter/analyze/vocal_ref.rs.
 dev-reference-vocal = []

@@ -1692,6 +1692,7 @@ dependencies = [
  "ebur128",
  "libc",
  "opusic-sys",
+ "pipewire",
  "realfft",
  "reqwest",
  "rtrb",

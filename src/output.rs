@@ -475,6 +475,9 @@ pub trait Output: Send {
 pub enum OutputChange {
     /// The output now runs at this rate and must be started again.
     Rate(u32),
+    /// The system moved playback to another output by itself, and it
+    /// carried on: there is nothing to do but say so.
+    Moved,
     /// Another output was chosen, which runs at this rate. The one
     /// before still plays, so what is sounding can be faded out before
     /// the output is started again.

@@ -41,10 +41,12 @@ pub struct OutputChoice {
     /// converts it. `None` for the rate the output runs at by itself.
     /// An output that cannot be had at this rate is opened at its own.
     pub rate: Option<u32>,
-    /// How many frames the device takes at a time. More lets the
-    /// processor sleep longer; fewer makes changes heard sooner. `None`
-    /// for what the system gives.
-    pub period_frames: Option<u32>,
+    /// How much audio the device takes at a time, in milliseconds. More
+    /// lets the processor sleep longer between times, which saves
+    /// power; less makes a change of volume or a pause heard sooner.
+    /// `None` for what the system gives. A device that does not take
+    /// the size asked for is opened with its own.
+    pub period_ms: Option<u32>,
 }
 
 /// An output there is to play through.
@@ -71,6 +73,9 @@ pub struct OutputInfo {
     /// Reached past the system's mixer: nothing else can play while
     /// this does, and nothing is done to the audio on its way.
     pub exclusive: bool,
+    /// For the output in use, when it follows the system's choice: the
+    /// output that choice is at the moment, where the system says.
+    pub through: Option<Box<OutputInfo>>,
 }
 
 /// A way to change what a [`DeviceOutput`] plays through while it plays.
@@ -105,7 +110,8 @@ impl DeviceControl {
 enum Request {
     /// Look up again which device it is to be, and what it gives when
     /// asked for this rate.
-    Probe(Option<u32>, Sender<Result<(DeviceFormat, OutputInfo), String>>),
+    /// `true`: say as well which output the system's choice is.
+    Probe(Option<u32>, bool, Sender<Result<(DeviceFormat, OutputInfo), String>>),
     Start(SharedDrain, Option<u32>, Sender<Result<(), String>>),
     Stop(Sender<()>),
     Quit,
@@ -182,7 +188,7 @@ impl DeviceOutput {
     /// longer holds.
     fn probe(&mut self) -> Result<DeviceFormat, String> {
         let asked = self.asked;
-        let (format, info) = self.ask(|tx| Request::Probe(asked, tx))??;
+        let (format, info) = self.ask(|tx| Request::Probe(asked, true, tx))??;
         *self.control.now.lock().unwrap_or_else(|p| p.into_inner()) = Some(info);
         self.gives.clear();
         self.gives.push((asked, format.rate));
@@ -204,7 +210,7 @@ impl Output for DeviceOutput {
         if let Some((_, rate)) = self.gives.iter().find(|(asked, _)| *asked == wanted) {
             return *rate;
         }
-        match self.ask(|tx| Request::Probe(wanted, tx)) {
+        match self.ask(|tx| Request::Probe(wanted, false, tx)) {
             Ok(Ok((format, _))) => {
                 self.gives.push((wanted, format.rate));
                 format.rate
@@ -261,6 +267,7 @@ impl Output for DeviceOutput {
                         return Some(OutputChange::Rate(format.rate));
                     }
                     self.format = format;
+                    return Some(OutputChange::Moved);
                 }
             }
             return None;
@@ -406,7 +413,28 @@ fn describe(device: &cpal::Device, is_default: bool, seen: &Seen) -> Option<Outp
         is_default,
         rate: own,
         rates,
+        through: None,
     })
+}
+
+/// The output the system's choice is at the moment, where the system
+/// says: PipeWire does.
+fn through(followed: &cpal::Device) -> Option<Box<OutputInfo>> {
+    #[cfg(target_os = "linux")]
+    {
+        if followed.id().ok()?.host().name() != "PipeWire" {
+            return None;
+        }
+        let id: cpal::DeviceId = format!("pipewire:{}", crate::pwroute::default_sink()?).parse().ok()?;
+        let device = system_of(&id)?.device_by_id(&id)?;
+        let seen = look(&device, None)?;
+        describe(&device, false, &seen).map(Box::new)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = followed;
+        None
+    }
 }
 
 /// The outputs there are, the system's own choice first. On Linux
@@ -500,7 +528,8 @@ fn pick(
         return Err(format!("output sample format {format:?} is not supported"));
     }
     let mut config = supported.config();
-    if let Some(frames) = choice.period_frames {
+    if let Some(ms) = choice.period_ms {
+        let frames = (u64::from(config.sample_rate) * u64::from(ms.clamp(1, 2000)) / 1000).max(16) as u32;
         let frames = match *supported.buffer_size() {
             SupportedBufferSize::Range { min, max } => frames.clamp(min, max.max(min)),
             SupportedBufferSize::Unknown => frames,
@@ -517,8 +546,11 @@ fn device_thread(inbox: Receiver<Request>, trouble: Sender<(ErrorKind, String)>,
     let mut seen: Option<Seen> = None;
     while let Ok(request) = inbox.recv() {
         match request {
-            Request::Probe(asked, reply) => {
-                let found = pick(&control.choice(), asked, &mut seen).map(|(_, config, format, info)| {
+            Request::Probe(asked, route, reply) => {
+                let found = pick(&control.choice(), asked, &mut seen).map(|(device, config, format, mut info)| {
+                    if route && info.is_default {
+                        info.through = through(&device);
+                    }
                     let format = DeviceFormat {
                         rate: config.sample_rate,
                         channels: config.channels as usize,

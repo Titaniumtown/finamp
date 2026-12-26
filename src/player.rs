@@ -201,6 +201,9 @@ pub enum PlayerEvent {
     OutputLost { message: String },
     /// There is an output again after [`PlayerEvent::OutputLost`].
     OutputRestored { rate: u32 },
+    /// Playback goes through another output than before, without having
+    /// stopped: the listener chose one, or the system moved it.
+    OutputMoved,
 }
 
 /// See [`Player::analysis_sink`]. Does nothing once the player is gone.
@@ -1629,7 +1632,9 @@ impl Engine {
                         self.feed.set_hold(false);
                     }
                     self.settle(started, rate);
+                    self.emit(PlayerEvent::OutputMoved);
                 }
+                Some(OutputChange::Moved) => self.emit(PlayerEvent::OutputMoved),
                 Some(OutputChange::Rate(rate)) => {
                     let started = if rate != self.rate {
                         self.rebuild_for_rate(rate)

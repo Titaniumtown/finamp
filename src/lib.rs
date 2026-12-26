@@ -10,6 +10,8 @@ pub mod decode;
 pub mod device;
 #[cfg(all(feature = "device", target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod softpw;
+#[cfg(all(feature = "device", target_os = "linux"))]
+mod pwroute;
 pub mod error;
 pub mod dsp;
 pub mod fades;

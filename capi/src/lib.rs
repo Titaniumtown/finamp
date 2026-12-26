@@ -46,9 +46,10 @@
 //! from 31 Hz to 16 kHz]}` and/or `"bands": [{"hz": 105, "gain_db": 4.5,
 //! "q": 0.7, "kind": "peak"|"low_shelf"|"high_shelf"}]`,
 //! `{"op": "output", "device": "pipewire:…", "rate": 96000,
-//! "period_frames": 4096}` (which output to play through, at what rate
-//! and in pieces of what size; each left out means the system's own;
-//! playback carries on; the configuration takes the same three),
+//! "period_ms": 100}` (which output to play through, at what rate, and
+//! how much audio it takes at a time: more saves power, less makes a
+//! change heard sooner; each left out means the system's own; playback
+//! carries on; the configuration takes the same three),
 //! `{"op": "rate_matching", "mode": "off" | "start" | "track"}` (whether
 //! the output is asked to run at the rate of what is played, so that
 //! nothing converts it: where playback begins, or as well wherever one
@@ -68,12 +69,18 @@
 //! "max_fade_secs": 8, "crossfade_secs": 4}`, `{"op": "configure", …}`
 //! with the fields of the configuration that have to do with the server.
 //!
-//! Questions: `{"q": "output"}` gives the `current`, `chosen` and
+//! Questions: `{"q": "stats"}` gives counts of how often the engine has
+//! woken and the output has taken audio (`engine_wakes`,
+//! `output_pulls`), `underrun_frames` and the output's `latency_ms`;
+//! `{"q": "output"}` gives the `current`, `chosen` and
 //! `engine_rate` of the next, at once; `{"q": "outputs"}`, which looks
 //! for what there is and so takes a moment, gives `{"outputs": [{"id", "name",
 //! "system": "PipeWire", "kind": "headphones", "connection":
 //! "bluetooth", "default", "rate", "lowest_rate", "highest_rate",
-//! "exclusive"}], "current": {…}, "chosen": {…}, "engine_rate": 48000}`;
+//! "exclusive"}], "current": {…}, "chosen": {…}, "engine_rate": 48000}`
+//! (`current` has a `through` as well when it follows the system's
+//! choice and the system says which output that is; the event
+//! `output_moved` says when to ask again);
 //! `{"q": "usage"}` gives `{"networks": [{"id": "wifi:home",
 //! "bytes": 123, "bits_per_second": 4.1e6}], "link_bits_per_second":
 //! 4.1e6, "cache_bytes": 456}`.
@@ -449,6 +456,8 @@ impl Handle {
                         PlayerEvent::QueueEnded => json!({"event": "queue_ended"}),
                         PlayerEvent::OutputLost { message } => json!({"event": "output_lost", "message": message}),
                         PlayerEvent::OutputRestored { .. } => json!({"event": "output_restored"}),
+                        // Ask "output" for what it is now.
+                        PlayerEvent::OutputMoved => json!({"event": "output_moved"}),
                         PlayerEvent::JoinPlanned { plan, .. } => json!({"event": "join_planned", "overlap": plan.overlap}),
                         PlayerEvent::RateChanged { .. } => continue,
                     };
@@ -623,14 +632,26 @@ impl Handle {
 
     /// Answers a question about the engine, as JSON.
     fn query(&mut self, question: &Value) -> Result<Value, String> {
-        let told = |info: &rustyamp::device::OutputInfo| {
+        fn told(info: &rustyamp::device::OutputInfo) -> Value {
             json!({
                 "id": info.id, "name": info.name, "system": info.system, "kind": info.kind,
                 "connection": info.connection, "default": info.is_default, "rate": info.rate,
                 "lowest_rate": info.rates.0, "highest_rate": info.rates.1, "exclusive": info.exclusive,
+                "through": info.through.as_deref().map(told),
             })
-        };
+        }
         match question["q"].as_str().ok_or("a question without a q")? {
+            // How often the engine and the output have woken, for
+            // seeing what a setting costs.
+            "stats" => {
+                let stats = self.player.stats();
+                Ok(json!({
+                    "engine_wakes": stats.engine_wakes, "blocks": stats.blocks, "plain_blocks": stats.plain_blocks,
+                    "decode_bursts": stats.decode_bursts, "output_pulls": stats.output.pulls,
+                    "underrun_frames": stats.output.underrun_frames,
+                    "latency_ms": stats.output.latency_frames * 1000 / u64::from(self.player.rate().max(1)),
+                }))
+            }
             // "outputs" looks for what there is, which takes a moment:
             // "output" says only what is in use.
             which @ ("outputs" | "output") => {
@@ -646,7 +667,7 @@ impl Handle {
                 }
                 let mut answer = json!({
                     "current": current.as_ref().map(told),
-                    "chosen": {"device": choice.device, "rate": choice.rate, "period_frames": choice.period_frames},
+                    "chosen": {"device": choice.device, "rate": choice.rate, "period_ms": choice.period_ms},
                     "engine_rate": self.player.rate(),
                 });
                 if which == "outputs" {
@@ -891,7 +912,7 @@ fn output_choice(from: &Value) -> rustyamp::device::OutputChoice {
     rustyamp::device::OutputChoice {
         device: text(&from["device"]),
         rate: from["rate"].as_u64().map(|rate| rate as u32).filter(|rate| *rate >= 8000),
-        period_frames: from["period_frames"].as_u64().map(|frames| frames as u32).filter(|frames| *frames > 0),
+        period_ms: from["period_ms"].as_u64().map(|ms| ms as u32).filter(|ms| *ms > 0),
     }
 }
 
