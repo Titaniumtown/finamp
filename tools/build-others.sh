@@ -32,6 +32,9 @@ try() {
 CARGO_TARGET_DIR=target-win try "Windows (x86-64): everything" \
   cargo build --release --target x86_64-pc-windows-gnu --all-targets --features fdk-aac
 
+CARGO_TARGET_DIR=target-win try "Windows (x86-64): the shared library" \
+  cargo build --release --target x86_64-pc-windows-gnu -p rustyamp-capi
+
 # Android: the library as an app would link it, with the device output and Opus.
 if [ -d "$NDK" ]; then
   BIN=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin
@@ -43,6 +46,8 @@ if [ -d "$NDK" ]; then
     export "CC_${under}=$BIN/${clang}${API}-clang" "CXX_${under}=$BIN/${clang}${API}-clang++" "AR_${under}=$BIN/llvm-ar"
     CARGO_TARGET_DIR=target-android try "Android ($target): library and tools" \
       cargo build --release --target "$target" --lib --bins --features fdk-aac
+    CARGO_TARGET_DIR=target-android try "Android ($target): the shared library" \
+      cargo build --release --target "$target" -p rustyamp-capi
   done
 else
   echo "      (no Android NDK at $NDK: Android not built)"

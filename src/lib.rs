@@ -18,6 +18,7 @@ pub mod leveling;
 pub mod net;
 pub mod output;
 pub mod player;
+pub mod speed;
 pub mod store;
 pub mod source;
 pub mod sweeter;

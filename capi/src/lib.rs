@@ -37,6 +37,8 @@
 //! again; without `bytes` it is lifted. Spent, tracks come at no more
 //! than 96 kbit/s there and nothing is fetched ahead; the event
 //! `budget_spent` says when), `{"op": "pause"}`, `{"op": "resume"}`,
+//! `{"op": "speed", "speed": 1.25}` (0.5 to 2, at the track's own pitch;
+//! positions stay those of the track; no fades while it is not 1),
 //! `{"op": "seek", "position_ms":
 //! 0}`, `{"op": "next"}`, `{"op": "stop"}`, `{"op": "ceiling", "bits":
 //! 128000}` (or null), `{"op": "network", "id": "wifi:home", "online":
@@ -89,6 +91,7 @@ use std::thread::JoinHandle;
 
 use rustyamp::analyzer::{AnalysisJob, Analyzer, AnalyzerEvent, Urgency};
 use rustyamp::fades::{FadeMode, FadeSettings};
+use rustyamp::speed::{Place, SpeedControl, Speeded};
 use rustyamp::net::jellyfin::{Jellyfin, JellyfinTrack, LADDER};
 use rustyamp::net::stream::{Delivery, Stocked, StreamEvent, StreamOptions, StreamSpec, StreamTrack, Variant, Why};
 use rustyamp::net::{Budget, Net, NetOptions, Network, Request};
@@ -263,6 +266,12 @@ pub struct Handle {
     network: Network,
     /// Tracks being fetched for later: see the "precache" command.
     stocked: Vec<Stocked>,
+    /// The speed everything plays at, and where each track that has
+    /// been opened is in itself.
+    speed: SpeedControl,
+    places: Arc<Mutex<HashMap<u64, Place>>>,
+    /// The fades asked for: at another speed than 1 there are none.
+    fades: FadeSettings,
     lasting: Value,
     server: Option<Server>,
     ears: Arc<Ears>,
@@ -427,6 +436,9 @@ impl Handle {
             memory,
             network,
             stocked: Vec::new(),
+            speed: SpeedControl::new(),
+            places: Arc::default(),
+            fades: FadeSettings::default(),
             server,
             lasting: lasting(config),
             ears,
@@ -442,12 +454,46 @@ impl Handle {
         Ok(self.server.as_ref().expect("just made"))
     }
 
+    /// Has `item` play at the speed set: its analysis is of the track
+    /// as it was made, and is asked for before this.
+    fn speeded(&self, mut item: QueueItem) -> QueueItem {
+        let (open, control, places, id) = (item.open.clone(), self.speed.clone(), self.places.clone(), item.id);
+        item.open = Arc::new(move |rate| {
+            let (source, place) = Speeded::new(open(rate)?, rate, control.clone());
+            if let Ok(mut places) = places.lock() {
+                if places.len() > 256 {
+                    let newest = places.keys().copied().max().unwrap_or(0);
+                    places.retain(|id, _| id + 128 > newest);
+                }
+                places.insert(id, place);
+            }
+            Ok(Box::new(source) as Box<dyn rustyamp::source::PcmSource>)
+        });
+        item
+    }
+
+    /// The frame of its track that the player's `frame` of `id` is.
+    fn track_frame(&self, id: u64, frame: u64) -> u64 {
+        let place = self.places.lock().ok().and_then(|places| places.get(&id).cloned());
+        place.map_or(frame, |place| place.track_frame(frame))
+    }
+
+    /// The fades asked for, or none while the speed is not 1: the joins
+    /// are planned from the tracks as they were made.
+    fn apply_fades(&self) {
+        let mut fades = self.fades;
+        if self.speed.get() != 1.0 {
+            fades.mode = FadeMode::Off;
+        }
+        self.player.set_fades(fades.sanitized());
+    }
+
     fn item(&mut self, item: &Value) -> Result<QueueItem, String> {
         let id = item["id"].as_u64().ok_or("an item without an id")?;
         if let Some(path) = item["path"].as_str() {
             let item = QueueItem::file(id, path);
             self.study.submit(AnalysisJob { id, open: item.open.clone(), key: file_key(path), ends: None });
-            return Ok(item);
+            return Ok(self.speeded(item));
         }
         let ears = self.ears.clone();
         let study = Arc::downgrade(&self.study);
@@ -516,7 +562,7 @@ impl Handle {
         if let Ok(mut streams) = self.study.streams.lock() {
             streams.insert(id, track);
         }
-        Ok(item)
+        Ok(self.speeded(item))
     }
 
     /// Answers a question about the engine, as JSON.
@@ -555,7 +601,11 @@ impl Handle {
     }
 
     fn command(&mut self, command: &Value) -> Result<(), String> {
-        let frames = |ms: &Value, rate: u32| (ms.as_f64().unwrap_or(0.0).max(0.0) / 1000.0 * f64::from(rate)) as u64;
+        // A place in a track, as the player counts it: at twice the
+        // speed, half as many frames in.
+        let speed = self.speed.get();
+        let frames =
+            |ms: &Value, rate: u32| (ms.as_f64().unwrap_or(0.0).max(0.0) / 1000.0 * f64::from(rate) / speed) as u64;
         match command["op"].as_str().ok_or("a command without an op")? {
             "set_queue" => {
                 // Nothing of the old queue is waited for any more.
@@ -623,7 +673,23 @@ impl Handle {
                 if let Some(secs) = command["crossfade_secs"].as_f64() {
                     fades.crossfade_secs = secs as f32;
                 }
-                self.player.set_fades(fades.sanitized());
+                self.fades = fades;
+                self.apply_fades();
+            }
+            "speed" => {
+                let speed = command["speed"].as_f64().ok_or("no speed")?;
+                if !(speed.is_finite() && speed > 0.0) {
+                    return Err(format!("a speed of {speed}"));
+                }
+                // Where the listener is, found before the change and
+                // gone to after it: what was read ahead at the old
+                // speed is let go, and the new one is heard at once.
+                let at = self.player.position().map(|p| self.track_frame(p.id, p.frame));
+                self.speed.set(speed);
+                self.apply_fades();
+                if let Some(at) = at {
+                    self.player.seek((at as f64 / self.speed.get()) as u64);
+                }
             }
             "configure" => {
                 // What the old one counted is written down for the new.
@@ -796,7 +862,8 @@ pub unsafe extern "C" fn rustyamp_position(handle: *const Handle, out: *mut RaPo
     match handle.player.position() {
         Some(position) => {
             out.id = position.id;
-            out.position_us = (position.seconds() * 1e6) as i64;
+            let frame = handle.track_frame(position.id, position.frame);
+            out.position_us = (frame as f64 / f64::from(position.rate.max(1)) * 1e6) as i64;
             1
         }
         None => 0,
