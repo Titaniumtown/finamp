@@ -1845,7 +1845,7 @@ impl Engine {
                         self.emit(PlayerEvent::Buffering { waiting: true });
                     }
                 }
-                return Duration::from_millis(5);
+                return self.until_more_is_due(handed);
             }
             self.release_hold();
 
@@ -1895,6 +1895,26 @@ impl Engine {
         // The output wakes the engine when its buffer runs low; this is
         // only a fallback.
         Duration::from_secs(2)
+    }
+
+    /// How long to sleep when a track's data is not there yet. Its decoder
+    /// wakes the engine when there is more; the clock is for what has to be
+    /// done if there is none. `handed`: frames the output has beyond those
+    /// that wait for it.
+    fn until_more_is_due(&self, handed: usize) -> Duration {
+        const AT_MOST: Duration = Duration::from_secs(2);
+        if !self.realtime {
+            return Duration::from_millis(5);
+        }
+        if let Some(since) = self.held_since {
+            return if self.hold_reported { AT_MOST } else { REPORT_HOLD_AFTER.saturating_sub(since.elapsed()) };
+        }
+        if self.starting || self.paused {
+            return AT_MOST;
+        }
+        // The output plays what there is, and is held before it runs dry.
+        let left = (self.feed.live_level() + handed) as f32 / self.rate as f32 - HOLD_BELOW_SECS;
+        Duration::from_secs_f32(left.max(0.005)).min(AT_MOST)
     }
 
     /// The output has come to run at `rate` by itself: carries on at
@@ -2201,6 +2221,9 @@ impl Engine {
             }
             let sleep = self.next_report().map_or(sleep, |until| sleep.min(until));
             let sleep = rest.map_or(sleep, |left| sleep.min(left));
+            // With the output let go of there is nothing to look after:
+            // whatever is wanted next comes as a command.
+            let sleep = if self.resting && !self.output_lost { Duration::from_secs(600) } else { sleep };
             // A command that arrived meanwhile has already unparked us.
             thread::park_timeout(sleep);
         }

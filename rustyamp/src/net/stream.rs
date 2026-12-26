@@ -613,7 +613,9 @@ impl ByteSource for Watched {
             if self.eye.leave.load(Ordering::Acquire) && self.inner.ready(offset) == 0 {
                 return leave(&self.inner, io::ErrorKind::WouldBlock, LEFT);
             }
-            if self.inner.wait(offset, Duration::from_millis(200)) {
+            // Without a connection there is nothing to look after meanwhile.
+            let look_again = Duration::from_millis(if self.feed.online() { 200 } else { 1000 });
+            if self.inner.wait(offset, look_again) {
                 break;
             }
             let bytes = self.feed.control.bytes.load(Ordering::Relaxed);

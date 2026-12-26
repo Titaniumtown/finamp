@@ -217,7 +217,7 @@ struct Inner {
     feeds: Mutex<
         std::collections::HashMap<
             String,
-            (std::sync::Weak<fetch::Feed>, (std::sync::Weak<fetch::Control>, std::sync::Weak<crate::growing::Filler>)),
+            (std::sync::Weak<fetch::Feed>, (std::sync::Weak<fetch::Control>, std::sync::Weak<()>)),
         >,
     >,
     networks: Mutex<Networks>,
@@ -322,18 +322,18 @@ impl Net {
         // the cache or on its way out. It is stopped and waited for:
         // what it had is set aside, and taken up by the one made here.
         // Side by side they would fetch the file twice.
-        if let Some((_, (control, filler))) = feeds.get(&name).map(|(_, left)| ((), left.clone())) {
+        if let Some((control, here)) = feeds.get(&name).map(|(_, left)| left.clone()) {
             if let Some(control) = control.upgrade() {
                 control.stop();
             }
             let since = std::time::Instant::now();
-            while filler.strong_count() > 0 && since.elapsed() < Duration::from_secs(1) {
+            while here.strong_count() > 0 && since.elapsed() < Duration::from_secs(1) {
                 thread::sleep(Duration::from_millis(5));
             }
         }
         let feed = Arc::new(start()?);
-        feeds.retain(|_, (feed, (_, filler))| feed.strong_count() > 0 || filler.strong_count() > 0);
-        feeds.insert(name, (Arc::downgrade(&feed), (Arc::downgrade(&feed.control), Arc::downgrade(&feed.filler))));
+        feeds.retain(|_, (feed, (_, here))| feed.strong_count() > 0 || here.strong_count() > 0);
+        feeds.insert(name, (Arc::downgrade(&feed), (Arc::downgrade(&feed.control), feed.filler.here())));
         Ok(feed)
     }
 

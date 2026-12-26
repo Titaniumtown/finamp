@@ -30,6 +30,8 @@ const QUIET_WITHIN: Duration = Duration::from_secs(45);
 const NEW: Duration = Duration::from_secs(20);
 /// One older than this is not shown any more.
 const OLD: Duration = Duration::from_secs(60 * 24 * 3600);
+/// One that still holds is written down again after this long.
+const WRITTEN_AGAIN: Duration = Duration::from_secs(24 * 3600);
 /// Nothing larger is remembered.
 const MOST_REMEMBERED: usize = 8 << 20;
 const CHANGED: &str = "changed";
@@ -74,6 +76,16 @@ struct Going {
     behind: bool,
     /// The tags of those who were given what is remembered.
     given: Vec<String>,
+    /// When it was sent: what is changed after that may not be in it.
+    begun: u64,
+    /// The answer, while it is still being written to the disk.
+    answer: Option<Answer>,
+}
+
+impl Going {
+    fn new(waiting: Vec<(u64, String, Done)>) -> Self {
+        Self { waiting, task: None, behind: false, given: Vec::new(), begun: now(), answer: None }
+    }
 }
 
 struct Shared {
@@ -81,6 +93,9 @@ struct Shared {
     saved: Option<Arc<Namespace>>,
     kept: Option<Arc<Namespace>>,
     going: Mutex<HashMap<String, Going>>,
+    /// When a remembered answer was last found to hold still, by its key,
+    /// so that it need not be written again to say so.
+    confirmed: Mutex<HashMap<String, u64>>,
     /// Called with the address of a remembered answer that no longer held,
     /// and the tags of those who were given it.
     #[allow(clippy::type_complexity)]
@@ -138,6 +153,7 @@ impl Calls {
             saved,
             kept,
             going: Mutex::default(),
+            confirmed: Mutex::default(),
             on_change: Mutex::default(),
         });
         let mut all = ALL.lock().unwrap_or_else(|p| p.into_inner());
@@ -170,28 +186,41 @@ impl Calls {
         } else if reads { key.clone() } else { format!("{id} {key}") };
         {
             let mut going = shared.going.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(there) = going.get_mut(&alike) {
-                if !(there.behind && call.remember && !call.fresh) {
-                    there.waiting.push((id, call.tag, Box::new(done)));
-                    return id;
+            // One sent before something was changed will not do.
+            // Nor, for one who wants it fresh, one that is answered already.
+            let outdated = |there: &Going| {
+                let old = there.begun <= changed_at(&call.url) || (call.fresh && there.answer.is_some());
+                call.keep.is_empty() && reads && old
+            };
+            match going.get_mut(&alike) {
+                None => return start(&shared, &mut going, alike, key, call, id, Box::new(done)),
+                Some(there) if outdated(there) => {
+                    return start(&shared, &mut going, format!("{id} {key}"), key, call, id, Box::new(done));
                 }
-                there.given.push(call.tag.clone());
-                // Asked again while it is being looked at behind the
-                // scenes: what is remembered will do.
-            } else {
-                going.insert(alike.clone(), Going { waiting: vec![(id, call.tag.clone(), Box::new(done))], task: None, behind: false, given: Vec::new() });
-                let task = self.0.line.handle.spawn(run(shared.clone(), call, key, alike.clone()));
-                if let Some(there) = going.get_mut(&alike) {
-                    there.task = Some(task.abort_handle());
+                Some(there) => {
+                    if let Some(answer) = there.answer.clone() {
+                        self.0.line.handle.spawn(async move { done(Ok(answer)) });
+                        return id;
+                    }
+                    if !(there.behind && call.remember && !call.fresh) {
+                        there.waiting.push((id, call.tag, Box::new(done)));
+                        return id;
+                    }
+                    // Asked again while it is being looked at behind the
+                    // scenes: what is remembered will do.
+                    there.given.push(call.tag.clone());
                 }
-                return id;
             }
         }
-        let for_done = shared.clone();
+        let shared = shared.clone();
         self.0.line.handle.spawn(async move {
-            match recall(&for_done, &key, &call.url).await {
+            match recall(&shared, &key, &call.url).await {
                 Some((answer, _)) => done(Ok(answer)),
-                None => done(Err(Error::new(ErrorKind::Other, "the remembered answer is gone"))),
+                // Gone meanwhile: the server is asked after all.
+                None => {
+                    let mut going = shared.going.lock().unwrap_or_else(|p| p.into_inner());
+                    start(&shared, &mut going, format!("{id} {key}"), key, call, id, Box::new(done));
+                }
             }
         });
         id
@@ -226,6 +255,23 @@ impl Calls {
     }
 }
 
+/// Sets `call` going, under the name `alike`.
+fn start(
+    shared: &Arc<Shared>,
+    going: &mut HashMap<String, Going>,
+    alike: String,
+    key: String,
+    call: Call,
+    id: u64,
+    done: Done,
+) -> u64 {
+    let mut one = Going::new(vec![(id, call.tag.clone(), done)]);
+    // It looks itself up in `going`, which is locked until it is there.
+    one.task = Some(shared.line.handle.spawn(run(shared.clone(), call, key, alike.clone())).abort_handle());
+    going.insert(alike, one);
+    id
+}
+
 impl Shared {
     /// Takes out those who wait and that `which` picks. What nobody waits
     /// for then is broken off.
@@ -244,12 +290,38 @@ impl Shared {
         gone
     }
 
-    /// Everybody who waits for `alike` is given `outcome`.
-    fn give(&self, alike: &str, outcome: &Result<Answer, Error>) {
+    /// Everybody who waits for `alike` is given `outcome`, the last of them
+    /// the thing itself.
+    fn give(&self, alike: &str, outcome: Result<Answer, Error>) {
         let there = self.going.lock().unwrap_or_else(|p| p.into_inner()).remove(alike);
-        for (_, _, done) in there.into_iter().flat_map(|there| there.waiting) {
-            done(outcome.clone());
-        }
+        hand_out(there.map(|there| there.waiting).unwrap_or_default(), outcome);
+    }
+
+    fn confirmed_at(&self, key: &str) -> u64 {
+        self.confirmed.lock().unwrap_or_else(|p| p.into_inner()).get(key).copied().unwrap_or(0)
+    }
+
+    /// Gives `answer` to those who wait for `alike` now, and to those who
+    /// come until it is written down.
+    fn give_early(&self, alike: &str, answer: &Answer) {
+        let waiting = {
+            let mut going = self.going.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(there) = going.get_mut(alike) else { return };
+            there.behind = true;
+            there.answer = Some(Answer { remembered: true, ..answer.clone() });
+            std::mem::take(&mut there.waiting)
+        };
+        hand_out(waiting, Ok(answer.clone()));
+    }
+}
+
+fn hand_out(mut waiting: Vec<(u64, String, Done)>, outcome: Result<Answer, Error>) {
+    let last = waiting.pop();
+    for (_, _, done) in waiting {
+        done(outcome.clone());
+    }
+    if let Some((_, _, done)) = last {
+        done(outcome);
     }
 }
 
@@ -301,16 +373,19 @@ async fn run(shared: Arc<Shared>, call: Call, key: String, alike: String) {
             None => {
                 let outcome = ask(&shared.line, &call).await;
                 if let Some(answer) = outcome.as_ref().ok().filter(|answer| answer.status == 200) {
+                    shared.give_early(&alike, answer);
                     save(&shared, kept, &call.keep, answer).await;
                 }
                 outcome
             }
         };
-        return shared.give(&alike, &outcome);
+        return shared.give(&alike, outcome);
     }
-    let mut given: Option<Answer> = None;
+    // With when it was written down.
+    let mut given: Option<(Answer, u64)> = None;
     if call.remember && !call.fresh {
-        if let Some((answer, at)) = recall(&shared, &key, &call.url).await {
+        if let Some((answer, written)) = recall(&shared, &key, &call.url).await {
+            let at = written.max(shared.confirmed_at(&key));
             let new = now().saturating_sub(at) < NEW.as_millis() as u64;
             let waiting = {
                 let mut going = shared.going.lock().unwrap_or_else(|p| p.into_inner());
@@ -324,26 +399,39 @@ async fn run(shared: Arc<Shared>, call: Call, key: String, alike: String) {
                     })
                 }
             };
-            for (_, _, done) in waiting.into_iter().flatten() {
-                done(Ok(answer.clone()));
-            }
+            hand_out(waiting.unwrap_or_default(), Ok(answer.clone()));
             if new {
                 return;
             }
-            given = Some(answer);
+            given = Some((answer, written));
         }
     }
     let begun = now();
+    if let Some(there) = shared.going.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&alike) {
+        there.begun = begun;
+    }
     let outcome = ask(&shared.line, &call).await;
+    // An answer that got lost says nothing of whether it was done.
+    if !call.reads() && outcome.as_ref().map_or(true, |answer| (200..300).contains(&answer.status)) {
+        changed(&shared, server_of(&call.url));
+    }
     if let Ok(answer) = &outcome {
         let good = (200..300).contains(&answer.status);
-        if !call.reads() && good {
-            changed(&shared, server_of(&call.url));
-        }
         // Not if something was changed while it was on its way.
         if call.remember && good && begun > changed_at(&call.url) {
-            let differs = given.as_ref().is_some_and(|given| given.body != answer.body);
-            if let Some(saved) = &shared.saved {
+            shared.give_early(&alike, answer);
+            let differs = given.as_ref().is_some_and(|(given, _)| given.body != answer.body);
+            // The same as is written down, not long ago: said in memory.
+            let holds = given.as_ref().is_some_and(|(given, at)| {
+                given.body == answer.body && now().saturating_sub(*at) < WRITTEN_AGAIN.as_millis() as u64
+            });
+            if holds {
+                let mut confirmed = shared.confirmed.lock().unwrap_or_else(|p| p.into_inner());
+                if confirmed.len() >= 4096 {
+                    confirmed.clear();
+                }
+                confirmed.insert(key.clone(), begun);
+            } else if let Some(saved) = &shared.saved {
                 save(&shared, saved, &key, answer).await;
             }
             if differs {
@@ -356,7 +444,7 @@ async fn run(shared: Arc<Shared>, call: Call, key: String, alike: String) {
             }
         }
     }
-    shared.give(&alike, &outcome);
+    shared.give(&alike, outcome);
 }
 
 pub(crate) fn said(e: reqwest::Error) -> Error {
@@ -427,11 +515,12 @@ async fn read(mut answer: reqwest::Response) -> Result<Answer, Error> {
     Ok(Answer { status, headers, body: Arc::new(body), remembered: false })
 }
 
-/// The remembered answer and when it was given, unless it is too old or
+/// The remembered answer and when it was written down, unless it is too old or
 /// something has been changed since.
 async fn recall(shared: &Shared, key: &str, url: &str) -> Option<(Answer, u64)> {
     let (answer, at) = read_saved(shared, shared.saved.as_ref()?, key).await?;
-    let old = at <= changed_at(url) || now().saturating_sub(at) > OLD.as_millis() as u64;
+    let holds = at.max(shared.confirmed_at(key));
+    let old = holds <= changed_at(url) || now().saturating_sub(holds) > OLD.as_millis() as u64;
     (!old).then_some((answer, at))
 }
 
@@ -452,7 +541,9 @@ async fn save(shared: &Shared, saved: &Arc<Namespace>, key: &str, answer: &Answe
         return;
     }
     let saved = saved.clone();
-    let head = serde_json::json!({"at": now(), "status": answer.status, "headers": answer.headers});
+    // Without what lets one in somewhere.
+    let headers: Vec<_> = answer.headers.iter().filter(|(name, _)| !name.eq_ignore_ascii_case("set-cookie")).collect();
+    let head = serde_json::json!({"at": now(), "status": answer.status, "headers": headers});
     let mut bytes = head.to_string().into_bytes();
     bytes.push(b'\n');
     bytes.extend_from_slice(&answer.body);

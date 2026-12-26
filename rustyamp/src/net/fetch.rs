@@ -307,11 +307,11 @@ fn said(e: reqwest::Error) -> Error {
     io(format!("{what} ({source})"))
 }
 
-fn backoff(failures: u32) -> Duration {
+fn backoff(failures: u32, control: &Control) -> Duration {
     let base = 250u64 << failures.saturating_sub(1).min(5);
     // A little off the beat, so that many fetches do not all return at once.
-    let jitter = u64::from(Instant::now().elapsed().subsec_nanos() ^ std::process::id()) % 97;
-    Duration::from_millis(base.min(5000) * (90 + jitter % 21) / 100)
+    let jitter = (control.serial.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) % 21;
+    Duration::from_millis(base.min(5000) * (90 + jitter) / 100)
 }
 
 struct Begun {
@@ -794,6 +794,13 @@ mod help {
 }
 
 async fn ranged(net: Net, request: Request, filler: Arc<Filler>, control: Arc<Control>) {
+    fetch_ranges(net, request, filler.clone(), control).await;
+    // The last to let go of it puts what there is away, which waits for
+    // the disk: not on the thread everything arrives on.
+    let _ = tokio::task::spawn_blocking(move || drop(filler));
+}
+
+async fn fetch_ranges(net: Net, request: Request, filler: Arc<Filler>, control: Arc<Control>) {
     let _over = Over(&control, &net);
     let mut trial = help::Trial::new();
     let mut body: Option<Body> = None;
@@ -806,6 +813,9 @@ async fn ranged(net: Net, request: Request, filler: Arc<Filler>, control: Arc<Co
     let mut progress = Instant::now();
     // Between bursts: see `NetOptions::metered_burst`.
     let mut resting = false;
+    // The device goes to another network: what is on its way over the old
+    // one will not come.
+    let mut moved = Box::pin(net.0.line.renewed.notified());
     loop {
         if control.stop.load(Ordering::Acquire) {
             return;
@@ -886,7 +896,14 @@ async fn ranged(net: Net, request: Request, filler: Arc<Filler>, control: Arc<Co
         if at != Some(gap.start) {
             body = None;
             let end = filler.len().filter(|&len| gap.end < len).map(|_| gap.end);
-            match begin(&net, &request, Some((gap.start, end)), validator.as_ref(), &control).await {
+            let begun = tokio::select! {
+                begun = begin(&net, &request, Some((gap.start, end)), validator.as_ref(), &control) => begun,
+                () = &mut moved => {
+                    moved = Box::pin(net.0.line.renewed.notified());
+                    continue;
+                }
+            };
+            match begun {
                 Ok(begun) => {
                     if filler.unproven() {
                         let same = begun.validator.is_some()
@@ -939,7 +956,7 @@ async fn ranged(net: Net, request: Request, filler: Arc<Filler>, control: Arc<Co
                         filler.fail(error);
                         return;
                     }
-                    pause(&net, &control, backoff(failures).max(wait)).await;
+                    pause(&net, &control, backoff(failures, &control).max(wait)).await;
                     continue;
                 }
             }
@@ -949,8 +966,16 @@ async fn ranged(net: Net, request: Request, filler: Arc<Filler>, control: Arc<Co
             chunk = open.chunk() => chunk,
             // Something changed: a reader waits somewhere, or nobody is left.
             () = control.wake.notified() => continue,
+            () = &mut moved => {
+                moved = Box::pin(net.0.line.renewed.notified());
+                // Connections over HTTP/3 come along.
+                if open.response.version() != reqwest::Version::HTTP_3 {
+                    body = None;
+                }
+                continue;
+            }
         };
-        match chunk {
+        let broke = match chunk {
             Ok(Some(data)) => {
                 let most = filler.len().map_or(u64::MAX, |len| len.saturating_sub(open.next));
                 let data = &data[..most.min(data.len() as u64) as usize];
@@ -973,38 +998,38 @@ async fn ranged(net: Net, request: Request, filler: Arc<Filler>, control: Arc<Co
                     // What comes next is here already, from a helper.
                     body = None;
                 }
+                None
             }
             Ok(None) => {
                 let (next, end) = (open.next, open.end);
                 body = None;
                 match (end, filler.len()) {
                     // The whole of what was asked for.
-                    (Some(end), _) if next >= end => {}
-                    (None, Some(len)) if next >= len => {}
+                    (Some(end), _) if next >= end => None,
+                    (None, Some(len)) if next >= len => None,
                     // No length was ever given: the end of the body is the end.
-                    (None, None) => filler.set_len(next),
-                    _ => {
-                        // The connection closed early. The next request
-                        // starts where this one stopped.
-                        failures += 1;
-                        control.retries.fetch_add(1, Ordering::Relaxed);
-                        if failures > 1 {
-                            pause(&net, &control, backoff(failures - 1)).await;
-                        }
+                    (None, None) => {
+                        filler.set_len(next);
+                        None
                     }
+                    // The next request starts where this one stopped.
+                    _ => Some(io("the connection closed early")),
                 }
             }
             Err(e) => {
                 body = None;
-                failures += 1;
-                control.retries.fetch_add(1, Ordering::Relaxed);
-                if progress.elapsed() >= net.options().give_up {
-                    filler.fail(e);
-                    return;
-                }
-                if failures > 1 {
-                    pause(&net, &control, backoff(failures - 1)).await;
-                }
+                Some(e)
+            }
+        };
+        if let Some(error) = broke {
+            failures += 1;
+            control.retries.fetch_add(1, Ordering::Relaxed);
+            if progress.elapsed() >= net.options().give_up {
+                filler.fail(error);
+                return;
+            }
+            if failures > 1 {
+                pause(&net, &control, backoff(failures - 1, &control)).await;
             }
         }
     }
@@ -1039,7 +1064,7 @@ async fn timed(net: Net, request: Request, filler: Arc<Filler>, control: Arc<Con
                     filler.fail(error);
                     return;
                 }
-                pause(&net, &control, backoff(failures).max(wait)).await;
+                pause(&net, &control, backoff(failures, &control).max(wait)).await;
             }
         }
     };
@@ -1118,6 +1143,9 @@ mod tests {
         let store = Store::new(dir);
         let cache = Arc::new(store.namespace("audio", 1, None));
         let options = NetOptions {
+            // A line of its own: a test that changes networks has every
+            // fetch on its line begin again.
+            user_agent: name.into(),
             quiet_timeout: Duration::from_millis(400),
             give_up: Duration::from_secs(4),
             ..NetOptions::default()
@@ -1494,6 +1522,31 @@ mod tests {
         until("the cache to have it", || rig.cache.contains("a"));
         assert_eq!(rig.cache.get("a").unwrap(), &data[..]);
         assert_eq!(parts(rig.cache.dir()), 0);
+    }
+
+    #[test]
+    fn a_fetch_goes_on_at_once_when_the_device_moves_to_another_network() {
+        let dir = std::env::temp_dir().join(format!("rustyamp-fetch-moves-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = Arc::new(Store::new(dir).namespace("audio", 1, None));
+        // A line of its own, since every fetch on it moves; and long to
+        // wait before a server is taken to be gone.
+        let options = NetOptions {
+            user_agent: "moving fetch".into(),
+            quiet_timeout: Duration::from_secs(20),
+            ..NetOptions::default()
+        };
+        let (server, net, data) = (Server::start(), Net::new(options).unwrap(), bytes(900_000));
+        let route = server.file("/a", data.clone());
+        route.faults.lock().unwrap().stall = Some((300_000, Duration::from_secs(15)));
+        let feed = Feed::ranged(&net, &cache, "a", true, Request::get(server.url("/a"))).unwrap();
+        until("it to stall", || feed.filler.have_bytes() >= 300_000);
+        route.faults.lock().unwrap().stall = None;
+        let begun = Instant::now();
+        net.0.line.moved_for_all();
+        assert_eq!(read_all(feed.reader(), 0).unwrap(), &data[..]);
+        assert!(begun.elapsed() < Duration::from_secs(5), "{:?}", begun.elapsed());
+        assert!(server.sent() < 1_300_000, "it goes on from where it was: {} sent", server.sent());
     }
 
     #[test]

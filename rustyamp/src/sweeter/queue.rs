@@ -48,6 +48,10 @@ struct Deck {
     entry: Option<(PlannedTransition, Shaper)>,
     announced: bool,
     done: bool,
+    /// Where it was last sent to, or 0: when that is past the start of the
+    /// overlap with the track after it, that one begins equally far in,
+    /// whenever it is lined up.
+    sought_to: u64,
 }
 
 impl Deck {
@@ -79,6 +83,7 @@ impl Deck {
             entry: None,
             announced: false,
             done: false,
+            sought_to: 0,
         }
     }
 
@@ -125,9 +130,6 @@ pub struct QueueMixer {
     stamps: Vec<u64>,
     scratch: Vec<f32>,
     dying: Option<Dying>,
-    /// A seek moved the current track past the point where the next one
-    /// should have started; start the next one correspondingly far in.
-    align_next: bool,
     paused: bool,
     /// Output gain, ramped to 0 when pausing and back to 1 on resume.
     pause_gain: f32,
@@ -173,7 +175,6 @@ impl QueueMixer {
             scratch: vec![0.0; SCRATCH_FRAMES * CHANNELS],
             retired: Vec::with_capacity(RETIRED_ROOM),
             dying: None,
-            align_next: false,
             paused: false,
             pause_gain: 1.0,
         }
@@ -189,7 +190,6 @@ impl QueueMixer {
         self.end_next();
         self.current = Some(deck);
         self.exit = None;
-        self.align_next = false;
         self.events.push(QueueEvent::Started { id });
         self.events.push(QueueEvent::NowPlaying { id });
     }
@@ -217,7 +217,6 @@ impl QueueMixer {
         let shaper = transition.outgoing_shaper();
         self.exit = Some((transition, shaper));
         self.next = Some(deck);
-        self.align_next = false;
         true
     }
 
@@ -245,7 +244,6 @@ impl QueueMixer {
 
     fn detach_exit(&mut self) {
         self.exit = None;
-        self.align_next = false;
         if let Some(c) = self.current.as_ref() {
             if let Ok(mut r) = c.rates.lock() {
                 r.outgoing = None;
@@ -322,6 +320,7 @@ impl QueueMixer {
             let Some(mut next) = self.next.take() else { return false };
             next.drop_entry();
             next.pos = frame;
+            next.sought_to = frame;
             next.done = false;
             self.detach_exit();
             if let Some(old) = self.current.take() {
@@ -336,14 +335,13 @@ impl QueueMixer {
         }
         current.drop_entry();
         current.pos = frame;
+        current.sought_to = frame;
         current.done = false;
         if next_audible {
             if let Some(n) = self.next.take() {
                 self.events.push(QueueEvent::NextDropped { id: n.id });
             }
             self.detach_exit();
-        } else if let Some((tr, _)) = self.exit.as_ref() {
-            self.align_next = frame > tr.incoming_start_frame();
         }
         true
     }
@@ -496,7 +494,6 @@ impl QueueMixer {
         if let Some(exit) = self.exit.take() {
             self.retire_later(Retired::Exit(exit));
         }
-        self.align_next = false;
         match self.next.take() {
             Some(next) => self.install(next),
             None => self.events.push(QueueEvent::Idle),
@@ -558,6 +555,7 @@ impl QueueMixer {
             let seg = &mut out[done * CHANNELS..frames * CHANNELS];
             let want = seg.len() / CHANNELS;
             let block_start = current.pos;
+            let sought_to = current.sought_to;
 
             let exit_time = self.exit.as_ref().map(|(t, _)| t.outgoing_time(block_start));
             let got = current.read(seg);
@@ -586,12 +584,11 @@ impl QueueMixer {
                     }
                     if next.pos == 0 {
                         self.events.push(QueueEvent::Started { id: next.id });
-                        if self.align_next && block_start > start {
+                        if sought_to > start && block_start > start {
                             let late = block_start - start;
                             next.src.skip(late);
                             next.pos = late;
                         }
-                        self.align_next = false;
                     }
                     let got_next = next.read(&mut self.scratch[..n]);
                     for (d, s) in seg[offset * CHANNELS..].iter_mut().zip(&self.scratch[..got_next * CHANNELS]) {
@@ -799,6 +796,42 @@ mod tests {
         assert_eq!(out[1500], 0.5);
         // Track 2 is as far along as if nothing had been skipped.
         assert_eq!(m.current_position().unwrap(), (2, 2500));
+    }
+
+    #[test]
+    fn a_track_lined_up_after_a_seek_into_the_overlap_is_aligned_too() {
+        let plan = || Plan { overlap: 2.0, ..Default::default() };
+        // Planned again before the next block, as when an analysis comes in.
+        let mut m = QueueMixer::new(1000);
+        m.play_now(1, Tape::new(0.25, 5000), 5000);
+        m.set_next(2, Tape::new(0.5, 5000), 5000, plan());
+        pull(&mut m, 100);
+        assert!(m.seek_current(3500));
+        assert!(m.clear_next());
+        assert!(m.set_next(2, Tape::new(0.5, 5000), 5000, plan()));
+        assert_eq!(pull(&mut m, 2000)[0], 0.75);
+        assert_eq!(m.current_position().unwrap(), (2, 2500));
+
+        // Within an overlap that is sounding, to another place in it.
+        let mut m = QueueMixer::new(1000);
+        m.play_now(1, Tape::new(0.25, 5000), 5000);
+        let mut late = plan();
+        late.in_fade = Fade { start: 1.5, length: 0.4, floor: 0.0, style: 0 };
+        m.set_next(2, Tape::new(0.5, 5000), 5000, late.clone());
+        pull(&mut m, 3200);
+        assert!(m.seek_current(4000));
+        assert!(!m.has_next());
+        assert!(m.set_next(2, Tape::new(0.5, 5000), 5000, late));
+        pull(&mut m, 1500);
+        assert_eq!(m.current_position().unwrap(), (2, 2500));
+
+        // One that is only late, with no seek, begins at its beginning.
+        let mut m = QueueMixer::new(1000);
+        m.play_now(1, Tape::new(0.25, 5000), 5000);
+        pull(&mut m, 3500);
+        m.set_next(2, Tape::new(0.5, 5000), 5000, plan());
+        pull(&mut m, 1600);
+        assert_eq!(m.current_position().unwrap(), (2, 1600));
     }
 
     #[test]

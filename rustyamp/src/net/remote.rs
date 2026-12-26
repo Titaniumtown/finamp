@@ -67,7 +67,15 @@ async fn keep(net: Net, remote: Remote, told: Told, connected: Arc<Mutex<bool>>)
     let mut failures = 0i32;
     loop {
         net.wait_online().await;
-        if let Ok(Some(mut socket)) = timeout(CONNECT_WITHIN, connect(&net, &remote)).await {
+        // From here on, so that what is said while connecting is not missed.
+        let nudged = net.0.nudge.notified();
+        let moved = net.0.line.renewed.notified();
+        let connected_to = tokio::select! {
+            found = timeout(CONNECT_WITHIN, connect(&net, &remote)) => found.ok().flatten(),
+            // That was over a network that is gone.
+            () = moved => continue,
+        };
+        if let Some(mut socket) = connected_to {
             let since = Instant::now();
             *connected.lock().unwrap_or_else(|p| p.into_inner()) = true;
             told(RemoteEvent::Connected);
@@ -93,7 +101,7 @@ async fn keep(net: Net, remote: Remote, told: Told, connected: Arc<Mutex<bool>>)
         failures += 1;
         tokio::select! {
             () = tokio::time::sleep(wait) => {}
-            () = net.nudged() => failures = 0,
+            () = nudged => failures = 0,
         }
     }
 }

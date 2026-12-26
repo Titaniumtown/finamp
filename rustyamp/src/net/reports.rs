@@ -77,6 +77,8 @@ struct Shared {
     wake: Arc<Notify>,
     place: Place,
     kept: Option<Arc<Namespace>>,
+    /// Held while writing, so that the newest list is what is there after.
+    saving: Mutex<()>,
     #[allow(clippy::type_complexity)]
     on_refused: Box<dyn Fn(&Report, u16) + Send + Sync>,
 }
@@ -85,7 +87,10 @@ pub struct Reports(Arc<Shared>);
 
 /// What to do next.
 enum Step {
-    Send(Net, Report, bool),
+    /// Over this, to the server at this address.
+    Send(Net, String, Report, bool),
+    /// What waits is not on the disk yet.
+    Save,
     /// Until the first moment it had better not be sooner than; from
     /// there with the next audio, and at the second in any case.
     Wait(Option<(Duration, Duration)>),
@@ -112,6 +117,7 @@ impl Reports {
             wake: Arc::default(),
             place,
             kept,
+            saving: Mutex::default(),
             on_refused: Box::new(on_refused),
         }))
     }
@@ -173,8 +179,8 @@ impl Reports {
 
 impl Drop for Reports {
     fn drop(&mut self) {
-        self.0.save(&mut self.0.lock());
         self.0.lock().net = None;
+        self.0.save();
         self.0.wake.notify_one();
     }
 }
@@ -197,14 +203,18 @@ impl Shared {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn save(&self, state: &mut State) {
-        let Some(kept) = self.kept.as_ref().filter(|_| std::mem::take(&mut state.unsaved)) else { return };
-        let list: Vec<Value> = state
-            .waiting
-            .iter()
-            .filter(|r| r.kind == Kind::Counts)
-            .map(|r| json!({"path": r.path, "body": r.body, "account": r.account}))
-            .collect();
+    /// Writes what counts to the disk, if that has changed, and waits for it.
+    fn save(&self) {
+        let _saving = self.saving.lock().unwrap_or_else(|p| p.into_inner());
+        let list: Vec<Value> = {
+            let mut state = self.lock();
+            if !std::mem::take(&mut state.unsaved) {
+                return;
+            }
+            let counts = state.waiting.iter().filter(|r| r.kind == Kind::Counts);
+            counts.map(|r| json!({"path": r.path, "body": r.body, "account": r.account})).collect()
+        };
+        let Some(kept) = self.kept.as_ref() else { return };
         if list.is_empty() {
             kept.remove(KEY);
         } else {
@@ -217,18 +227,20 @@ impl Shared {
         let Some(net) = state.net.clone() else { return Step::Wait(None) };
         if !net.online() {
             state.freshen();
-            self.save(&mut state);
-            return Step::Wait(None);
+            return if state.unsaved { Step::Save } else { Step::Wait(None) };
         }
         let now = Instant::now();
         if let Some(wait) = state.again.map(|at| at.saturating_duration_since(now)).filter(|w| !w.is_zero()) {
-            return Step::Wait(Some((wait, wait)));
+            return if state.unsaved { Step::Save } else { Step::Wait(Some((wait, wait))) };
         }
+        let base = state.base.clone();
         let account = state.account.clone();
         if let Some(report) = state.waiting.iter().find(|r| r.account == account) {
-            return Step::Send(net, report.clone(), false);
+            return Step::Send(net, base, report.clone(), false);
         }
-        self.save(&mut state);
+        if state.unsaved {
+            return Step::Save;
+        }
         let Some(beat) = state.beat.as_mut() else { return Step::Wait(None) };
         let Some((seconds, paused)) = (self.place)() else { return Step::Wait(None) };
         if paused {
@@ -248,7 +260,7 @@ impl Shared {
         let mut report = beat.report.clone();
         report.body["PositionTicks"] = json!((seconds * 1e7) as i64);
         report.body["IsPaused"] = json!(paused);
-        Step::Send(net, report, true)
+        Step::Send(net, base, report, true)
     }
 
     /// `status`: what the server answered, if it did.
@@ -263,7 +275,6 @@ impl Shared {
             state.failures += 1;
             state.again = Some(Instant::now() + wait);
             state.freshen();
-            self.save(&mut state);
         }
         if !beat && (taken || refused.is_some()) {
             // It may have been overtaken by a newer one meanwhile.
@@ -289,8 +300,10 @@ async fn run(shared: Weak<Shared>, wake: Arc<Notify>) {
         let step = there.next();
         let line = there.lock().net.as_ref().map(|net| net.0.line.clone());
         match step {
-            Step::Send(net, report, beat) => {
-                let base = there.lock().base.clone();
+            Step::Save => {
+                let _ = tokio::task::spawn_blocking(move || there.save()).await;
+            }
+            Step::Send(net, base, report, beat) => {
                 let status = post(&net, &format!("{base}{}", report.path), &report.body).await;
                 there.done(&report, beat, status);
             }

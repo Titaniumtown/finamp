@@ -131,6 +131,8 @@ struct Shared {
     keep: bool,
     /// Called when a reader starts to wait.
     on_wait: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// Goes after everything else has, what `drop` does included.
+    here: Arc<()>,
 }
 
 impl Shared {
@@ -241,6 +243,7 @@ fn start(
         key: key.to_string(),
         keep,
         on_wait: Mutex::new(None),
+        here: Arc::default(),
     });
     Ok((Filler { shared: shared.clone(), over: AtomicBool::new(false) }, GrowingBytes::new(shared, PATIENCE)))
 }
@@ -254,6 +257,11 @@ pub struct Filler {
 }
 
 impl Filler {
+    /// Is gone when the track is, and what there was of it put away.
+    pub(crate) fn here(&self) -> std::sync::Weak<()> {
+        Arc::downgrade(&self.shared.here)
+    }
+
     /// Says how long the whole track is.
     pub fn set_len(&self, len: u64) {
         self.shared.state().len = Some(len);
@@ -447,17 +455,15 @@ impl Filler {
             self.shared.changed.notify_all();
             return false;
         }
-        // Readers keep their hold on the file, whatever its name.
-        state.sealed = self.shared.cache.seal(&self.shared.key, &self.shared.entry, len);
+        // The readers need not wait for the disk.
         state.done = true;
-        let sealed = state.sealed;
-        if !sealed {
-            // It could not be kept; what the readers have open stays
-            // readable all the same.
-            state.sealed = true;
-        }
         drop(state);
         self.shared.changed.notify_all();
+        // Readers keep their hold on the file, whatever its name.
+        let sealed = self.shared.cache.seal(&self.shared.key, &self.shared.entry, len);
+        // Also if it could not be kept: what the readers have open stays
+        // readable, and there is nothing left to put away.
+        self.shared.state().sealed = true;
         sealed
     }
 

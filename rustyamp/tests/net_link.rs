@@ -266,6 +266,44 @@ fn an_answer_is_remembered_and_put_right_behind_the_scenes() {
 }
 
 #[test]
+fn what_was_asked_before_a_change_does_not_answer_what_is_asked_after() {
+    let version = Arc::new(AtomicU64::new(1));
+    let served = version.clone();
+    let server = Server::start(move |asked| {
+        let now = served.load(Ordering::Acquire);
+        if asked.path == "/list" && now == 1 {
+            thread::sleep(Duration::from_millis(600));
+        }
+        (200, vec![("Set-Cookie".into(), "session=very-secret".into())], now.to_string().into_bytes())
+    });
+    let dir = folder("overtaken");
+    let calls = Calls::new(&options(), Some(kept(&dir, "answers")), None).unwrap();
+    let list = || Call { url: server.url("/list"), remember: true, ..Call::default() };
+    let (tx, first) = mpsc::channel();
+    calls.send(list(), move |answer| drop(tx.send(answer)));
+    until("it to be asked", || server.asked().len() == 1);
+    thread::sleep(Duration::from_millis(5));
+    version.store(2, Ordering::Release);
+    get(&calls, Call { method: "POST".into(), url: server.url("/change"), ..Call::default() });
+    thread::sleep(Duration::from_millis(5));
+    assert_eq!(get(&calls, list()).body.as_slice(), b"2");
+    assert_eq!(first.recv_timeout(Duration::from_secs(5)).unwrap().unwrap().body.as_slice(), b"1");
+    // Nor does the old one, which came later, take the place of the new.
+    assert_eq!(get(&calls, list()).body.as_slice(), b"2");
+    // What lets one in is given on, and not written down.
+    until("it to be written down", || kept(&dir, "answers").usage().bytes > 0);
+    drop(calls);
+    fn holds(dir: &std::path::Path, what: &[u8]) -> bool {
+        std::fs::read_dir(dir).unwrap().flatten().any(|entry| {
+            let path = entry.path();
+            if path.is_dir() { holds(&path, what) } else { std::fs::read(path).unwrap().windows(what.len()).any(|w| w == what) }
+        })
+    }
+    assert!(!holds(&dir, b"very-secret"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 #[ignore = "takes half a minute: an answer is new for twenty seconds"]
 fn an_old_answer_is_given_at_once_and_word_comes_that_it_changed() {
     let version = Arc::new(AtomicU64::new(1));

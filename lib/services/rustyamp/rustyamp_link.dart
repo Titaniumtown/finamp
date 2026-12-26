@@ -186,7 +186,7 @@ class RustyAmpLink {
       "headers": headers,
       "follow": follow,
       if (screen != null) ...{"tag": screen.tag, "remember": screen.remember && method == "GET"},
-      "keep": ?keep,
+      if (keep case final kept?) "keep": kept,
     }).toNativeUtf8();
     final bytes = body.isEmpty ? nullptr : malloc<Uint8>(body.length);
     if (bytes != nullptr) bytes.asTypedList(body.length).setAll(0, body);

@@ -7,7 +7,7 @@
 //! source while the buffer holds out, and the processor is woken a few
 //! times a minute instead of for every block.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, Thread};
 use std::time::Duration;
@@ -67,6 +67,10 @@ struct Shared {
     bursts: AtomicU64,
     /// The worker is asleep.
     parked: AtomicBool,
+    /// The thread the source was started on, which reads it, and whether it
+    /// was last told that little is ready: it is woken when there is more.
+    reader: Thread,
+    awaited: AtomicBool,
     error: Mutex<Option<Error>>,
     /// Stretches of damage the source has played as silence.
     gaps: AtomicU64,
@@ -81,8 +85,16 @@ impl Shared {
     }
 
     fn announce(&self) {
-        let _held = self.gate.lock();
-        self.more.notify_all();
+        {
+            let _held = self.gate.lock();
+            self.more.notify_all();
+        }
+        // Either this sees that more is awaited, or the reader sees what
+        // has just been added.
+        fence(Ordering::SeqCst);
+        if self.awaited.swap(false, Ordering::Relaxed) {
+            self.reader.unpark();
+        }
     }
 }
 
@@ -134,6 +146,8 @@ impl DecodeAhead {
             more: Condvar::new(),
             bursts: AtomicU64::new(0),
             parked: AtomicBool::new(false),
+            reader: thread::current(),
+            awaited: AtomicBool::new(false),
             error: Mutex::new(None),
             gaps: AtomicU64::new(0),
         });
@@ -305,6 +319,19 @@ impl PcmSource for DecodeAhead {
     }
 
     fn buffered(&self) -> Option<u64> {
+        self.shared.awaited.store(true, Ordering::Relaxed);
+        fence(Ordering::SeqCst);
+        let ready = self.ready();
+        if ready.is_none_or(|frames| frames as usize * CHANNELS >= self.refill_below) {
+            self.shared.awaited.store(false, Ordering::Relaxed);
+        }
+        ready
+    }
+}
+
+impl DecodeAhead {
+    /// See [`PcmSource::buffered`].
+    fn ready(&self) -> Option<u64> {
         // After a seek, what is in the buffer from before does not count.
         let stale_until = if self.settled {
             self.stale_until
@@ -520,6 +547,24 @@ mod tests {
     fn counter(total: u64) -> DecodeAhead {
         let options = AheadOptions { buffer_secs: 0.5, refill_below_secs: 0.25, ..Default::default() };
         DecodeAhead::wrap(48_000, options, Box::new(Counter { at: 0, total, seekable: true }))
+    }
+
+    #[test]
+    fn who_finds_little_ready_is_woken_when_there_is_more() {
+        struct Slow;
+        impl PcmSource for Slow {
+            fn read(&mut self, out: &mut [f32]) -> usize {
+                thread::sleep(Duration::from_millis(200));
+                out.fill(0.0);
+                out.len() / CHANNELS
+            }
+        }
+        let source = DecodeAhead::wrap(48_000, AheadOptions::default(), Box::new(Slow));
+        let begun = std::time::Instant::now();
+        while source.buffered() == Some(0) {
+            thread::park_timeout(Duration::from_secs(5));
+        }
+        assert!(begun.elapsed() < Duration::from_secs(2), "{:?}", begun.elapsed());
     }
 
     fn read_frames(source: &mut DecodeAhead, frames: usize) -> Vec<f32> {
