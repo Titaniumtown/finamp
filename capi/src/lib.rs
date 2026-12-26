@@ -996,3 +996,44 @@ pub unsafe extern "C" fn rustyamp_free_string(text: *mut c_char) {
 pub extern "C" fn rustyamp_version() -> *const c_char {
     concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast()
 }
+
+/// Android: the engine reaches the system through the Java side for two
+/// things, the certificates it trusts (so that ones the user installed
+/// count) and the audio devices. Both need the application's context,
+/// once, before the first engine is made.
+///
+/// The application has a class `org.rustyamp.RustyAmp` with
+/// `@JvmStatic external fun init(context: Context): Int`, loads this
+/// library (`System.loadLibrary("rustyamp")`) and calls it with its
+/// application context; 1 comes back if all is well. Its Gradle build
+/// has the `org.rustls:rustls-platform-verifier` component of the version
+/// `Cargo.lock` gives for `rustls-platform-verifier-android`.
+#[cfg(target_os = "android")]
+mod android {
+    use jni::objects::{JClass, JObject};
+    use jni::EnvUnowned;
+    use std::sync::Once;
+
+    static CONTEXT: Once = Once::new();
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_rustyamp_RustyAmp_init<'caller>(
+        mut env: EnvUnowned<'caller>,
+        _class: JClass<'caller>,
+        context: JObject<'caller>,
+    ) -> i32 {
+        let outcome = env.with_env(|env| -> Result<(), jni::errors::Error> {
+            let kept = env.new_global_ref(&context)?;
+            let vm = env.get_java_vm()?;
+            CONTEXT.call_once(|| {
+                // SAFETY: the virtual machine lives as long as the
+                // process, and the reference to the context is global
+                // and never given back; it is set once.
+                unsafe { ndk_context::initialize_android_context(vm.get_raw().cast(), kept.into_raw().cast()) };
+            });
+            rustls_platform_verifier::android::init_with_env(env, context)?;
+            Ok(())
+        });
+        i32::from(matches!(outcome.into_outcome(), jni::Outcome::Ok(())))
+    }
+}

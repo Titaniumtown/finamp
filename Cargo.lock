@@ -1454,6 +1454,9 @@ dependencies = [
 name = "rustyamp-capi"
 version = "0.1.0"
 dependencies = [
+ "jni",
+ "ndk-context",
+ "rustls-platform-verifier",
  "rustyamp",
  "serde_json",
 ]
