@@ -4,9 +4,10 @@
 
 use rustyamp::dsp::EqSettings;
 use rustyamp::offload::{Dropped, Offload, Track};
-use rustyamp::output::{Output, SharedDrain};
+use rustyamp::output::{Output, OutputChange, SharedDrain};
 use rustyamp::player::{Player, PlayerEvent, PlayerOptions, PowerUse, QueueItem};
 use rustyamp::source::PcmSource;
+use rustyamp::store::{Namespace, Store};
 use rustyamp::CHANNELS;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -33,6 +34,11 @@ struct Room {
     /// The hardware can drop audio from a frame on, and how often it did.
     can_drop: AtomicBool,
     dropped: AtomicUsize,
+    /// Every stream that plays ahead stops working this long after its
+    /// start; and that one has.
+    breaks: AtomicBool,
+    broke: AtomicBool,
+    starts: AtomicUsize,
 }
 
 impl Room {
@@ -70,6 +76,9 @@ impl Track for Hardware {
             if n > 0 || !wait {
                 state.0.extend_from_slice(&audio[..n * CHANNELS]);
                 return Ok(n);
+            }
+            if self.room.breaks.load(Ordering::Acquire) && Self::played(&state) > RATE as usize {
+                return Err("it broke".into());
             }
             drop(state);
             std::thread::sleep(Duration::from_millis(5));
@@ -155,6 +164,12 @@ impl Output for Both {
         self.ahead = None;
         self.room.ahead.store(false, Ordering::Release);
     }
+    fn poll(&mut self) -> Option<OutputChange> {
+        self.room.broke.swap(false, Ordering::AcqRel).then_some(OutputChange::Rate(RATE))
+    }
+    fn known_as(&self) -> Option<String> {
+        Some("the room".into())
+    }
     fn in_sight(&mut self, seen: bool) {
         self.room.unseen.store(!seen, Ordering::Release);
         self.room.lose.store(seen && self.skips_into_sight(), Ordering::Release);
@@ -176,7 +191,14 @@ impl Output for Both {
     }
     fn start_far_ahead(&mut self, drain: SharedDrain) -> Result<(), String> {
         let track = Hardware { room: self.room.clone(), holds: 4 * RATE as usize, state: Mutex::default() };
-        self.ahead = Some(Offload::start(Arc::new(track), drain, RATE, |message| panic!("{message}"))?);
+        let (room, engine) = (self.room.clone(), drain.clone());
+        let trouble = move |message: String| {
+            assert!(room.breaks.load(Ordering::Acquire), "{message}");
+            room.broke.store(true, Ordering::Release);
+            engine.lock().unwrap().wake_engine();
+        };
+        self.ahead = Some(Offload::start(Arc::new(track), drain, RATE, trouble)?);
+        self.room.starts.fetch_add(1, Ordering::AcqRel);
         self.room.ahead.store(true, Ordering::Release);
         Ok(())
     }
@@ -214,12 +236,17 @@ fn track(id: u64, secs: u64, sign: f32) -> QueueItem {
 }
 
 fn setup() -> (Player, Arc<Room>) {
+    setup_knowing(None)
+}
+
+fn setup_knowing(known_outputs: Option<Arc<Namespace>>) -> (Player, Arc<Room>) {
     let room = Arc::new(Room::default());
     let output = Both { room: room.clone(), stop: Arc::default(), thread: None, ahead: None };
     let options = PlayerOptions {
         ahead_after: Duration::from_millis(200),
         rest_after: Some(Duration::from_millis(300)),
         limiter: false,
+        known_outputs,
         ..Default::default()
     };
     (Player::new(Box::new(output), options).expect("starts"), room)
@@ -434,6 +461,47 @@ fn the_silence_it_goes_ahead_in_is_as_long_as_it_was() {
     println!("{lengths:?}");
     assert!((lengths[0] - 0.25).abs() < 0.06, "{lengths:?}");
     assert!((lengths[1] - 0.25).abs() < 0.03, "how long it takes is known by now: {lengths:?}");
+}
+
+#[test]
+fn an_output_that_breaks_ahead_is_not_gone_back_to_over_and_over() {
+    let (player, room) = setup();
+    room.breaks.store(true, Ordering::Release);
+    player.set_queue(vec![track(1, 60, 1.0)], 0, 0);
+    player.set_power(AWAY);
+    until("far ahead", || room.ahead.load(Ordering::Acquire));
+    until("it to break", || !room.ahead.load(Ordering::Acquire));
+    let at = player.position().expect("plays").frame;
+    std::thread::sleep(Duration::from_millis(2500));
+    let moved = player.position().expect("plays").frame - at;
+    assert!((100_000..140_000).contains(&moved), "it plays on: {moved}");
+    assert_eq!(room.starts.load(Ordering::Acquire), 1);
+    check_whole(&frames(&room.heard.lock().unwrap()));
+}
+
+#[test]
+fn how_long_an_output_takes_to_begin_is_known_the_next_time() {
+    let dir = std::env::temp_dir().join(format!("rustyamp-outputs-{}", std::process::id()));
+    let kept = || Some(Arc::new(Store::new(&dir).namespace("outputs", 1, None)));
+    let longest = |known| {
+        let (player, room) = setup_knowing(known);
+        *room.begins_after.lock().unwrap() = Duration::from_millis(155);
+        player.set_queue(vec![track(1, 60, 1.0)], 0, 0);
+        player.set_power(AWAY);
+        until("far ahead", || room.ahead.load(Ordering::Acquire));
+        std::thread::sleep(Duration::from_millis(800));
+        player.pause();
+        until("silence", || !room.ahead.load(Ordering::Acquire));
+        let heard = room.heard.lock().unwrap().clone();
+        let begins = heard.chunks(CHANNELS).position(|f| f[1] != 0.0).unwrap();
+        let sounds: Vec<usize> =
+            heard.chunks(CHANNELS).enumerate().skip(begins).filter(|(_, f)| f[1] != 0.0).map(|(i, _)| i).collect();
+        sounds.windows(2).map(|w| w[1] - w[0]).max().unwrap() as f64 / f64::from(RATE)
+    };
+    let (first, second) = (longest(kept()), longest(kept()));
+    println!("a silence of 0.25 s was {first:.3} s, then {second:.3} s");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!((second - 0.25).abs() < 0.03, "{second}");
 }
 
 /// Far ahead, on hardware that can drop audio from a frame on.

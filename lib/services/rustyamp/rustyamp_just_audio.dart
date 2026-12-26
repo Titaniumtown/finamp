@@ -293,6 +293,7 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
     "output_lost",
     "output_restored",
     "output_moved",
+    "ahead",
   ];
 
   /// What the engine was last told of each kind of setting.
@@ -604,6 +605,10 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
 
   void _onEvent(Map<String, dynamic> event) {
     if (_released) return;
+    if (event["event"] == "ahead") {
+      _logger.info("Offload ${event["note"]}");
+      return;
+    }
     if (event["event"] == "output_moved" || event["event"] == "output_restored") {
       RustyAmpJustAudio.outputChanged.value++;
     }

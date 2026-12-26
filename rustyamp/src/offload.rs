@@ -18,7 +18,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+use std::time::Instant;
 
 use crate::output::{Point, SharedDrain};
 use crate::{Held as _, CHANNELS};
@@ -50,6 +52,85 @@ pub enum Dropped {
     /// can be.
     NotBefore(u64),
     No,
+}
+
+/// Time since the machine was started, with the time it was asleep: the
+/// hardware plays on then, and [`std::time::Instant`] stands still.
+pub fn uptime() -> Duration {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        clock(libc::CLOCK_BOOTTIME)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        static SINCE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        SINCE.get_or_init(Instant::now).elapsed()
+    }
+}
+
+/// What a clock of the system says.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn clock(which: libc::clockid_t) -> Duration {
+    let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: a clock there always is, and a place for the time.
+    unsafe { libc::clock_gettime(which, &mut now) };
+    Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
+}
+
+/// Works out what is heard now from the times that hardware gives, each
+/// saying which frame was heard when. Such a time can be from before the
+/// processor went to sleep, and by a clock that stood still meanwhile.
+/// What plays without a break is where it has to be by a clock that did
+/// not: that tells which way to read a time.
+#[derive(Default)]
+pub struct Timeline {
+    /// The frame that was heard at an earlier look, and when that was.
+    last: Option<(f64, Duration)>,
+    /// How long the machine had slept by then.
+    slept: Duration,
+    /// The time last given, and how long it had slept by that time.
+    stamp: Option<(i64, Duration)>,
+}
+
+impl Timeline {
+    /// `stamp`: a frame and when it was heard, in nanoseconds, by one of
+    /// the two clocks. `awake` stands still while the machine sleeps and
+    /// `up` does not. `written`: more than that cannot have been heard.
+    pub fn heard(
+        &mut self,
+        stamp: Option<(i64, i64)>,
+        awake: Duration,
+        up: Duration,
+        rate: u32,
+        written: i64,
+    ) -> Option<u64> {
+        let rate = f64::from(rate);
+        let slept = up.saturating_sub(awake);
+        let due = self.last.map(|(frame, at)| frame + up.saturating_sub(at).as_secs_f64() * rate);
+        let heard = match stamp {
+            Some((frame, at)) => {
+                // How long it had slept when that was: as long as now, or as
+                // at the last look; none of it if it is by the other clock.
+                let ways = match self.stamp {
+                    Some((before, slept)) if before == at => [slept; 3],
+                    _ => [slept, self.slept.min(slept), Duration::ZERO],
+                };
+                let age = |by: Duration| up.as_secs_f64() - by.as_secs_f64() - at as f64 / 1e9;
+                let off = |by: Duration| {
+                    let age = age(by);
+                    let wrong = due.map_or(age, |due| ((frame as f64 + age * rate - due) / rate).abs());
+                    if age < -0.05 { f64::INFINITY } else { wrong }
+                };
+                let by = ways.into_iter().min_by(|a, b| off(*a).total_cmp(&off(*b))).unwrap_or(slept);
+                self.stamp = Some((at, by));
+                frame as f64 + age(by) * rate
+            }
+            None => due?,
+        };
+        let heard = heard.clamp(0.0, written.max(0) as f64);
+        (self.last, self.slept) = (Some((heard, up)), slept);
+        Some(heard as u64)
+    }
 }
 
 /// Hardware that takes audio far ahead.
@@ -157,7 +238,7 @@ impl Offload {
             rate,
             handed: 0,
             started: false,
-            asked: Some(Instant::now()),
+            asked: Some(uptime()),
             looked: None,
         };
         let thread = thread::Builder::new()
@@ -221,8 +302,8 @@ struct Writer {
     started: bool,
     /// When this was started, until it is known when the track began; and
     /// what was heard at an earlier look, and when that was.
-    asked: Option<Instant>,
-    looked: Option<(u64, Instant)>,
+    asked: Option<Duration>,
+    looked: Option<(u64, Duration)>,
     wanted_back: Arc<Mutex<Option<Sender<bool>>>>,
     held: Arc<AtomicBool>,
 }
@@ -343,10 +424,10 @@ impl Writer {
     /// clock does.
     fn time_beginning(&mut self) {
         const APART: Duration = Duration::from_millis(200);
-        const OFF_BY: f64 = 0.01;
+        const OFF_BY: f64 = 0.02;
         let Some(asked) = self.asked else { return };
         let Some(heard) = self.track.heard_for_sure().filter(|heard| *heard > 0) else { return };
-        let now = Instant::now();
+        let now = uptime();
         let secs = |frames: u64| frames as f64 / f64::from(self.rate);
         match self.looked {
             Some((_, at)) if now - at < APART => {}
@@ -368,7 +449,7 @@ impl Writer {
         self.time_beginning();
         let frame = self.ledger.lock().map(|mut ledger| ledger.frame(heard));
         if let (Ok(frame), Ok(drain)) = (frame, self.drain.lock()) {
-            drain.set_clock(Some((frame, Instant::now())));
+            drain.set_clock(Some((frame, uptime())));
         }
     }
 }
@@ -376,6 +457,51 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MS: Duration = Duration::from_millis(1);
+
+    /// Hardware that began at 1000 s of uptime, on a machine that had slept
+    /// for 600 s by then, looked at after so many seconds of which it slept
+    /// some. `stamped`: how many seconds in the time it gives is from.
+    fn look(timeline: &mut Timeline, at: f64, slept: f64, stamped: Option<(f64, f64)>, by_uptime: bool) -> f64 {
+        let up = Duration::from_secs_f64(1_000.0 + at);
+        let awake = up - Duration::from_secs_f64(600.0 + slept);
+        let stamp = stamped.map(|(at, slept)| {
+            let by = if by_uptime { 1_000.0 + at } else { 1_000.0 + at - 600.0 - slept };
+            ((at * 48_000.0) as i64, (by * 1e9) as i64)
+        });
+        timeline.heard(stamp, awake, up, 48_000, i64::MAX / 4).unwrap() as f64 / 48_000.0
+    }
+
+    #[test]
+    fn what_is_heard_goes_on_while_the_processor_sleeps() {
+        for by_uptime in [false, true] {
+            let mut timeline = Timeline::default();
+            let mut check = |at: f64, slept: f64, stamped: Option<(f64, f64)>| {
+                let heard = look(&mut timeline, at, slept, stamped, by_uptime);
+                assert!((heard - at).abs() < 0.002, "{heard} at {at}, stamped {stamped:?}, by uptime: {by_uptime}");
+            };
+            check(0.3, 0.0, Some((0.2, 0.0)));
+            // Asleep for nine seconds, and the time given is from before.
+            check(10.0, 9.0, Some((0.9, 0.0)));
+            // The very same again, after more sleep.
+            check(18.0, 16.5, Some((0.9, 0.0)));
+            // From after waking; and from between two sleeps.
+            check(19.0, 16.5, Some((18.9, 16.5)));
+            check(30.0, 26.0, Some((29.0, 26.0)));
+            // None at all: it plays on all the same.
+            check(41.0, 36.0, None);
+            check(50.0, 44.0, Some((42.0, 36.0)));
+        }
+    }
+
+    #[test]
+    fn no_more_is_heard_than_was_handed_over() {
+        let mut timeline = Timeline::default();
+        assert_eq!(timeline.heard(None, MS, MS, 48_000, 9), None);
+        assert_eq!(timeline.heard(Some((0, 0)), 5_000 * MS, 5_000 * MS, 48_000, 4_800), Some(4_800));
+        assert_eq!(timeline.heard(None, 6_000 * MS, 6_000 * MS, 48_000, 480_000), Some(52_800));
+    }
 
     #[test]
     fn the_ledger_leaves_out_the_silence_between() {

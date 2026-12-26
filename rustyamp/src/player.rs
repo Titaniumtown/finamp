@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 use crate::ahead::{AheadOptions, AheadProbe, DecodeAhead};
 use crate::cache::TrackAnalysis;
 use crate::decode::{ByteSource, FileSource, TrackDecoder};
+use crate::offload::uptime;
+use crate::store::Namespace;
 use crate::Held as _;
 use crate::dsp::{EqSettings, Equalizer, Limiter, SmoothGain};
 use crate::sparkle::{Sparkle, SparkleSettings};
@@ -123,7 +125,7 @@ impl QueueItem {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone)]
 pub struct PlayerOptions {
     /// How tracks are joined. Its `leveling` flag is set by the engine
     /// from `leveling`.
@@ -143,6 +145,9 @@ pub struct PlayerOptions {
     pub ahead_after: Duration,
     pub limiter: bool,
     pub rate_matching: RateMatching,
+    /// Where it is kept, from one start of the application to the next, how
+    /// long each output takes to begin when audio is handed over far ahead.
+    pub known_outputs: Option<Arc<Namespace>>,
 }
 
 /// Whether the output is asked to run at the rate of what is played, so
@@ -176,6 +181,7 @@ impl Default for PlayerOptions {
             ahead_after: Duration::from_secs(10),
             limiter: true,
             rate_matching: RateMatching::Off,
+            known_outputs: None,
         }
     }
 }
@@ -224,6 +230,9 @@ pub enum PlayerEvent {
     /// Playback goes through another output than before, without having
     /// stopped: the listener chose one, or the system moved it.
     OutputMoved,
+    /// Audio is handed over far ahead from here on, or not any more, and
+    /// how that went: for a log.
+    Ahead { note: String },
 }
 
 /// See [`Player::analysis_sink`]. Does nothing once the player is gone.
@@ -345,6 +354,10 @@ impl Default for PowerUse {
         Self { in_sight: true, far_ahead: false }
     }
 }
+
+/// How long an output that broke while it was far ahead is only played
+/// through in the ordinary way.
+const AHEAD_AGAIN: Duration = Duration::from_secs(300);
 
 impl Command {
     /// Whether the command changes what should be heard now, so that
@@ -809,6 +822,10 @@ struct Engine {
     sight_since: Instant,
     /// Playback goes on after a pause that the output was let go of in.
     resume_ahead: bool,
+    /// How often the output broke while it was far ahead, and until when,
+    /// by [`uptime`], that is not tried again.
+    broke_ahead: u32,
+    not_ahead_until: Duration,
     /// The output has audio handed over seconds ahead.
     far_ahead: bool,
     /// Since when it could be.
@@ -968,6 +985,8 @@ impl Engine {
             to_shorten: false,
             sight_since: Instant::now(),
             resume_ahead: false,
+            broke_ahead: 0,
+            not_ahead_until: Duration::ZERO,
             far_ahead: false,
             calm_since: None,
             ahead_ready: None,
@@ -2057,9 +2076,46 @@ impl Engine {
 
     /// The output plays in the ordinary way, from now.
     fn has_started_anew(&mut self) {
+        if self.far_ahead {
+            self.remember_beginning();
+        }
         (self.resting, self.silent_since) = (false, None);
         (self.far_ahead, self.calm_since, self.ahead_ready) = (false, None, None);
         self.feed.shared().seek_quiet(false);
+    }
+
+    /// Keeps how long this output took to begin, once it is known.
+    fn remember_beginning(&self) {
+        let shared = self.feed.shared();
+        let took = shared.began_in().as_micros() as u64;
+        if let (true, Some(kept), Some(name)) =
+            (shared.began_known(), &self.options.known_outputs, self.output.known_as())
+        {
+            if kept.get(&name).as_deref() != Some(&took.to_le_bytes()) {
+                kept.put(&name, &took.to_le_bytes());
+            }
+        }
+    }
+
+    /// The same, as it was kept.
+    fn recall_beginning(&self) {
+        let known = self.options.known_outputs.as_ref().zip(self.output.known_as());
+        let took = known.and_then(|(kept, name)| kept.get(&name)).and_then(|took| took.try_into().ok());
+        if let (false, Some(took)) = (self.feed.shared().began_known(), took) {
+            self.drain.held().note_beginning(Duration::from_micros(u64::from_le_bytes(took)));
+        }
+    }
+
+    /// The output stopped working by itself. If it was far ahead, that is
+    /// left alone for a while, and longer each time: going back to it at
+    /// once could go on for ever.
+    fn output_broke(&mut self) {
+        if self.far_ahead {
+            let wait = AHEAD_AGAIN * 2u32.pow(self.broke_ahead.min(6));
+            self.broke_ahead += 1;
+            self.not_ahead_until = uptime() + wait;
+            self.emit(PlayerEvent::Ahead { note: format!("the output broke; not again for {} s", wait.as_secs()) });
+        }
     }
 
     /// Tells the output that it is in sight again. Where that makes it skip
@@ -2135,7 +2191,11 @@ impl Engine {
             return;
         }
         if self.ahead_ready.is_none() {
+            if uptime() < self.not_ahead_until {
+                return;
+            }
             self.ahead_ready = Some(self.output.ready_far_ahead());
+            self.recall_beginning();
         }
         if self.ahead_ready == Some(false) {
             return;
@@ -2149,6 +2209,7 @@ impl Engine {
         if calm_for < self.options.ahead_after + LONG_QUIET_WITHIN && !self.is_quiet_for(gap) {
             return;
         }
+        let loud = !shared.quiet_now();
         // What the output has is played out first.
         let (since, latency) = (Instant::now(), shared.latency_frames());
         self.feed.set_hold(true);
@@ -2159,7 +2220,18 @@ impl Engine {
         self.feed.set_hold(false);
         shared.seek_quiet(false);
         match self.output.start_far_ahead(self.drain.clone()) {
-            Ok(()) => self.far_ahead = true,
+            Ok(()) => {
+                self.far_ahead = true;
+                self.emit(PlayerEvent::Ahead {
+                    note: format!(
+                        "begins: silent {}, waited {:?}, the output held {latency} frames, takes {:?} to begin, known {}",
+                        !loud,
+                        since.elapsed(),
+                        shared.began_in(),
+                        shared.began_known()
+                    ),
+                });
+            }
             Err(_) => {
                 self.ahead_ready = Some(false);
                 let started = self.output.start(self.drain.clone());
@@ -2205,7 +2277,7 @@ impl Engine {
     /// none has to be made in the music later. Returns whether it did.
     fn resume_far_ahead(&mut self) -> bool {
         let wanted = self.power.far_ahead && !self.power.in_sight && !self.idle && !self.starting && self.fade.0 >= 1.0;
-        if !wanted || self.ahead_ready == Some(false) || !self.output.ready_far_ahead() {
+        if !wanted || self.ahead_ready == Some(false) || uptime() < self.not_ahead_until || !self.output.ready_far_ahead() {
             return false;
         }
         if let Ok(mut drain) = self.drain.lock() {
@@ -2224,7 +2296,19 @@ impl Engine {
         if !self.far_ahead {
             return;
         }
+        let shared = self.feed.shared();
+        let was = (shared.taken_frames(), shared.latency_frames());
         self.output.stop();
+        self.emit(PlayerEvent::Ahead {
+            note: format!(
+                "ends: {} frames taken, {} of them not heard, back at {}; takes {:?} to begin, known {}",
+                was.0,
+                was.1,
+                shared.taken_frames(),
+                shared.began_in(),
+                shared.began_known()
+            ),
+        });
         self.has_started_anew();
         self.resting = true;
         if to_pause {
@@ -2322,10 +2406,14 @@ impl Engine {
                 }
                 Some(OutputChange::Moved) => self.emit(PlayerEvent::OutputMoved),
                 Some(OutputChange::Rate(rate)) => {
+                    self.output_broke();
                     let started = self.start_output(rate);
                     self.settle(started, rate);
                 }
-                Some(OutputChange::Lost(message)) => self.lost(message),
+                Some(OutputChange::Lost(message)) => {
+                    self.output_broke();
+                    self.lost(message);
+                }
                 None => {}
             }
             let rest = self.rest(commanded);

@@ -18,7 +18,7 @@ use ndk::audio::{
     AudioStreamBuilder, Clockid,
 };
 
-use crate::offload::{Dropped, Track};
+use crate::offload::{clock, Dropped, Timeline, Track, MOST_AHEAD_SECS};
 use crate::output::{Delay, SharedDrain};
 use crate::{Held as _, CHANNELS};
 
@@ -60,21 +60,13 @@ fn tell(drain: &SharedDrain, trouble: &Trouble, error: impl std::fmt::Display) {
     }
 }
 
-/// How many frames are heard by now of those the stream was given.
+/// How many frames are heard by now of those the stream was given. The
+/// processor does not sleep while such a stream plays.
 fn heard(stream: &AudioStream, rate: u32) -> Option<u64> {
     let stamp = stream.timestamp(Clockid::Monotonic).ok()?;
-    Some(by_now(stamp.frame_position, stamp.time_nanoseconds, rate, stream.frames_written()))
-}
-
-/// The frame heard now, when `position` was at `time`.
-fn by_now(position: i64, time: i64, rate: u32, written: i64) -> u64 {
-    let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // SAFETY: a clock there always is, and a place for the time.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
-    #[allow(clippy::unnecessary_cast)] // Narrower on 32-bit systems.
-    let since = now.tv_sec as i64 * 1_000_000_000 + now.tv_nsec as i64 - time;
-    let moved = (since as i128 * i128::from(rate) / 1_000_000_000) as i64;
-    position.saturating_add(moved).clamp(0, written.max(0)) as u64
+    let since = clock(libc::CLOCK_MONOTONIC).as_nanos() as i128 - i128::from(stamp.time_nanoseconds);
+    let moved = (since * i128::from(rate) / 1_000_000_000) as i64;
+    Some(stamp.frame_position.saturating_add(moved).clamp(0, stream.frames_written().max(0)) as u64)
 }
 
 /// Android's version, as its API level.
@@ -249,6 +241,7 @@ pub struct Ahead {
     /// Frames the stream has taken, less those dropped again.
     sent: AtomicU64,
     flush: Option<FlushFrom>,
+    timeline: Mutex<Timeline>,
 }
 
 // SAFETY: as above. A write may be under way on one thread while another
@@ -291,7 +284,7 @@ impl Ahead {
             (opened, flush)
         };
         opened?;
-        let ahead = Self { stream, format, rate, sent: AtomicU64::new(0), flush };
+        let ahead = Self { stream, format, rate, sent: AtomicU64::new(0), flush, timeline: Mutex::default() };
         // SAFETY: the stream is open, until `ahead` is dropped.
         let got = unsafe {
             (
@@ -303,6 +296,15 @@ impl Ahead {
         };
         if got != (mode, format, CHANNELS as i32, rate as i32) {
             return Err(format!("got {got:?} instead"));
+        }
+        // No more room than is made use of, so that it is the system that
+        // is waited for: it wakes the processor, and a timer does not.
+        let most = (MOST_AHEAD_SECS * 0.95 * rate as f32) as i32;
+        // SAFETY: as above.
+        unsafe {
+            if sys::AAudioStream_getBufferSizeInFrames(stream) > most {
+                sys::AAudioStream_setBufferSizeInFrames(stream, most);
+            }
         }
         Ok(ahead)
     }
@@ -361,12 +363,15 @@ impl Track for Ahead {
 
     fn heard_for_sure(&self) -> Option<u64> {
         let (mut position, mut time) = (0, 0);
-        // SAFETY: the stream is open, and there is a place for both.
-        check(unsafe {
-            sys::AAudioStream_getTimestamp(self.stream, libc::CLOCK_MONOTONIC as _, &mut position, &mut time)
-        })
-        .ok()?;
-        Some(by_now(position, time, self.rate, self.written()))
+        // The clock that does not stand still in sleep; not every kind of
+        // stream heeds that. SAFETY: the stream is open, and there is a
+        // place for both.
+        let got = check(unsafe {
+            sys::AAudioStream_getTimestamp(self.stream, libc::CLOCK_BOOTTIME as _, &mut position, &mut time)
+        });
+        let stamp = got.is_ok().then_some((position, time));
+        let (awake, up) = (clock(libc::CLOCK_MONOTONIC), clock(libc::CLOCK_BOOTTIME));
+        self.timeline.held().heard(stamp, awake, up, self.rate, self.written())
     }
 
     fn can_drop(&self) -> bool {

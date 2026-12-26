@@ -570,7 +570,11 @@ impl Handle {
         let store = Store::new(cache_dir);
         let cache = Arc::new(store.namespace("audio", 1, None));
         cache.set_keep(keep(&config["cache_bytes"]));
-        let options = PlayerOptions { rate_matching: rate_matching(&config["rate_matching"])?, ..PlayerOptions::default() };
+        let options = PlayerOptions {
+            rate_matching: rate_matching(&config["rate_matching"])?,
+            known_outputs: Some(Arc::new(store.namespace("outputs", 1, Some(1 << 20)))),
+            ..PlayerOptions::default()
+        };
         let mut player = Player::new(output, options).map_err(|e| e.to_string())?;
         let wanted = config["events"].as_array().map(|list| list.iter().filter_map(text).collect());
         let ears = Arc::new(Ears { listener: AtomicUsize::new(0), wanted });
@@ -616,6 +620,7 @@ impl Handle {
                         PlayerEvent::OutputRestored { .. } => json!({"event": "output_restored"}),
                         // Ask "output" for what it is now.
                         PlayerEvent::OutputMoved => json!({"event": "output_moved"}),
+                        PlayerEvent::Ahead { note } => json!({"event": "ahead", "note": note}),
                         PlayerEvent::JoinPlanned { plan, .. } => json!({"event": "join_planned", "overlap": plan.overlap}),
                         PlayerEvent::RateChanged { .. } => continue,
                     };

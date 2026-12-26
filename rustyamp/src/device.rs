@@ -277,6 +277,12 @@ impl Output for DeviceOutput {
         self.ask(|tx| Request::StartAhead(drain, tx))?
     }
 
+    fn known_as(&self) -> Option<String> {
+        let info = self.control.current()?;
+        let real = info.through.as_deref().unwrap_or(&info);
+        Some(format!("{} {} {} {}", real.system, real.connection, real.name, info.rate))
+    }
+
     #[cfg(target_os = "android")]
     fn take_back(&mut self) -> bool {
         self.ask(Request::TakeBack).unwrap_or(false)

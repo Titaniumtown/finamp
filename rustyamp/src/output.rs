@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
+use crate::offload::uptime;
+
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::Held as _;
@@ -60,7 +62,7 @@ pub(crate) struct Shared {
     /// frame heard, and when, if playback has begun. It moves on by itself
     /// from there. `clocked` says whether this holds, and not the delay.
     clocked: AtomicBool,
-    clock: Mutex<(u64, Option<Instant>)>,
+    clock: Mutex<(u64, Option<Duration>)>,
     rate: u32,
     /// Whether to look for a quiet moment, and whether there is one now.
     seek_quiet: AtomicBool,
@@ -68,6 +70,7 @@ pub(crate) struct Shared {
     /// How long hardware that is handed audio far ahead took to begin,
     /// the last time, in microseconds.
     began_in: AtomicU64,
+    began_known: AtomicBool,
 }
 
 /// The engine's end of the output buffer.
@@ -193,6 +196,7 @@ pub fn buffer(rate: u32, buffer_secs: f32, wake_below_secs: f32, engine: Thread)
         seek_quiet: AtomicBool::new(false),
         quiet_now: AtomicBool::new(false),
         began_in: AtomicU64::new(100_000),
+        began_known: AtomicBool::new(false),
     });
     let feed = Feed { tx, shared: shared.clone(), fed: 0 };
     let steps = ((FADE_SECS * rate as f32) as u32).max(1);
@@ -366,7 +370,7 @@ impl Shared {
 
     fn heard_by_clock(&self) -> u64 {
         let (frame, since) = *self.clock.held();
-        let moved = since.map_or(0, |since| (since.elapsed().as_secs_f64() * f64::from(self.rate)) as u64);
+        let moved = since.map_or(0, |since| (uptime().saturating_sub(since).as_secs_f64() * f64::from(self.rate)) as u64);
         (frame + moved).min(self.taken_frames())
     }
 
@@ -377,6 +381,11 @@ impl Shared {
         if !on {
             self.quiet_now.store(false, Ordering::Relaxed);
         }
+    }
+
+    /// Whether [`Shared::began_in`] is known, and not only supposed.
+    pub(crate) fn began_known(&self) -> bool {
+        self.began_known.load(Ordering::Acquire)
     }
 
     pub(crate) fn began_in(&self) -> Duration {
@@ -509,7 +518,8 @@ impl Drain {
     /// Says which frame is heard, and when that was, in place of a delay:
     /// for an output that takes audio seconds ahead. `None`: playback has
     /// not begun, and what is heard stays where it is.
-    pub fn set_clock(&self, heard: Option<(u64, Instant)>) {
+    /// The time is by [`uptime`].
+    pub fn set_clock(&self, heard: Option<(u64, Duration)>) {
         let clock = heard.map_or_else(
             || (self.taken_frames().saturating_sub(self.shared.latency_frames()), None),
             |(frame, at)| (frame, Some(at)),
@@ -526,6 +536,7 @@ impl Drain {
     /// was asked to.
     pub(crate) fn note_beginning(&self, took: Duration) {
         self.shared.began_in.store(took.as_micros().min(1_000_000) as u64, Ordering::Relaxed);
+        self.shared.began_known.store(true, Ordering::Release);
     }
 
     /// Paused, and silent already.
@@ -879,6 +890,12 @@ pub trait Output: Send {
     /// back to the drain what has not been heard.
     fn start_far_ahead(&mut self, _drain: SharedDrain) -> Result<(), String> {
         Err("this output does not play ahead".into())
+    }
+
+    /// A name for what is played through now, to remember something of it
+    /// by: the same whenever that is in use.
+    fn known_as(&self) -> Option<String> {
+        None
     }
 
     /// While playing far ahead: takes back what was handed over, all but
