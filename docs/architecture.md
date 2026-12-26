@@ -132,6 +132,35 @@ the analysis measured. Tracks of an album played in order share the
 album's gain. Gains that would clip are held down by the limiter, which
 looks 5 ms ahead and is otherwise out of the path.
 
+A track's gain is applied where it is read by the mixer, on the engine's
+side of what is decoded ahead, so a change of leveling is heard at once;
+it glides over a quarter of a second. `never_boost` holds every gain at
+0 dB or under: with a preamp of a few dB that is how the reference
+player levels (gain = min(0, gain + preamp)).
+
+## After the mix
+
+What the mixer gives goes through, in this order: headroom (everything
+down by so many dB, for when nothing levels the tracks), the equalizer,
+the limiter. Each leaves the audio bit for bit as it was while it has
+nothing to do, and each can be changed while playing without a click or
+a shift in time: the equalizer glides between off and on, and the
+limiter keeps its look-ahead delay when it is told not to limit.
+
+The equalizer (`dsp.rs`) is any number of peaking and shelving bands and
+a preamp. The graphic form is the reference player's: ten peaking bands
+at 31, 63, 125, 250, 500, 1000, 2000, 4000, 8000 and 16000 Hz with a Q
+of 1.41, and with every band at nothing the equalizer and its preamp
+are out of the path. The limiter is not the reference player's (a 10:1
+compressor at -1 dB without look-ahead, there only while leveling is
+on): ours looks ahead and lets nothing past its ceiling.
+
+`speed.rs` plays a track faster or slower at its own pitch, with the
+stretcher the joins use, between the decoder and the player; at a speed
+of 1 it hands the audio through. The shared library keeps positions and
+seeks in the track's own time, and plans no fades while the speed is
+not 1.
+
 ## Decoding
 
 `decode/track.rs` wraps symphonia for containers and most codecs, the
