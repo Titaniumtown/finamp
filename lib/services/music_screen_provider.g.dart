@@ -12,7 +12,7 @@ part of 'music_screen_provider.dart';
 // **************************************************************************
 
 String _$loadHomeSectionItemsHash() =>
-    r'79de212cae057856d0c2c10ef7dea9dc84ede6d4';
+    r'bfd8dc946a0e9202acee43eef0f96d8f03d42cd8';
 
 /// Copied from Dart SDK
 class _SystemHash {
@@ -491,7 +491,7 @@ class _GetJellyfinCollectionProviderElement
       (origin as GetJellyfinCollectionProvider).sortConfig;
 }
 
-String _$pagedContentHash() => r'6fb1873e047811355b5b1cec19017405d0d94a9c';
+String _$pagedContentHash() => r'ab41a9ab4f335b48904fbe6e213ae4869cc09fba';
 
 abstract class _$PagedContent
     extends

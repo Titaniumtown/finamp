@@ -201,6 +201,7 @@ class FinampSettingsHelper {
     FinampSetters.setUseRustyAmp(DefaultSettings.useRustyAmp);
     FinampSetters.setRustyAmpSweetFades(DefaultSettings.rustyAmpSweetFades);
     FinampSetters.setRustyAmpMobileDataBudgetMegabytes(DefaultSettings.rustyAmpMobileDataBudgetMegabytes);
+    FinampSetters.setRustyAmpCacheMegabytes(DefaultSettings.rustyAmpCacheMegabytes);
     FinampSetters.setRustyAmpHeadroom(DefaultSettings.rustyAmpHeadroom);
     FinampSetters.setRustyAmpLimiter(DefaultSettings.rustyAmpLimiter);
     FinampSetters.setRustyAmpRateMatching(DefaultSettings.rustyAmpRateMatching);

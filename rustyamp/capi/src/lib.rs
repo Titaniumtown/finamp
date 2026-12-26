@@ -24,11 +24,18 @@
 //!  "trusted_certificates": ["-----BEGIN CERTIFICATE-----…"],
 //!  "jellyfin": {"server": "https://…", "token": "…", "client": "…",
 //!               "device": "…", "device_id": "…", "version": "…"},
-//!  "ladder": [192000, 128000, 96000, 64000]}
+//!  "ladder": [192000, 128000, 96000, 64000],
+//!  "events": ["now_playing", "queue_ended"]}
 //! ```
+//!
+//! `events` names those to be told of; without it, that is all of them.
 //!
 //! Commands: `{"op": "set_queue", "items": […], "index": 0,
 //! "position_ms": 0}`, `{"op": "set_upcoming", "items": […]}`,
+//! `{"op": "cache", "bytes": 2000000000}` (how much of what was streamed is
+//! kept, as `cache_bytes` of the configuration: without a number, a tenth
+//! of the room on the disk, up to 2 GB, and less when it is nearly full;
+//! what was used longest ago goes first),
 //! `{"op": "precache", "items": […], "even_if_metered": false}` (fetch
 //! these into the cache for later, behind everything being played; the
 //! list replaces the one before), `{"op": "budget", "id": "cellular",
@@ -172,7 +179,7 @@ use rustyamp::net::{Budget, Net, NetOptions, Network, Request};
 use rustyamp::output::{NullOutput, Output};
 use rustyamp::sparkle::SparkleSettings;
 use rustyamp::player::{Player, PlayerEvent, PlayerOptions, PowerUse, QueueItem, RateMatching};
-use rustyamp::store::{Namespace, Store};
+use rustyamp::store::{Keep, Namespace, Store};
 use serde_json::{json, Value};
 
 /// Given each event as a string made by this library: hand it back to
@@ -202,12 +209,18 @@ fn fail(message: impl std::fmt::Display) {
 /// The listener, kept as a number so that every thread can read it
 /// without a lock: 0 is none.
 #[derive(Default)]
-struct Ears(AtomicUsize);
+struct Ears {
+    listener: AtomicUsize,
+    /// The events the application asked for, if not for all: every other
+    /// one would wake it for nothing.
+    wanted: Option<Vec<String>>,
+}
 
 impl Ears {
     fn tell(&self, event: Value) {
-        let address = self.0.load(Ordering::Acquire);
-        if address == 0 {
+        let address = self.listener.load(Ordering::Acquire);
+        let wanted = |name: &str| self.wanted.as_ref().is_none_or(|wanted| wanted.iter().any(|w| w == name));
+        if address == 0 || !event["event"].as_str().is_some_and(wanted) {
             return;
         }
         // SAFETY: the number was a `Listener` when it was stored.
@@ -453,6 +466,10 @@ pub struct Handle {
     qualities: Arc<Mutex<HashMap<u64, Value>>>,
     lasting: Value,
     server: Option<Server>,
+    /// The command that set it.
+    configured: Value,
+    /// What the one before it fetched with.
+    before: Option<Net>,
     ears: Arc<Ears>,
     events: Option<JoinHandle<()>>,
     /// Tells this engine's place from another's: see `link::playing_at`.
@@ -546,10 +563,12 @@ impl Handle {
         };
         let cache_dir = text(&config["cache_dir"]).map_or_else(|| std::env::temp_dir().join("rustyamp"), PathBuf::from);
         let store = Store::new(cache_dir);
-        let cache = Arc::new(store.namespace("audio", 1, config["cache_bytes"].as_u64()));
+        let cache = Arc::new(store.namespace("audio", 1, None));
+        cache.set_keep(keep(&config["cache_bytes"]));
         let options = PlayerOptions { rate_matching: rate_matching(&config["rate_matching"])?, ..PlayerOptions::default() };
         let mut player = Player::new(output, options).map_err(|e| e.to_string())?;
-        let ears = Arc::new(Ears::default());
+        let wanted = config["events"].as_array().map(|list| list.iter().filter_map(text).collect());
+        let ears = Arc::new(Ears { listener: AtomicUsize::new(0), wanted });
         let analyses = Arc::new(rustyamp::cache::analysis_namespace(&store, None));
         let mut analyzer = Analyzer::new(player.rate(), Some(analyses));
         let (found, sink, told) = (analyzer.take_events(), player.analysis_sink(), ears.clone());
@@ -631,6 +650,8 @@ impl Handle {
             qualities: Arc::default(),
             server,
             lasting: lasting(config),
+            configured: Value::Null,
+            before: None,
             ears,
             events: Some(events),
         })
@@ -1068,7 +1089,9 @@ impl Handle {
                 if !(speed.is_finite() && speed > 0.0) {
                     return Err(format!("a speed of {speed}"));
                 }
-                self.reread(|| self.speed.set(speed));
+                if speed != self.speed.get() {
+                    self.reread(|| self.speed.set(speed));
+                }
             }
             // For tracks that say they are speech.
             "speech" => {
@@ -1093,11 +1116,19 @@ impl Handle {
             }
             "albums" => self.player.set_albums(command["on"].as_bool()),
             "configure" => {
+                // The tracks handed over fetch by what was said before, so
+                // that stays if this says the same.
+                if self.configured == *command {
+                    return Ok(());
+                }
                 // What the old one counted is written down for the new.
                 if let Some(old) = self.server.as_ref() {
                     old.net.remember();
                 }
-                self.server = Some(server(command, &self.lasting, &self.memory, &self.network, &self.ears)?);
+                let new = server(command, &self.lasting, &self.memory, &self.network, &self.ears)?;
+                // Tracks of the old one may still be playing.
+                self.before = self.server.replace(new).map(|old| old.net);
+                self.configured = command.clone();
             }
             "network" => {
                 self.network = Network {
@@ -1106,12 +1137,13 @@ impl Handle {
                     metered: command["metered"].as_bool().unwrap_or(false),
                     told_bits_per_second: command["bits"].as_f64(),
                 };
-                if let Some(server) = self.server.as_ref() {
-                    server.net.set_network(self.network.clone());
+                for net in self.before.iter().chain(self.server.as_ref().map(|server| &server.net)) {
+                    net.set_network(self.network.clone());
                 }
                 self.study.fetch_better(None);
                 self.study.look_after_line_up();
             }
+            "cache" => self.cache.set_keep(keep(&command["bytes"])),
             "budget" => {
                 let id = text(&command["id"]).ok_or("a budget for no network")?;
                 let budget = match command["bytes"].as_u64() {
@@ -1124,6 +1156,11 @@ impl Handle {
         }
         Ok(())
     }
+}
+
+/// How many bytes of streams are kept; without a number, what suits the disk.
+fn keep(bytes: &Value) -> Keep {
+    bytes.as_u64().map_or(Keep::Fitting, Keep::Bytes)
 }
 
 /// What a caller says of a track's loudness, if it says anything.
@@ -1202,7 +1239,7 @@ pub unsafe extern "C" fn rustyamp_free(handle: *mut Handle) {
     // SAFETY: as the caller promises.
     let mut handle = unsafe { Box::from_raw(handle) };
     link::not_playing(handle.place_token);
-    handle.ears.0.store(0, Ordering::Release);
+    handle.ears.listener.store(0, Ordering::Release);
     let events = handle.events.take();
     let studied = handle.studied.take();
     if let Ok(mut streams) = handle.study.streams.lock() {
@@ -1228,7 +1265,7 @@ pub unsafe extern "C" fn rustyamp_free(handle: *mut Handle) {
 pub unsafe extern "C" fn rustyamp_set_listener(handle: *mut Handle, listener: Option<Listener>) {
     // SAFETY: as the caller promises.
     if let Some(handle) = unsafe { handle.as_ref() } {
-        handle.ears.0.store(listener.map_or(0, |l| l as usize), Ordering::Release);
+        handle.ears.listener.store(listener.map_or(0, |l| l as usize), Ordering::Release);
     }
 }
 
@@ -1380,5 +1417,15 @@ mod android {
             Ok(())
         });
         i32::from(matches!(outcome.into_outcome(), jni::Outcome::Ok(())))
+    }
+
+    /// How much the system would have the application keep in caches.
+    #[no_mangle]
+    pub extern "system" fn Java_org_rustyamp_RustyAmp_cacheQuota<'caller>(
+        _env: EnvUnowned<'caller>,
+        _class: JClass<'caller>,
+        bytes: i64,
+    ) {
+        rustyamp::store::set_quota(bytes.max(0) as u64);
     }
 }

@@ -11,7 +11,7 @@ part of 'music_providers.dart';
 // RiverpodGenerator
 // **************************************************************************
 
-String _$globalSearchHash() => r'629baea3ff8943df78747a6e6804455125ae7136';
+String _$globalSearchHash() => r'c4c2900a66ad5c960bf7b6c0da217035fb92c4ba';
 
 /// Copied from Dart SDK
 class _SystemHash {

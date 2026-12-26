@@ -32,7 +32,9 @@ class RustyAmpJustAudio extends JustAudioPlatform {
   /// engine asks nothing of the server and gives up on nothing; fetches
   /// go on by themselves once this says there is one again.
   static void setNetwork({String? id, required bool online, bool metered = false}) {
-    _network = {"id": id, "online": online, "metered": metered};
+    final network = {"id": id, "online": online, "metered": metered};
+    if (mapEquals(network, _network)) return;
+    _network = network;
     final platform = JustAudioPlatform.instance;
     if (platform is RustyAmpJustAudio) {
       for (final player in platform._players.values) {
@@ -54,6 +56,7 @@ class RustyAmpJustAudio extends JustAudioPlatform {
     if (platform is RustyAmpJustAudio) {
       for (final player in platform._players.values) {
         player._engine.command({"op": "power", ..._power});
+        player._keepPace();
       }
     }
   }
@@ -88,9 +91,10 @@ class RustyAmpJustAudio extends JustAudioPlatform {
     final platform = JustAudioPlatform.instance;
     if (platform is RustyAmpJustAudio) {
       for (final player in platform._players.values) {
-        if (player._serverSent == null) continue;
-        player._sendServer();
-        if (tracks) {
+        if (player._sent.isEmpty) continue;
+        final elsewhere = player._sendServer();
+        if (elsewhere) player._upcoming = [];
+        if (tracks || elsewhere) {
           player._syncUpcoming();
           player._syncLevels();
         }
@@ -180,7 +184,7 @@ class RustyAmpJustAudio extends JustAudioPlatform {
     }
     final RustyAmp engine;
     try {
-      engine = RustyAmp.start(_config);
+      engine = RustyAmp.start({..._config, "events": RustyAmpPlayer._heard});
     } on RustyAmpException catch (e) {
       throw PlatformException(code: "error", message: e.message);
     }
@@ -227,6 +231,9 @@ class _Entry {
     );
   }();
 }
+
+/// See [RustyAmpPlayer._inOrder].
+typedef _InOrder = ({List<_Entry> entries, Map<_Entry, int> places});
 
 class RustyAmpPlayer extends AudioPlayerPlatform {
   RustyAmpPlayer(super.id, this._engine, this._server) {
@@ -275,7 +282,22 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
   DateTime _jumpedAt = DateTime.fromMillisecondsSinceEpoch(0);
   Duration _lastPosition = Duration.zero;
 
-  String? _serverSent;
+  /// The events that mean something here. The engine keeps the others to itself, so as not to wake the app.
+  static const _heard = [
+    "now_playing",
+    "started",
+    "buffering",
+    "queue_ended",
+    "error",
+    "quality",
+    "output_lost",
+    "output_restored",
+    "output_moved",
+  ];
+
+  /// What the engine was last told of each kind of setting.
+  final Map<String, String> _sent = {};
+  bool _fromJellyfin = false;
   int? _errorCode;
   String? _errorMessage;
   bool _released = false;
@@ -327,10 +349,15 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
 
   /// What the engine is told of [entry], with what is known of its
   /// loudness.
-  Map<String, dynamic> _describe(_Entry entry) {
+  List<Map<String, dynamic>> _describe(Iterable<_Entry> entries) {
+    final order = _inOrder;
+    return [for (final entry in entries) _describeOne(entry, order)];
+  }
+
+  Map<String, dynamic> _describeOne(_Entry entry, _InOrder order) {
     final described = _describeSource(entry);
     final tag = entry.source is UriAudioSourceMessage ? (entry.source as UriAudioSourceMessage).tag : null;
-    final level = _levelOf(entry);
+    final level = _levelOf(entry, order);
     if (level != null) described["level"] = level;
     _levels[described["id"] as int] = jsonEncode(level);
     // The rate the track is stored at, for an output that follows it.
@@ -348,14 +375,19 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
     return source is UriAudioSourceMessage ? source.tag : null;
   }
 
+  /// The queue in the order it plays, and where each entry stands in that: made once for all that is asked of it.
+  _InOrder get _inOrder {
+    final entries = [for (final index in _order) _playlist[index]];
+    return (entries: entries, places: {for (final (place, entry) in entries.indexed) entry: place});
+  }
+
   /// The loudness of [entry] where it stands in the queue.
-  Map<String, double>? _levelOf(_Entry entry) {
+  Map<String, double>? _levelOf(_Entry entry, _InOrder order) {
     final tag = _tagOf(entry);
     if (tag == null) return null;
-    final order = _order;
-    final place = order.indexOf(_playlist.indexOf(entry));
-    final before = place > 0 ? _playlist[order[place - 1]] : null;
-    final after = place >= 0 && place + 1 < order.length ? _playlist[order[place + 1]] : null;
+    final place = order.places[entry];
+    final before = place == null || place == 0 ? null : order.entries[place - 1];
+    final after = place == null ? null : order.entries.elementAtOrNull(place + 1);
     final level = RustyAmpJustAudio.levelOf?.call(tag, _tagOf(before), _tagOf(after));
     return level == null || level.values.any((gain) => !gain.isFinite) ? null : level;
   }
@@ -365,9 +397,11 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
   void _syncLevels() {
     if (_released) return;
     _levels.removeWhere((id, _) => !_handedOver.containsKey(id));
+    final order = _inOrder;
+    final live = {_current, ..._upcoming};
     for (final MapEntry(key: id, value: entry) in _handedOver.entries) {
-      if (id < _firstLiveId || (entry != _current && !_upcoming.contains(entry))) continue;
-      final level = _levelOf(entry);
+      if (id < _firstLiveId || !live.contains(entry)) continue;
+      final level = _levelOf(entry, order);
       final text = jsonEncode(level);
       if (_levels[id] == text) continue;
       _levels[id] = text;
@@ -406,7 +440,7 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
       return {"id": id, "path": uri.toFilePath()};
     }
     final tag = source.tag;
-    if (tag is FinampQueueItem && _serverSent != null && _serverSent!.contains('"jellyfin"')) {
+    if (tag is FinampQueueItem && _fromJellyfin) {
       final item = tag.item.extras?["itemJson"];
       if (item is Map && item["Id"] is String) {
         final sources = item["MediaSources"];
@@ -429,18 +463,34 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
 
   bool _saidOutput = false;
 
-  /// Tells the engine which server the tracks come from, if that changed.
-  void _sendServer() {
+  /// Tells the engine [settings], unless it has them already.
+  bool _tell(String op, Map<String, dynamic> settings, {String? of}) {
+    final text = jsonEncode(settings);
+    final kind = "$op${of ?? ""}";
+    if (_sent[kind] == text) return false;
+    _sent[kind] = text;
+    _engine.command({"op": op, ...settings});
+    return true;
+  }
+
+  /// Tells the engine which server the tracks come from, and every setting, as far as they changed. Returns whether
+  /// they come from elsewhere now: what it was handed before is of no use then.
+  bool _sendServer() {
     final server = _server();
-    final text = jsonEncode(server);
-    if (text == _serverSent) return;
-    _engine.command({"op": "configure", ...server});
-    _engine.command({"op": "ceiling", "bits": server["ceiling"]});
-    _engine.command({"op": "fades", "mode": server["fades"] ?? "off"});
+    _fromJellyfin = server["jellyfin"] is Map;
+    final elsewhere = _tell("configure", {"jellyfin": server["jellyfin"], "headers": server["headers"]});
+    if (elsewhere) {
+      // These are told to each server's connection.
+      _sent.removeWhere((kind, _) => kind.startsWith("ceiling") || kind.startsWith("budget"));
+    }
+    _tell("ceiling", {"bits": server["ceiling"]});
+    _tell("fades", {"mode": server["fades"] ?? "off"});
     for (final budget in (server["budgets"] as List? ?? const [])) {
-      _engine.command({"op": "budget", ...(budget as Map).cast<String, dynamic>()});
+      final settings = (budget as Map).cast<String, dynamic>();
+      _tell("budget", settings, of: "${settings["id"]}");
     }
     for (final op in const [
+      "cache",
       "leveling",
       "equalizer",
       "headroom",
@@ -451,18 +501,18 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
       "sparkle",
     ]) {
       final settings = server[op];
-      if (settings is Map) _engine.command({"op": op, ...settings.cast<String, dynamic>()});
+      if (settings is Map) _tell(op, settings.cast<String, dynamic>());
     }
     final output = server["output"];
     if (output is Map) {
       try {
-        _engine.command({"op": "output", ...output.cast<String, dynamic>()});
+        _tell("output", output.cast<String, dynamic>());
       } on RustyAmpException catch (e) {
         // An engine that plays to nowhere, as in tests, has no output to choose.
         _logger.fine("RustyAmp has no output to choose: ${e.message}");
       }
     }
-    _serverSent = text;
+    return elsewhere;
   }
 
   /// Whether the whole queue is albums played in order, which stay
@@ -519,7 +569,7 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
     }
     _engine.command({
       "op": "set_queue",
-      "items": [_describe(entry), ..._upcoming.map(_describe)],
+      "items": _describe([entry, ..._upcoming]),
       "index": 0,
       "position_ms": position.inMilliseconds,
     });
@@ -531,8 +581,8 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
 
   /// Brings what the engine has lined up into step with the queue, after
   /// the queue, its order or a mode has changed.
-  void _syncUpcoming() {
-    _sendAlbums();
+  void _syncUpcoming({bool queueChanged = true}) {
+    if (queueChanged) _sendAlbums();
     if (_current != null && _place == null) {
       // What was playing is no longer in the queue.
       return;
@@ -546,7 +596,7 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
     }
     _sendServer();
     _upcoming = after;
-    _engine.command({"op": "set_upcoming", "items": after.map(_describe).toList()});
+    _engine.command({"op": "set_upcoming", "items": _describe(after)});
     _syncLevels();
   }
 
@@ -578,7 +628,7 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
         _upcoming = at < 0 ? [] : _upcoming.sublist(at + 1);
         _jumpedTo = null;
         if (_state != ProcessingStateMessage.buffering) _state = ProcessingStateMessage.ready;
-        _syncUpcoming();
+        _syncUpcoming(queueChanged: false);
         _emit();
       case "started":
         _jumpedTo = null;
@@ -640,6 +690,30 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
     return tag is FinampQueueItem ? tag.item.duration : null;
   }
 
+  // What was last said of the position, from which listeners count on by themselves.
+  Duration _emitted = Duration.zero;
+  DateTime _emittedAt = DateTime.now();
+  double _speed = 1;
+  Timer? _pace;
+
+  /// With pauses cut short, spoken tracks get ahead of what listeners count to. While one plays that is looked at now
+  /// and then, less often when nobody is looking, and the position said anew when it is a second off.
+  void _keepPace() {
+    _pace?.cancel();
+    _pace = null;
+    final tag = _tagOf(_current);
+    final speech = _sent["speech"]?.contains('"smart_speed":true') ?? false;
+    if (_released || !_playing || !speech || tag == null || !(RustyAmpJustAudio.isSpeech?.call(tag) ?? false)) return;
+    _pace = Timer(Duration(seconds: RustyAmpJustAudio._power["in_sight"] == true ? 1 : 15), () {
+      final counted = _emitted + DateTime.now().difference(_emittedAt) * _speed;
+      if (_state == ProcessingStateMessage.ready && (_position - counted).abs() > const Duration(seconds: 1)) {
+        _emit();
+      } else {
+        _keepPace();
+      }
+    });
+  }
+
   void _emit() {
     if (_released) return;
     final current = _current;
@@ -647,6 +721,9 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
     final duration = _duration;
     var position = _state == ProcessingStateMessage.completed && duration != null ? duration : _position;
     if (duration != null && position > duration) position = duration;
+    _emitted = position;
+    _emittedAt = DateTime.now();
+    _keepPace();
     _eventController.add(
       PlaybackEventMessage(
         processingState: _state,
@@ -741,6 +818,7 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
     // The engine keeps the pitch, and goes from half to twice the speed.
     final speed = request.speed.clamp(0.5, 2.0);
     _engine.command({"op": "speed", "speed": speed});
+    _speed = speed;
     _dataController.add(PlayerDataMessage(speed: speed));
     // The position runs at another pace from here: said anew.
     _emit();
@@ -868,6 +946,7 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
   void release() {
     if (_released) return;
     _released = true;
+    _pace?.cancel();
     _engine.dispose();
     _eventController.close();
     _dataController.close();

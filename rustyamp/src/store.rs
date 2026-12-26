@@ -19,6 +19,12 @@
 //! the engine does its work again; [`Namespace::health`] says how often
 //! that happened.
 //!
+//! How much is kept can be left to the engine ([`Keep::Fitting`]): a share
+//! of the room there is, and less when the disk is nearly full. No system
+//! looks after such a folder for us. Android removes from it when space
+//! runs out, first from applications that keep more than the quota it gives
+//! them ([`set_quota`]), and asks them to keep it in order themselves.
+//!
 //! Several namespaces on the same folder, in one program or in several at
 //! once, are safe: an entry is either the whole of what one of them wrote
 //! or absent. Only files this module made are ever removed.
@@ -27,6 +33,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::SystemTime;
 
 const MAGIC: &[u8; 4] = b"RAC2";
@@ -39,6 +46,84 @@ const PART_EXT: &str = "part";
 const PART_MAGIC: &[u8; 4] = b"RAP1";
 /// One that is not taken up again within this long is removed.
 const PART_KEPT_FOR: u64 = 7 * 24 * 3600;
+
+/// Marks the folder as a cache, so that backups can leave it out:
+/// <https://bford.info/cachedir/>.
+const TAG_NAME: &str = "CACHEDIR.TAG";
+const TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by RustyAmp.\n# For information about cache directory tags, see https://bford.info/cachedir/\n";
+
+/// How much a namespace keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keep {
+    Everything,
+    /// At most this many bytes.
+    Bytes(u64),
+    /// What suits the disk: a tenth of the room there is, within reason.
+    Fitting,
+}
+
+/// The next few tracks have to fit, or they would be gone before their turn.
+const FITTING_LEAST: u64 = 256 << 20;
+const FITTING_MOST: u64 = 2 << 30;
+/// With less than this free the disk is nearly full.
+const TIGHT: u64 = 1 << 30;
+/// After how many bytes written [`Keep::Fitting`] is looked at again.
+const FITTING_STEP: u64 = 64 << 20;
+/// More than anything counts to: the first write of all sweeps.
+const NEVER_SWEPT: u64 = 1 << 62;
+
+/// What the system lets this application keep in caches. 0: not known.
+static QUOTA: AtomicU64 = AtomicU64::new(0);
+
+/// Says what the system lets the application keep in caches, where it has
+/// a say in that (Android's `StorageManager.getCacheQuotaBytes`).
+pub fn set_quota(bytes: u64) {
+    QUOTA.store(bytes, Ordering::Relaxed);
+}
+
+/// [`Keep::Fitting`] in bytes, for a namespace that holds `held` on a disk
+/// with `free` bytes left.
+fn fitting(held: u64, free: Option<u64>, quota: u64) -> u64 {
+    let Some(free) = free else { return FITTING_LEAST };
+    if free < TIGHT {
+        return quota.clamp(FITTING_LEAST, FITTING_MOST);
+    }
+    (free.saturating_add(held) / 10).clamp(FITTING_LEAST, FITTING_MOST)
+}
+
+/// How much more can be written to the disk `path` is on.
+fn free_space(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        // SAFETY: all zeros is a valid `statvfs`, and `path` ends in a zero.
+        let mut found: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(path.as_ptr(), &mut found) } != 0 {
+            return None;
+        }
+        #[allow(clippy::unnecessary_cast)] // Their widths differ by system.
+        Some((found.f_bavail as u64).saturating_mul(found.f_frsize as u64))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetDiskFreeSpaceExW(dir: *const u16, free: *mut u64, total: *mut u64, all_free: *mut u64) -> i32;
+        }
+        let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut free = 0;
+        // SAFETY: `path` ends in a zero, and null is allowed for the others.
+        let ok = unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
+        (ok != 0).then_some(free)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
+}
 
 /// Root of the cache.
 #[derive(Clone, Debug)]
@@ -66,8 +151,8 @@ impl Store {
         Namespace {
             dir: self.root.join(clean),
             version,
-            budget: budget_bytes,
-            written: AtomicU64::new(0),
+            keep: Mutex::new(budget_bytes.map_or(Keep::Everything, Keep::Bytes)),
+            written: AtomicU64::new(NEVER_SWEPT),
             damaged: AtomicU64::new(0),
             write_failures: AtomicU64::new(0),
         }
@@ -86,7 +171,7 @@ pub struct Usage {
 pub struct Namespace {
     dir: PathBuf,
     version: u32,
-    budget: Option<u64>,
+    keep: Mutex<Keep>,
     /// Bytes written since the last sweep, to decide when to sweep again.
     written: AtomicU64,
     damaged: AtomicU64,
@@ -284,8 +369,17 @@ impl Namespace {
         &self.dir
     }
 
-    pub fn budget(&self) -> Option<u64> {
-        self.budget
+    fn keeps(&self) -> Keep {
+        *self.keep.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Changes how much is kept, from the next write on.
+    pub fn set_keep(&self, keep: Keep) {
+        let mut now = self.keep.lock().unwrap_or_else(|p| p.into_inner());
+        if *now != keep {
+            *now = keep;
+            self.written.store(NEVER_SWEPT, Ordering::Relaxed);
+        }
     }
 
     fn path(&self, key: &str) -> PathBuf {
@@ -490,13 +584,28 @@ impl Namespace {
 
     /// Counts what was written and sweeps when it has been enough.
     fn wrote(&self, bytes: u64) {
-        if let Some(budget) = self.budget {
-            // Sweeping scans the directory, so do it only after a fair
-            // amount has been written, not on every put.
-            let since = self.written.fetch_add(bytes, Ordering::Relaxed) + bytes;
-            if since >= (budget / 16).max(1) {
-                self.sweep();
+        // Sweeping scans the directory, so do it only after a fair amount
+        // has been written, not on every put; and at the first, as a
+        // program that never runs for long would not get to it otherwise.
+        let enough = match self.keeps() {
+            Keep::Everything => NEVER_SWEPT,
+            Keep::Bytes(budget) => (budget / 16).max(1),
+            Keep::Fitting => FITTING_STEP,
+        };
+        let since = self.written.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        if since >= enough {
+            if since >= NEVER_SWEPT {
+                self.tag();
             }
+            self.sweep();
+        }
+    }
+
+    /// Marks the whole store as a cache.
+    fn tag(&self) {
+        let Some(root) = self.dir.parent() else { return };
+        if let Ok(mut file) = File::options().write(true).create_new(true).open(root.join(TAG_NAME)) {
+            let _ = file.write_all(TAG.as_bytes());
         }
     }
 
@@ -616,8 +725,13 @@ impl Namespace {
                 live.push((path, len, used));
             }
         }
-        if let Some(budget) = self.budget {
-            let mut total: u64 = live.iter().map(|e| e.1).sum();
+        let mut total: u64 = live.iter().map(|e| e.1).sum();
+        let budget = match self.keeps() {
+            Keep::Everything => None,
+            Keep::Bytes(bytes) => Some(bytes),
+            Keep::Fitting => Some(fitting(total, free_space(&self.dir), QUOTA.load(Ordering::Relaxed))),
+        };
+        if let Some(budget) = budget {
             // A clock that was set back leaves times in the future; those
             // would otherwise never be evicted.
             live.sort_by_key(|e| e.2.min(now));
@@ -660,6 +774,39 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rustyamp-store-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         Store::new(dir)
+    }
+
+    #[test]
+    fn what_is_kept_goes_by_the_disk() {
+        const G: u64 = 1 << 30;
+        assert_eq!(fitting(0, Some(100 * G), 0), 2 * G);
+        // What is held counts as room, or it would shrink as it fills.
+        assert_eq!(fitting(G, Some(9 * G), 0), G);
+        assert_eq!(fitting(0, Some(2 * G), 0), FITTING_LEAST);
+        // Nearly full: what the system would have us keep, if that is enough.
+        assert_eq!(fitting(2 * G, Some(G / 2), 512 << 20), 512 << 20);
+        assert_eq!(fitting(2 * G, Some(G / 2), 64 << 20), FITTING_LEAST);
+        assert_eq!(fitting(2 * G, Some(G / 2), 0), FITTING_LEAST);
+        assert_eq!(fitting(0, Some(100 * G), 64 << 20), 2 * G);
+        assert!(free_space(&std::env::temp_dir()).is_some_and(|free| free > 0));
+    }
+
+    #[test]
+    fn the_first_write_of_a_run_puts_things_in_order() {
+        let store = temp("first");
+        store.namespace("audio", 1, None).put("old", &[0; 4000]);
+        assert!(fs::read_to_string(store.root().join(TAG_NAME)).unwrap().starts_with("Signature: 8a477f597d28d172789f06886806bc55"));
+        std::thread::sleep(Duration::from_millis(20));
+        // Far less than a sixteenth of the budget.
+        let ns = store.namespace("audio", 1, Some(4050));
+        assert!(ns.put("new", &[0; 100]));
+        assert!(!ns.contains("old") && ns.contains("new"));
+        // And again when less is to be kept.
+        ns.set_keep(Keep::Bytes(250));
+        std::thread::sleep(Duration::from_millis(20));
+        ns.put("newest", &[0; 100]);
+        assert!(ns.contains("newest") && !ns.contains("new"));
+        let _ = fs::remove_dir_all(store.root());
     }
 
     #[test]

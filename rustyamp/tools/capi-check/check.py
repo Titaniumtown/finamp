@@ -90,6 +90,14 @@ def position(handle):
 
 say(lib.rustyamp_new(b"{not json") is None and lib.rustyamp_last_error(), "a bad configuration is refused, with a reason")
 
+if session:
+    # Without it every fetch below would be waited out in full.
+    import urllib.request
+    try:
+        urllib.request.urlopen(session["server"] + "/System/Info/Public", timeout=5).close()
+    except OSError as e:
+        sys.exit(f"the Jellyfin server of the session does not answer: {e}")
+
 cache = tempfile.mkdtemp(prefix="rustyamp-capi-")
 # The temporary directory is often memory: what is left there adds up.
 import atexit, shutil
@@ -328,6 +336,23 @@ if session:
     say(named.get("wifi:check", 0) > 100_000, f"counted to the network's name: {named}")
 
 if session:
+    # Settings said again change nothing, and tracks handed over before the
+    # server was another one still hear of the network.
+    same = {"jellyfin": {"server": session["server"], "token": session["token"]}}
+    anew = item(24, tracks[4])
+    anew["jellyfin"]["revision"] = "another"  # not the one that is kept
+    command(handle, op="configure", **same)
+    command(handle, op="ceiling", bits=64000)
+    command(handle, op="configure", **same)
+    command(handle, op="network", id="wifi:check", online=False)
+    wait.seen = len(events)
+    command(handle, op="set_queue", items=[anew], index=0, position_ms=0)
+    command(handle, op="configure", jellyfin={**same["jellyfin"], "device": "another"})
+    command(handle, op="network", id="wifi:check", online=True)
+    quality = wait(lambda e: e["event"] == "quality" and e["id"] == 24, 10.0)
+    say(quality and quality["name"] != "original", f"the same settings said again leave all as it was, and a track of the last server goes on: {quality}")
+
+if session:
     # The track that plays next is analysed from its two ends while it
     # is still coming in, over a link that takes a quarter of a minute
     # for the whole of it.
@@ -454,6 +479,19 @@ lib.rustyamp_link_free(link)
 say(True, "the line is closed")
 
 started = time.time()
+# Told of nothing but what was asked for.
+heard = []
+@LISTENER
+def few(text):
+    heard.append(json.loads(ctypes.string_at(text))["event"])
+    lib.rustyamp_free_string(text)
+other = lib.rustyamp_new(json.dumps({"output": "null", "cache_dir": cache, "events": ["now_playing"]}).encode())
+lib.rustyamp_set_listener(other, few)
+command(other, op="set_queue", items=[{"id": 1, "path": files[0]}, {"id": 2, "path": files[1]}], index=0, position_ms=0)
+time.sleep(1.5)
+lib.rustyamp_free(other)
+say(set(heard) == {"now_playing"}, f"told only of the events it asked for: {heard}")
+
 lib.rustyamp_free(handle)
 say(time.time() - started < 2.0, f"the engine stops in {1000 * (time.time() - started):.0f} ms")
 before = len(events)

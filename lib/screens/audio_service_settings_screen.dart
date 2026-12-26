@@ -58,6 +58,7 @@ class _AudioServiceSettingsScreenState extends State<AudioServiceSettingsScreen>
                         RustyAmpRateMatchingListTile(),
                         RustyAmpOutputPeriodListTile(),
                         RustyAmpMobileDataBudgetListTile(),
+                        RustyAmpCacheListTile(),
                         RustyAmpDataUseListTile(),
                       ],
                     )
@@ -519,6 +520,36 @@ class RustyAmpSparkleTile extends ConsumerWidget {
               trailing: Text(amount(index) == 0 ? l10n.equalizerStateOff : "${amount(index)}"),
             ),
       ],
+    );
+  }
+}
+
+class RustyAmpCacheListTile extends ConsumerWidget {
+  const RustyAmpCacheListTile({super.key});
+
+  /// How much is kept, in megabytes; 0 for what suits the device.
+  static const choices = [0, 500, 1000, 2000, 5000, 10000, 20000, 50000];
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final l10n = AppLocalizations.of(context)!;
+    final megabytes = ref.watch(finampSettingsProvider.rustyAmpCacheMegabytes);
+    return ListTile(
+      title: Text(l10n.rustyAmpCacheTitle),
+      subtitle: Text(l10n.rustyAmpCacheSubtitle),
+      trailing: DropdownButton<int>(
+        value: choices.contains(megabytes) ? megabytes : 0,
+        onChanged: (value) => FinampSetters.setRustyAmpCacheMegabytes(value ?? 0),
+        items: [
+          for (final choice in choices)
+            DropdownMenuItem(
+              value: choice,
+              child: Text(
+                choice == 0 ? l10n.rustyAmpCacheAutomatic : (choice < 1000 ? "$choice MB" : "${choice ~/ 1000} GB"),
+              ),
+            ),
+        ],
+      ),
     );
   }
 }

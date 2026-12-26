@@ -11,7 +11,7 @@ part of 'item_by_id_provider.dart';
 // RiverpodGenerator
 // **************************************************************************
 
-String _$itemByIdHash() => r'95079a488f7c131f183de0d61ec6d3c463d88969';
+String _$itemByIdHash() => r'9ab2b4efc941699c68ca194705180e3ac8e7f80e';
 
 /// Copied from Dart SDK
 class _SystemHash {

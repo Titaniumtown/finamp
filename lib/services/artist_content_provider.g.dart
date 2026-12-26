@@ -12,7 +12,7 @@ part of 'artist_content_provider.dart';
 // **************************************************************************
 
 String _$getArtistTracksSectionHash() =>
-    r'9f7a1f1a8b59398c3d0ca2eaff116b2bf0e0e453';
+    r'e7cda5c0d7c5f8c0a490c653d4dc699a7886f982';
 
 /// Copied from Dart SDK
 class _SystemHash {
@@ -430,7 +430,7 @@ class _GetArtistTrackCountProviderElement
       (origin as GetArtistTrackCountProvider).genreFilter;
 }
 
-String _$getArtistAlbumsHash() => r'9604fbf0b816367ec52ebadceaf2d1ed242dd1b7';
+String _$getArtistAlbumsHash() => r'8981aaa47d48a11409a6749594c15d47f84188c7';
 
 /// See also [getArtistAlbums].
 @ProviderFor(getArtistAlbums)
@@ -629,7 +629,7 @@ class _GetArtistAlbumsProviderElement
 }
 
 String _$getPerformingArtistAlbumsHash() =>
-    r'9dab03f6b5346bfb2e88c4333c5b07f633010b74';
+    r'de1216aaee6a4e6f54735946e3fbb05d88047ee1';
 
 /// See also [getPerformingArtistAlbums].
 @ProviderFor(getPerformingArtistAlbums)
@@ -833,7 +833,7 @@ class _GetPerformingArtistAlbumsProviderElement
 }
 
 String _$getPerformingArtistTracksHash() =>
-    r'36ea5cce538739f595ba04777bccca6e78778aa2';
+    r'31888ba15597a2d320ae0c609e4c726295a0d40d';
 
 /// See also [getPerformingArtistTracks].
 @ProviderFor(getPerformingArtistTracks)
@@ -1020,7 +1020,7 @@ class _GetPerformingArtistTracksProviderElement
       (origin as GetPerformingArtistTracksProvider).onlyFavorites;
 }
 
-String _$getArtistTracksHash() => r'be6bc9a56a6900f1a5b60eea9d1e745dfb0d89d9';
+String _$getArtistTracksHash() => r'3a6d57509519e8d913d4970138d78307989e9091';
 
 /// See also [getArtistTracks].
 @ProviderFor(getArtistTracks)

@@ -12,9 +12,9 @@ import 'package:finamp/l10n/app_localizations.dart';
 import 'package:finamp/models/finamp_models.dart';
 import 'package:finamp/models/jellyfin_models.dart' as jellyfin_models;
 import 'package:finamp/services/current_track_metadata_provider.dart';
+import 'package:finamp/services/item_by_id_provider.dart';
 import 'package:finamp/services/favorite_provider.dart';
 import 'package:finamp/services/finamp_user_helper.dart';
-import 'package:finamp/services/network_manager.dart';
 import 'package:finamp/services/playback_history_service.dart';
 import 'package:finamp/services/queue_service.dart';
 import 'package:finamp/services/radio_service_helper.dart' as radio_service_helper;
@@ -313,7 +313,7 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
         config: {
           ...ServerLine.shared,
           // "null" plays to nowhere: see tool/battery.
-          "output": ?Platform.environment["RUSTYAMP_OUTPUT"],
+          if (Platform.environment["RUSTYAMP_OUTPUT"] case final output?) "output": output,
         },
         server: () {
           final userHelper = GetIt.instance<FinampUserHelper>();
@@ -344,6 +344,8 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
             // Room for loud tracks when nothing levels them; leveling makes its own.
             "headroom": {"db": settings.volumeNormalizationActive ? 0.0 : settings.rustyAmpHeadroom},
             "limiter": {"on": settings.rustyAmpLimiter},
+            // How much of what was streamed is kept: what suits the device, unless there is a limit.
+            "cache": {"bytes": settings.rustyAmpCacheMegabytes > 0 ? settings.rustyAmpCacheMegabytes * 1000000 : null},
             "sparkle": {
               "on": settings.rustyAmpSparkle,
               for (final (index, part) in const ["shimmer", "room", "stage", "depth", "energy"].indexed)
@@ -396,17 +398,6 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
       RustyAmpOutputProfiles.start();
       RustyAmpJustAudio.levelOf = _rustyAmpLevelOf;
       RustyAmpJustAudio.isSpeech = (tag) => tag is FinampQueueItem && _isSpeech(tag.baseItem);
-      if (GetIt.instance.isRegistered<ProviderContainer>()) {
-        GetIt.instance<ProviderContainer>().listen(networkConnectivityProvider, (_, connectivity) {
-          final state = connectivity.value;
-          if (state == null) return;
-          RustyAmpJustAudio.setNetwork(
-            id: state == FinampConnectivityState.cellular ? "cellular" : "local",
-            online: state != FinampConnectivityState.none,
-            metered: state == FinampConnectivityState.cellular,
-          );
-        }, fireImmediately: true);
-      }
     }
 
     final rustyAmpAvailable = RustyAmpJustAudio.isAvailable;
@@ -1328,8 +1319,9 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
         (genre) => MetadataProvider.speedControlGenres.any(genre.toLowerCase().contains),
       );
 
-  /// Tracks whose album's gain the server has been asked for, for the RustyAmp engine.
-  static final Set<jellyfin_models.BaseItemId> _albumGainsAskedFor = {};
+  /// The gain of each album the server has been asked about, for the RustyAmp engine. Null until the answer comes, or
+  /// when there is none.
+  static final Map<jellyfin_models.BaseItemId, double?> _albumGains = {};
 
   /// The loudness of a track for the RustyAmp engine, by the normalization mode. Tracks are handed to the engine
   /// before they play, so whether a track is among its album is judged by its own neighbours in the queue, not by
@@ -1343,7 +1335,7 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
     final inAlbum = shares(before) || shares(after);
     final double? gain;
     try {
-      gain = getGainForCurrentPlayback(tag.item, baseItem, inAlbum: inAlbum);
+      gain = getGainForCurrentPlayback(tag.item, baseItem, inAlbum: inAlbum, albumGain: () => _albumGains[album]);
     } catch (e) {
       return null;
     }
@@ -1356,12 +1348,15 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
     if (settings.volumeNormalizationActive &&
         byAlbum &&
         baseItem.albumNormalizationGain == null &&
-        _albumGainsAskedFor.add(baseItem.id)) {
+        album != null &&
+        !_albumGains.containsKey(album)) {
+      _albumGains[album] = null;
       // Servers before Jellyfin 12 give the album's gain only when asked for the album: take it up when it comes.
       unawaited(
-        GetIt.instance<ProviderContainer>()
-            .read(metadataProvider(baseItem).future)
-            .then((_) => RustyAmpJustAudio.syncLevels(), onError: (Object _) {}),
+        GetIt.instance<ProviderContainer>().read(itemByIdProvider(album).future).then((found) {
+          _albumGains[album] = found?.normalizationGain;
+          if (_albumGains[album] != null) RustyAmpJustAudio.syncLevels();
+        }, onError: (Object _) => _albumGains.remove(album)),
       );
     }
     return gain == null ? null : {"track_gain_db": gain};
@@ -1371,8 +1366,8 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
     if (RustyAmpJustAudio.isActive) {
       // The RustyAmp engine turns each track by its gain itself, so that two tracks that overlap each keep their
       // own. Turning the volume as well would level twice.
+      // It looks after the gains itself as tracks and queue change.
       _volume.setReplayGainVolume(1.0);
-      RustyAmpJustAudio.syncLevels();
       return;
     }
     if (FinampSettingsHelper.finampSettings.volumeNormalizationActive && currentTrack != null) {
@@ -1811,7 +1806,13 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
 
 /// The normalization gain of a track by the mode that is set. [inAlbum] says whether it is played among tracks of its
 /// album; left out, that is judged by the queue around the track playing now.
-double? getGainForCurrentPlayback(MediaItem currentTrack, jellyfin_models.BaseItemDto? item, {bool? inAlbum}) {
+/// [albumGain] gives the album's gain when the track does not say it; without it, the track's metadata is asked for it.
+double? getGainForCurrentPlayback(
+  MediaItem currentTrack,
+  jellyfin_models.BaseItemDto? item, {
+  bool? inAlbum,
+  double? Function()? albumGain,
+}) {
   final baseItem =
       item ?? jellyfin_models.BaseItemDto.fromJson(currentTrack.extras?["itemJson"] as Map<String, dynamic>);
 
@@ -1828,7 +1829,9 @@ double? getGainForCurrentPlayback(MediaItem currentTrack, jellyfin_models.BaseIt
       // metadataProvider is still used for Jellyfin <12.0
       final albumNormalizationGain =
           baseItem.albumNormalizationGain ??
-          providerContainer.read(metadataProvider(baseItem)).valueOrNull?.albumNormalizationGain;
+          (albumGain != null
+              ? albumGain()
+              : providerContainer.read(metadataProvider(baseItem)).valueOrNull?.albumNormalizationGain);
 
       effectiveGainChange =
           albumNormalizationGain ??

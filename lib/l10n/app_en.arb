@@ -3459,6 +3459,18 @@
     "@rustyAmpMobileDataBudgetSubtitle": {
         "description": "Subtitle for the setting that limits how much the RustyAmp audio engine fetches over mobile data in a month."
     },
+    "rustyAmpCacheTitle": "Streamed Music to Keep",
+    "@rustyAmpCacheTitle": {
+        "description": "Title for the setting that limits how much of the streamed music the RustyAmp audio engine keeps on the device."
+    },
+    "rustyAmpCacheSubtitle": "Tracks that were streamed stay on this device, so that they need not be fetched again. Those played longest ago make room for new ones. Automatic goes by the free space, up to 2 GB. Downloads are not affected.",
+    "@rustyAmpCacheSubtitle": {
+        "description": "Subtitle for the setting that limits how much of the streamed music the RustyAmp audio engine keeps on the device."
+    },
+    "rustyAmpCacheAutomatic": "Automatic",
+    "@rustyAmpCacheAutomatic": {
+        "description": "Choice for how much streamed music is kept on the device: the audio engine decides by the free space."
+    },
     "rustyAmpDataUseTitle": "Data Fetched",
     "@rustyAmpDataUseTitle": {
         "description": "Title for the list tile that shows how much the RustyAmp audio engine has fetched over each kind of connection."

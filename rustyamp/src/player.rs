@@ -546,8 +546,6 @@ impl Player {
         self.send(Command::SetAnalysis(id, analysis));
     }
 
-    /// Changes volume leveling. It applies from the next track that is
-    /// opened; the one playing keeps the gain it started with.
     /// Replaces everything in the queue after the track that is playing:
     /// for an application that keeps the queue itself (its order,
     /// shuffling, repeating) and tells the engine only what comes next.
@@ -1578,7 +1576,11 @@ impl Engine {
                 self.limiter.set_limiting(on);
             }
             Command::SetFades(fades) => {
-                self.options.fades = FadeSettings { leveling: self.options.leveling.mode != LevelMode::Off, ..fades };
+                let fades = FadeSettings { leveling: self.options.leveling.mode != LevelMode::Off, ..fades };
+                if fades == self.options.fades {
+                    return true;
+                }
+                self.options.fades = fades;
                 // Plan the coming join again, unless it is already audible.
                 if self.next.is_some() && self.mixer.clear_next() {
                     self.next = None;

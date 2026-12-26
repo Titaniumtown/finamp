@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:finamp/services/rustyamp/rustyamp_just_audio.dart';
 import 'package:finamp/services/rustyamp/rustyamp_link.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:finamp/components/global_snackbar.dart';
@@ -47,6 +48,8 @@ Future<void> startNetworkAutomation() async {
 
     _networkAutomationLogger.info('Setting active server to ${isLocal ? 'local' : 'public'}');
     user.update(newIsLocal: isLocal);
+    // What comes next is fetched from there.
+    RustyAmpJustAudio.refresh(tracks: false);
     _schedulePlayOnReconnect();
   }, fireImmediately: true);
 
@@ -63,7 +66,8 @@ Future<void> startNetworkAutomation() async {
     }
   }, fireImmediately: true);
 
-  container.listen(finampSettingsProvider.isOffline, (_, _) => _tellLine());
+  _tellEngine();
+  container.listen(finampSettingsProvider.isOffline, (_, _) => _tellRustyAmp());
 
   container.listen(networkConnectivityProvider, (previous, value) {
     final state = value.value;
@@ -184,14 +188,30 @@ bool? setLocalUrl(Ref ref) {
 
 bool _toldOnline = true;
 
-/// Tells RustyAmp's line what the device is connected through. In offline mode it is to leave the server alone.
-void _tellLine() => RustyAmpLink.main?.networkChanged(
-  online: !_latestConnectivity.contains(ConnectivityResult.none) && !FinampSettingsHelper.finampSettings.isOffline,
-  metered:
+/// What RustyAmp keeps its figures of a network under.
+String _networkId = "local";
+
+/// Tells the RustyAmp engine what the device is connected through.
+void _tellEngine() {
+  final online = !_latestConnectivity.contains(ConnectivityResult.none);
+  final mobile =
       _latestConnectivity.isNotEmpty &&
       !_latestConnectivity.contains(ConnectivityResult.wifi) &&
-      !_latestConnectivity.contains(ConnectivityResult.ethernet),
-);
+      !_latestConnectivity.contains(ConnectivityResult.ethernet);
+  // Without a connection it is still about the last one.
+  if (online) _networkId = mobile ? "cellular" : "local";
+  RustyAmpJustAudio.setNetwork(id: _networkId, online: online, metered: _networkId == "cellular");
+}
+
+/// Tells RustyAmp, both what plays and the line to the server, that the connection is another one or gone. In offline
+/// mode the line is to leave the server alone.
+void _tellRustyAmp() {
+  _tellEngine();
+  RustyAmpLink.main?.networkChanged(
+    online: !_latestConnectivity.contains(ConnectivityResult.none) && !FinampSettingsHelper.finampSettings.isOffline,
+    metered: _networkId == "cellular",
+  );
+}
 
 Future<void> _onConnectivityChange(List<ConnectivityResult> connections) async {
   _networkAutomationLogger.info('Network change: ${connections.join(', ')}');
@@ -199,7 +219,7 @@ Future<void> _onConnectivityChange(List<ConnectivityResult> connections) async {
 
   final online = !connections.contains(ConnectivityResult.none);
   if (online != _toldOnline || online) {
-    _tellLine();
+    _tellRustyAmp();
     _toldOnline = online;
   }
 

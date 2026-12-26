@@ -339,6 +339,7 @@ class DefaultSettings {
   static const useRustyAmp = false;
   static const rustyAmpSweetFades = true;
   static const rustyAmpMobileDataBudgetMegabytes = 0;
+  static const rustyAmpCacheMegabytes = 0;
   static const rustyAmpEqualizerEnabled = false;
   static const rustyAmpEqualizerGains = <double>[0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
   static const rustyAmpEqualizerPreamp = 0.0;
@@ -518,6 +519,7 @@ class FinampSettings {
     this.useRustyAmp = DefaultSettings.useRustyAmp,
     this.rustyAmpSweetFades = DefaultSettings.rustyAmpSweetFades,
     this.rustyAmpMobileDataBudgetMegabytes = DefaultSettings.rustyAmpMobileDataBudgetMegabytes,
+    this.rustyAmpCacheMegabytes = DefaultSettings.rustyAmpCacheMegabytes,
     this.rustyAmpEqualizerEnabled = DefaultSettings.rustyAmpEqualizerEnabled,
     this.rustyAmpEqualizerGains = DefaultSettings.rustyAmpEqualizerGains,
     this.rustyAmpEqualizerPreamp = DefaultSettings.rustyAmpEqualizerPreamp,
@@ -1152,6 +1154,11 @@ class FinampSettings {
   /// How much of each part of the enhancer: shimmer, room, stage, depth and energy, each 0 to 127.
   @HiveField(187, defaultValue: DefaultSettings.rustyAmpSparkleAmounts)
   List<int> rustyAmpSparkleAmounts;
+
+  /// How much of what it streamed the RustyAmp engine keeps on the device, in megabytes. What was played longest ago
+  /// goes first. 0 for what suits the device: a tenth of the room there is, up to 2 GB.
+  @HiveField(188, defaultValue: DefaultSettings.rustyAmpCacheMegabytes)
+  int rustyAmpCacheMegabytes;
 
   static Future<FinampSettings> create() async {
     final downloadLocation = await DownloadLocation.create(
@@ -2569,9 +2576,16 @@ class FinampQueueItem {
   @HiveField(3)
   QueueItemQueueType type;
 
+  /// Kept once it has been made out of [item], since it is asked for over and over.
   BaseItemDto get baseItem {
-    return BaseItemDto.fromJson(item.extras!["itemJson"] as Map<String, dynamic>);
+    final kept = _baseItem;
+    if (kept != null && identical(kept.$1, item)) return kept.$2;
+    final made = BaseItemDto.fromJson(item.extras!["itemJson"] as Map<String, dynamic>);
+    _baseItem = (item, made);
+    return made;
   }
+
+  (MediaItem, BaseItemDto)? _baseItem;
 
   BaseItemId get baseItemId => item.extras!["itemJson"]["Id"] as BaseItemId;
 }

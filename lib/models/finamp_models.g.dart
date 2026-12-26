@@ -475,6 +475,9 @@ class FinampSettingsAdapter extends TypeAdapter<FinampSettings> {
         rustyAmpMobileDataBudgetMegabytes: fields[169] == null
             ? 0
             : (fields[169] as num).toInt(),
+        rustyAmpCacheMegabytes: fields[188] == null
+            ? 0
+            : (fields[188] as num).toInt(),
         rustyAmpEqualizerEnabled: fields[170] == null
             ? false
             : fields[170] as bool,
@@ -541,7 +544,7 @@ class FinampSettingsAdapter extends TypeAdapter<FinampSettings> {
   @override
   void write(BinaryWriter writer, FinampSettings obj) {
     writer
-      ..writeByte(176)
+      ..writeByte(177)
       ..writeByte(0)
       ..write(obj.isOffline)
       ..writeByte(1)
@@ -893,7 +896,9 @@ class FinampSettingsAdapter extends TypeAdapter<FinampSettings> {
       ..writeByte(186)
       ..write(obj.rustyAmpSparkle)
       ..writeByte(187)
-      ..write(obj.rustyAmpSparkleAmounts);
+      ..write(obj.rustyAmpSparkleAmounts)
+      ..writeByte(188)
+      ..write(obj.rustyAmpCacheMegabytes);
   }
 
   @override

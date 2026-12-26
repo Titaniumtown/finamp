@@ -11,7 +11,7 @@ part of 'genre_screen_provider.dart';
 // RiverpodGenerator
 // **************************************************************************
 
-String _$genreCuratedItemsHash() => r'2e40db93d99555677c38e066509ddfeb5894c405';
+String _$genreCuratedItemsHash() => r'480129a6a7fbef48a348f580b95ba1fd69b03179';
 
 /// Copied from Dart SDK
 class _SystemHash {
