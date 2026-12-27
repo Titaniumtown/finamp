@@ -464,6 +464,39 @@ fn the_silence_it_goes_ahead_in_is_as_long_as_it_was() {
 }
 
 #[test]
+fn music_is_never_interrupted_to_go_ahead() {
+    /// Never silent for longer than a twentieth of a second.
+    struct Restless(u64);
+    impl PcmSource for Restless {
+        fn read(&mut self, out: &mut [f32]) -> usize {
+            for frame in out.chunks_exact_mut(CHANNELS) {
+                frame.fill(if self.0 % 24_000 >= 21_600 { 0.0 } else { 0.5 });
+                self.0 += 1;
+            }
+            out.len() / CHANNELS
+        }
+        fn seek(&mut self, frame: u64) -> bool {
+            self.0 = frame;
+            true
+        }
+    }
+    let (player, room) = setup();
+    let restless = QueueItem::source(1, Arc::new(|_| Ok(Box::new(Restless(0)) as Box<dyn PcmSource>)));
+    player.set_queue(vec![restless], 0, 0);
+    player.set_power(AWAY);
+    std::thread::sleep(Duration::from_secs(5));
+    assert_eq!(room.starts.load(Ordering::Acquire), 0);
+    let heard = room.heard.lock().unwrap().clone();
+    let begins = heard.chunks(CHANNELS).position(|f| f[1] != 0.0).unwrap();
+    let mut silent = (0, 0);
+    for frame in heard[begins * CHANNELS..].chunks(CHANNELS) {
+        silent.0 = if frame[1] == 0.0 { silent.0 + 1 } else { 0 };
+        silent.1 = silent.1.max(silent.0);
+    }
+    assert!(silent.1 < 2_500, "{} frames of silence", silent.1);
+}
+
+#[test]
 fn an_output_that_breaks_ahead_is_not_gone_back_to_over_and_over() {
     let (player, room) = setup();
     room.breaks.store(true, Ordering::Release);
@@ -485,7 +518,7 @@ fn how_long_an_output_takes_to_begin_is_known_the_next_time() {
     let kept = || Some(Arc::new(Store::new(&dir).namespace("outputs", 1, None)));
     let longest = |known| {
         let (player, room) = setup_knowing(known);
-        *room.begins_after.lock().unwrap() = Duration::from_millis(155);
+        *room.begins_after.lock().unwrap() = Duration::from_millis(130);
         player.set_queue(vec![track(1, 60, 1.0)], 0, 0);
         player.set_power(AWAY);
         until("far ahead", || room.ahead.load(Ordering::Acquire));
