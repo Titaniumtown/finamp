@@ -73,6 +73,9 @@ pub(crate) struct Shared {
     began_known: AtomicBool,
     /// See [`Handing`].
     handing: AtomicU8,
+    /// The output that calls [`Drain::fill`] is not the one that is heard
+    /// any more, and its delay says nothing.
+    cut: AtomicBool,
 }
 
 /// The engine's end of the output buffer.
@@ -203,6 +206,7 @@ pub fn buffer(rate: u32, buffer_secs: f32, wake_below_secs: f32, engine: Thread)
         began_in: AtomicU64::new(100_000),
         began_known: AtomicBool::new(false),
         handing: AtomicU8::new(0),
+        cut: AtomicBool::new(false),
     });
     let feed = Feed { tx, shared: shared.clone(), fed: 0 };
     let steps = ((FADE_SECS * rate as f32) as u32).max(1);
@@ -408,6 +412,12 @@ impl Shared {
         }
     }
 
+    fn set_latency_frames(&self, frames: u64) {
+        if !self.cut.load(Ordering::Acquire) {
+            self.latency_frames.store(frames, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn set_handing(&self, handing: Handing) {
         self.handing.store(handing as u8, Ordering::Release);
     }
@@ -445,7 +455,7 @@ pub(crate) struct Delay(Arc<Shared>);
 #[cfg(target_os = "android")]
 impl Delay {
     pub(crate) fn set(&self, frames: u64) {
-        self.0.latency_frames.store(frames, Ordering::Relaxed);
+        self.0.set_latency_frames(frames);
     }
 }
 
@@ -460,7 +470,7 @@ pub struct OutputStats {
 impl Drain {
     /// Tells the engine how long audio takes from here to the listener.
     pub fn set_latency_frames(&self, frames: u64) {
-        self.shared.latency_frames.store(frames, Ordering::Relaxed);
+        self.shared.set_latency_frames(frames);
     }
 
     /// For telling the delay without holding the drain, which the output
@@ -727,6 +737,7 @@ impl Drain {
     /// The other output is the only one now, or there is none.
     pub(crate) fn all_handed_over(&mut self) {
         self.last = None;
+        self.shared.cut.store(false, Ordering::Release);
         self.shared.set_handing(Handing::Not);
     }
 
@@ -745,6 +756,7 @@ impl Drain {
     pub(crate) fn cut_last(&mut self) {
         if self.last.is_some() {
             self.last = Some((Vec::new(), 0));
+            self.shared.cut.store(true, Ordering::Release);
         }
     }
 
@@ -1371,6 +1383,26 @@ mod tests {
         feed.set_finished(true);
         drain.fill(&mut out);
         assert_eq!(feed.stats().underrun_frames, 200);
+    }
+
+    #[test]
+    fn the_delay_of_an_output_that_is_not_heard_any_more_says_nothing() {
+        let (mut feed, mut drain) = pair();
+        feed.set_finished(false);
+        feed.push(&ramp(0, 10_000));
+        drain.set_latency_frames(500);
+        drain.fill(&mut vec![0.0; 1_000 * CHANNELS]);
+        assert!(drain.hand_over(1_000, 100));
+        // The other one has taken over and ended, and the old one, not
+        // stopped yet, still says how it stands.
+        drain.cut_last();
+        drain.rewind_to(1_500);
+        drain.set_latency_frames(500);
+        assert_eq!(feed.stats().latency_frames, 0);
+        // When it is started again it counts.
+        drain.all_handed_over();
+        drain.set_latency_frames(500);
+        assert_eq!(feed.stats().latency_frames, 500);
     }
 
     #[test]

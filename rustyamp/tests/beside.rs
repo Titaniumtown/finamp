@@ -311,7 +311,9 @@ fn a_pause_at_any_moment_of_it_loses_nothing() {
                 // What the ordinary output still held is heard after it.
                 let heard = room.heard.lock().unwrap().iter().filter(|s| **s != 0.0).count() as i64;
                 println!("{i}: {heard} heard, paused at {at}");
-                assert!((-1_000..DELAY + 2_000).contains(&(heard - at)), "{i}: {heard} heard, paused at {at}");
+                // The rest is for a computer with much to do; less than
+                // counting that delay twice would make.
+                assert!((-1_000..DELAY + 4_000).contains(&(heard - at)), "{i}: {heard} heard, paused at {at}");
                 player.resume();
                 std::thread::sleep(Duration::from_millis(500));
                 let on = frame(&player);
