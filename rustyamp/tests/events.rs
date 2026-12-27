@@ -1,12 +1,12 @@
 //! When the player says things: as the listener gets to them, not as the
 //! engine renders them, which is up to a second earlier.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::sleep;
 use std::time::Duration;
 
 use rustyamp::decode::{FileSource, MemoryBytes, TrackDecoder};
-use rustyamp::output::{ManualOutput, ManualPull};
+use rustyamp::output::{ManualOutput, ManualPull, Output, SharedDrain};
 use rustyamp::player::{Player, PlayerEvent, PlayerOptions, QueueItem};
 use rustyamp::source::PcmSource;
 use rustyamp::sweeter::policy::TrackTag;
@@ -118,6 +118,86 @@ fn the_next_track_is_reported_when_it_is_heard_and_not_when_it_is_rendered() {
             PlayerEvent::NowPlaying { id: 2, index: 1 },
         ]
     );
+}
+
+#[test]
+fn the_position_is_in_the_track_that_is_reported() {
+    let (player, out) = player();
+    // The first track ends in the middle of what the engine renders at a
+    // time.
+    player.set_queue(vec![item(1, wav(24_100, 0, 1)), item(2, wav(96_000, 0, 2))], 0, 0);
+    pull(&out, 24_480);
+    let said = reported(&player, &mut Vec::new(), 5);
+    assert_eq!(said.last(), Some(&PlayerEvent::NowPlaying { id: 2, index: 1 }), "{said:?}");
+    let place = player.position().expect("playing");
+    assert_eq!((place.id, place.index, place.frame), (2, 1, 380));
+}
+
+/// A sound card that takes audio when it is told to, and is heard a while
+/// later.
+#[derive(Clone, Default)]
+struct Card(Arc<Mutex<Option<SharedDrain>>>);
+
+impl Card {
+    /// Takes `frames`, which are heard once `behind` more are. Waits for
+    /// the engine to have them ready.
+    fn take(&self, frames: usize, behind: u64) {
+        let mut block = vec![0.0f32; frames * CHANNELS];
+        for _ in 0..500 {
+            if let Some(drain) = self.0.lock().expect("held by nobody").as_ref() {
+                let mut drain = drain.lock().expect("held by nobody");
+                if drain.available() > frames + drain.fade_frames() {
+                    drain.set_latency_frames(behind);
+                    drain.fill(&mut block);
+                    return;
+                }
+            }
+            sleep(Duration::from_millis(10));
+        }
+        panic!("{frames} frames never got ready");
+    }
+}
+
+impl Output for Card {
+    fn rate(&self) -> u32 {
+        RATE
+    }
+
+    fn start(&mut self, drain: SharedDrain) -> Result<(), String> {
+        *self.0.lock().expect("held by nobody") = Some(drain);
+        Ok(())
+    }
+
+    fn stop(&mut self) {}
+}
+
+#[test]
+fn the_position_keeps_up_with_what_is_reported_while_the_card_takes_nothing() {
+    let card = Card::default();
+    let player = Player::new(Box::new(card.clone()), PlayerOptions::default()).expect("starts");
+    player.set_queue(vec![item(1, wav(24_000, 0, 1)), item(2, wav(96_000, 0, 2))], 0, 0);
+    // The first track and a little of the second, and then nothing. The
+    // second is heard 50 ms after that, by the clock.
+    card.take(26_400, 4_800);
+    let said = reported(&player, &mut Vec::new(), 5);
+    assert_eq!(said.last(), Some(&PlayerEvent::NowPlaying { id: 2, index: 1 }), "{said:?}");
+    let place = player.position().expect("playing");
+    assert_eq!((place.id, place.index, place.frame), (2, 1, 1));
+}
+
+#[test]
+fn the_position_stays_in_a_track_that_is_still_heard() {
+    let card = Card::default();
+    let player = Player::new(Box::new(card.clone()), PlayerOptions::default()).expect("starts");
+    let queue = vec![item(1, wav(240_000, 0, 1)), item(2, wav(96_000, 0, 2)), item(3, wav(480_000, 0, 3))];
+    player.set_queue(queue, 0, 0);
+    // The card has all of the first two tracks, and is ten seconds behind:
+    // not a frame is heard yet.
+    for _ in 0..14 {
+        card.take(24_000, 480_000);
+    }
+    let place = player.position().expect("playing");
+    assert_eq!((place.id, place.index, place.frame), (1, 0, 0));
 }
 
 #[test]

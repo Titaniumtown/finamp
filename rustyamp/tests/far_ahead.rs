@@ -38,6 +38,8 @@ struct Room {
     /// start; and that one has.
     breaks: AtomicBool,
     broke: AtomicBool,
+    /// How far the ordinary way is behind, in frames.
+    delay: AtomicUsize,
     starts: AtomicUsize,
 }
 
@@ -147,6 +149,7 @@ impl Output for Both {
                 if room.lose.swap(false, Ordering::AcqRel) {
                     drain.lock().unwrap().fill(&mut [0.0; 2048 * CHANNELS]);
                 }
+                drain.lock().unwrap().set_latency_frames(room.delay.load(Ordering::Acquire) as u64);
                 drain.lock().unwrap().fill(&mut block);
                 room.heard.lock().unwrap().extend_from_slice(&block);
                 due += Duration::from_millis(10);
@@ -710,4 +713,75 @@ fn a_silence_it_comes_into_sight_in_is_as_long_as_it_was() {
     println!("{length}");
     // The rig loses 2048 frames without a word, as an output may.
     assert!((0.94..1.03).contains(&length), "{length}");
+}
+
+/// Whether the track `id` was reported as playing.
+fn shows(player: &Player, id: u64) -> bool {
+    player.events().try_iter().any(|e| matches!(e, PlayerEvent::NowPlaying { id: shown, .. } if shown == id))
+}
+
+/// A player that was paused in its first track, and plays on out of sight.
+fn resumed_far_ahead(secs: u64, begins_after: Duration, delay: usize, misleads: bool) -> (Player, Arc<Room>) {
+    let (player, room) = setup();
+    *room.begins_after.lock().unwrap() = begins_after;
+    room.delay.store(delay, Ordering::Release);
+    room.misleads.store(misleads, Ordering::Release);
+    player.set_queue(vec![track(1, secs, 1.0), track(2, 60, -1.0)], 0, 0);
+    std::thread::sleep(Duration::from_millis(300));
+    player.pause();
+    player.set_power(AWAY);
+    std::thread::sleep(Duration::from_millis(700));
+    player.resume();
+    until("far ahead", || room.ahead.load(Ordering::Acquire));
+    (player, room)
+}
+
+#[test]
+fn a_wrong_first_count_does_not_cost_the_rest_of_the_track() {
+    let (player, room) = resumed_far_ahead(2, Duration::from_millis(90), 0, true);
+    until("word of the second", || {
+        // Asking wakes the engine, as a decoder with more audio does.
+        player.signal();
+        shows(&player, 2)
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    // As the C interface does when the speed is set.
+    player.set_speed(1.0, player.position().map(|place| place.frame));
+    std::thread::sleep(Duration::from_millis(2_500));
+    player.pause();
+    std::thread::sleep(Duration::from_millis(300));
+    let heard = room.heard.lock().unwrap().clone();
+    let first: Vec<f32> = heard.chunks(CHANNELS).filter(|f| f[1] > 0.0).flatten().copied().collect();
+    assert!(*frames(&first).last().unwrap() > 90_000);
+}
+
+#[test]
+fn a_track_is_not_reported_early_once_it_plays_the_ordinary_way_again() {
+    // An ordinary output that is 0.4 s behind.
+    let (player, room) = resumed_far_ahead(3, Duration::from_millis(800), 19_200, false);
+    std::thread::sleep(Duration::from_millis(1_500));
+    player.set_volume(0.9);
+    until("back", || !room.ahead.load(Ordering::Acquire));
+    until("the second taken", || room.heard.lock().unwrap().iter().any(|s| *s < -0.05));
+    let taken = Instant::now();
+    until("word of the second", || shows(&player, 2));
+    assert!(taken.elapsed() > Duration::from_millis(250), "{:?} after it was taken", taken.elapsed());
+}
+
+#[test]
+fn a_track_that_is_reported_after_a_resume_out_of_sight_is_heard() {
+    let (player, room) = setup();
+    *room.begins_after.lock().unwrap() = Duration::from_millis(800);
+    player.set_queue(vec![track(1, 2, 1.0), track(2, 60, -1.0)], 0, 0);
+    std::thread::sleep(Duration::from_millis(200));
+    player.pause();
+    player.set_power(AWAY);
+    std::thread::sleep(Duration::from_millis(700));
+    player.resume();
+    until("word of the second", || {
+        player.events().try_iter().any(|e| matches!(e, PlayerEvent::NowPlaying { id: 2, .. }))
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    let place = player.position().unwrap();
+    assert!(place.id == 2 && place.frame > 9_000, "{place:?}");
 }

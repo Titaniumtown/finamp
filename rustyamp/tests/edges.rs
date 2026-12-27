@@ -410,6 +410,50 @@ fn ended(played: &Played) -> Vec<u64> {
 }
 
 #[test]
+fn a_seek_back_in_a_transition_does_not_show_the_track_it_calls_off() {
+    let (player, out) = crossfading_pair();
+    let mut block = vec![0.0f32; 480 * CHANNELS];
+    // 2.2 s in: the second track sounds, and is shown from 2.5 s on.
+    for _ in 0..220 {
+        out.pull(&mut block, Duration::from_secs(5));
+    }
+    // The engine is past that.
+    while player.stats().blocks * 1_024 < 125_000 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    player.seek(48_000);
+    player.signal();
+    let said: Vec<PlayerEvent> = player.events().try_iter().collect();
+    assert!(!said.iter().any(|e| matches!(e, PlayerEvent::NowPlaying { id: 2, .. })), "{said:?}");
+    assert_eq!(player.position().map(|p| p.id), Some(1));
+}
+
+#[test]
+fn a_seek_to_the_end_and_back_while_paused_stays_in_the_track() {
+    let (player, out) = player(FadeMode::Off, 1.0);
+    let both = || (1..=2).map(|id| track(id, 144_000, 144_000, MARK)).collect();
+    player.set_queue(both(), 0, 0);
+    let mut block = vec![0.0f32; 480 * CHANNELS];
+    for _ in 0..50 {
+        out.pull(&mut block, Duration::from_secs(5));
+    }
+    player.pause();
+    let mut place = |frame| {
+        let blocks = player.stats().blocks;
+        player.seek(frame);
+        // Nothing is taken but what the jump drops, and the engine goes on.
+        while player.stats().blocks == blocks {
+            out.fill(&mut block);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        player.signal();
+        player.position().map(|place| (place.id, place.frame))
+    };
+    assert_eq!(place(144_000), Some((1, 144_000)));
+    assert_eq!(place(48_000), Some((1, 48_000)));
+}
+
+#[test]
 fn starting_the_playing_track_again_keeps_the_queue_in_order() {
     // Asked for while the next track is already coming in: both are cut,
     // the first starts over, and the three then play in order.

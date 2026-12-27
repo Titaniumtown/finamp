@@ -193,8 +193,9 @@ impl Default for PlayerOptions {
 /// reaches that moment, not when the engine renders it, which is up to
 /// the length of the output buffer earlier. After a seek or a skip, what
 /// the engine had rendered ahead is never heard: a track that had both
-/// started and ended in that stretch is not reported at all, and anything
-/// else from it is sent at once. So is `NowPlaying` for the track the
+/// started and ended in that stretch is not reported at all, nor is one
+/// called off said to be `NowPlaying`, and anything else from it is sent
+/// at once. So is `NowPlaying` for the track the
 /// jump goes to, which is the one to show from then on; its `Started`
 /// follows when its audio is heard, which may be a while if its data
 /// is still on the way or there is no output.
@@ -444,12 +445,14 @@ impl Status {
         // What a jump is dropping counts as gone already: the position is
         // where playback goes on, also while the output is not running.
         let cut = shared.cut_frames();
-        let heard = shared.taken_frames().saturating_sub(shared.latency_frames()).max(cut);
+        let heard = shared.heard_frames().max(cut);
         let markers = self.markers.lock().ok()?;
+        // A track is heard from its first frame on: up to there it is the
+        // one before, if there is one since the jump.
         let since_cut = || markers.iter().filter(|m| m.fed >= cut);
         let marker = since_cut()
             .rev()
-            .find(|m| m.fed <= heard)
+            .find(|m| m.fed < heard)
             .or(since_cut().next())
             .or(markers.iter().rev().find(|m| m.fed <= heard))
             .or(markers.first())?;
@@ -1072,7 +1075,7 @@ impl Engine {
     fn taken_and_heard(&self) -> (u64, u64) {
         let shared = self.feed.shared();
         let taken = shared.taken_frames().max(self.cut_fed);
-        (taken, shared.taken_frames().saturating_sub(shared.latency_frames()).max(self.cut_fed))
+        (taken, shared.heard_frames().max(self.cut_fed))
     }
 
     /// Sends what the listener has reached.
@@ -1104,9 +1107,11 @@ impl Engine {
                 if starting { (first.due + 1, really_taken, really_heard) } else { (first.due, taken, heard) };
             let reached = heard >= need || (starting && over_already());
             // At the end of the queue the output takes nothing more, and
-            // its own delay can only be waited out.
-            let waited_out =
-                taken >= need && self.expected.is_some_and(|(due, at)| due == first.due && now >= at);
+            // its own delay can only be waited out. Far ahead there is a
+            // clock that says what is heard, once it is.
+            let waited_out = !shared.is_far_ahead()
+                && taken >= need
+                && self.expected.is_some_and(|(due, at)| due == first.due && now >= at);
             if !reached && !waited_out {
                 break;
             }
@@ -1114,6 +1119,9 @@ impl Engine {
                 match timed.switch {
                     Some(index) => self.switch_now = Some(index),
                     None => {
+                        if matches!(timed.event, PlayerEvent::NowPlaying { .. }) {
+                            shared.set_reported(timed.due + 1);
+                        }
                         let _ = self.events.send(timed.event);
                     }
                 }
@@ -1129,20 +1137,28 @@ impl Engine {
             self.expected = None;
             return None;
         }
-        let (_, heard) = self.taken_and_heard();
+        let (taken, heard) = self.taken_and_heard();
         let stalled = std::mem::replace(&mut self.last_heard, heard) == heard;
         if !self.realtime {
             return Some(Duration::from_millis(5));
         }
-        let wait = Duration::from_secs_f64(due.saturating_sub(heard) as f64 / f64::from(self.rate.max(1)));
-        if self.expected.is_none_or(|(of, _)| of != due) {
+        let for_frames = |frames: u64| Duration::from_secs_f64(frames as f64 / f64::from(self.rate.max(1)));
+        // The output's delay counts from when it has taken the audio. It is
+        // not known any earlier, where the output has only just begun. Far
+        // ahead there is a clock instead, and nothing may be taken for long.
+        let to_take = taken < due && !self.feed.shared().is_far_ahead();
+        let wait = for_frames(due.saturating_sub(if to_take { taken } else { heard }));
+        if taken < due {
+            self.expected = None;
+        } else if self.expected.is_none_or(|(of, _)| of != due) {
             self.expected = Some((due, Instant::now() + wait));
         }
         Some(wait.max(Duration::from_millis(if stalled { 100 } else { 3 })))
     }
 
     /// After a jump: nothing the engine had rendered ahead will be heard.
-    /// A track that started and ended in that stretch is not reported;
+    /// A track that started and ended in that stretch is not reported, nor
+    /// is one shown that was called off before the listener got that far;
     /// what else was waiting is sent now, the track to show included,
     /// except that the track the jump goes to is said to have started
     /// when it is heard.
@@ -1172,6 +1188,10 @@ impl Engine {
         let mut waiting = VecDeque::new();
         for mut timed in self.timed.drain(..) {
             let starting = matches!(timed.event, PlayerEvent::Started { .. });
+            let gone = timed.deck.is_some() && !live.contains(&timed.deck);
+            if gone && matches!(timed.event, PlayerEvent::NowPlaying { .. }) {
+                continue;
+            }
             if starting && timed.deck.is_some() && live.contains(&timed.deck) {
                 timed.due = cut;
                 waiting.push_back(timed);
@@ -1717,8 +1737,7 @@ impl Engine {
     /// frames the engine has rendered past that point. Audio dropped by a
     /// jump that the output has not carried out yet counts as gone.
     fn heard(&self) -> Option<(usize, u64, u64)> {
-        let shared = self.feed.shared();
-        self.at(shared.taken_frames().saturating_sub(shared.latency_frames()).max(self.cut_fed))
+        self.at(self.feed.shared().heard_frames().max(self.cut_fed))
     }
 
     /// The same for when the output's frame `taken` is heard.
@@ -1728,7 +1747,7 @@ impl Engine {
         let markers = self.status.markers.lock().ok()?;
         let mut live = markers.iter().filter(|m| m.fed >= self.cut_fed);
         let first = live.next();
-        let at = markers.iter().rev().find(|m| m.fed >= self.cut_fed && m.fed <= taken).or(first);
+        let at = markers.iter().rev().find(|m| m.fed >= self.cut_fed && m.fed < taken).or(first);
         match at {
             Some(m) if m.index < self.queue.len() && self.queue[m.index].id == m.id => {
                 Some((m.index, m.frame + if m.moving { taken.saturating_sub(m.fed) } else { 0 }, ahead))
@@ -1759,22 +1778,35 @@ impl Engine {
         let Some((mixer_id, frame)) = self.mixer.shown_position() else { return };
         let Some(index) = self.index_of(mixer_id) else { return };
         let fed = self.feed.fed_frames() + self.limiter_holds();
-        let Ok(mut markers) = self.status.markers.lock() else { return };
-        if let Some(last) = markers.last() {
-            if last.moving
+        let last = self.status.markers.lock().ok().and_then(|markers| markers.last().copied());
+        let agrees = last.is_some_and(|last| {
+            last.moving
                 && last.index == index
                 && last.id == self.queue[index].id
-                && last.frame + (fed - last.fed) == frame
-            {
-                return;
-            }
+                && fed.checked_sub(last.fed).is_some_and(|since| last.frame + since == frame)
+        });
+        if !agrees {
+            self.note(Marker { fed, id: self.queue[index].id, index, frame, moving: true });
         }
-        // Keep the note the listener is in, and what follows it.
-        let heard = self.feed.taken_frames();
-        if let Some(keep) = markers.iter().rposition(|m| m.fed <= heard) {
+    }
+
+    /// Adds a note, and forgets those before the one the listener is in.
+    fn note(&self, marker: Marker) {
+        let heard = self.feed.shared().heard_frames();
+        let Ok(mut markers) = self.status.markers.lock() else { return };
+        if let Some(keep) = markers.iter().rposition(|m| m.fed < heard) {
             markers.drain(..keep);
         }
-        markers.push(Marker { fed, id: self.queue[index].id, index, frame, moving: true });
+        markers.push(marker);
+    }
+
+    /// Notes the frame at which the track shown became another one, `age`
+    /// frames ago: seldom where a block begins, which is all [`Engine::mark`]
+    /// sees.
+    fn mark_change(&mut self, deck: u64, index: usize, age: u64) {
+        let Some((_, frame)) = self.mixer.shown_position().filter(|(shown, _)| *shown == deck) else { return };
+        let frame = frame.saturating_sub(age);
+        self.note(Marker { fed: self.output_frame(age), id: self.queue[index].id, index, frame, moving: true });
     }
 
     fn handle_mixer_events(&mut self) {
@@ -1789,6 +1821,7 @@ impl Engine {
                 }
                 QueueEvent::NowPlaying { id } => {
                     if let Some(index) = self.index_of(id) {
+                        self.mark_change(id, index, age);
                         self.emit_heard(Some(id), age, PlayerEvent::NowPlaying { id: self.queue[index].id, index });
                     }
                 }
@@ -2511,5 +2544,37 @@ impl Engine {
             // A command that arrived meanwhile has already unparked us.
             thread::park_timeout(sleep);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::output::ManualOutput;
+
+    struct Hum(usize);
+
+    impl PcmSource for Hum {
+        fn read(&mut self, out: &mut [f32]) -> usize {
+            let n = (out.len() / CHANNELS).min(self.0);
+            out[..n * CHANNELS].fill(0.1);
+            self.0 -= n;
+            n
+        }
+    }
+
+    #[test]
+    fn notes_on_tracks_long_gone_are_forgotten() {
+        let (output, out) = ManualOutput::new(48_000);
+        let player = Player::new(Box::new(output), PlayerOptions::default()).expect("starts");
+        // A tenth of a second each, of which the engine has ten ahead.
+        let hum = || Arc::new(|_| Ok(Box::new(Hum(4_800)) as Box<dyn PcmSource>));
+        player.set_queue((0..100).map(|id| QueueItem::source(id, hum())).collect(), 0, 0);
+        let mut block = vec![0.0; 480 * CHANNELS];
+        for _ in 0..900 {
+            out.pull(&mut block, Duration::from_secs(5));
+        }
+        let kept = player.status.markers.lock().expect("held by nobody").len();
+        assert!(kept < 20, "{kept} notes");
     }
 }

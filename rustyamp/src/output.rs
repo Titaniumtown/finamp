@@ -42,6 +42,9 @@ pub(crate) struct Shared {
     pending: AtomicBool,
     /// Delay between taking audio out and hearing it, in frames.
     latency_frames: AtomicU64,
+    /// The latest frame something was reported for. The output takes audio
+    /// a block at a time, and in between, reports go by the clock.
+    reported: AtomicU64,
     /// How many times the output has asked for audio.
     pulls: AtomicU64,
     /// The listener's volume, as the bits of an `f32`: 1.0 leaves the
@@ -191,6 +194,7 @@ pub fn buffer(rate: u32, buffer_secs: f32, wake_below_secs: f32, engine: Thread)
         finished: AtomicBool::new(true),
         pending: AtomicBool::new(false),
         latency_frames: AtomicU64::new(0),
+        reported: AtomicU64::new(0),
         pulls: AtomicU64::new(0),
         volume: AtomicU32::new(1f32.to_bits()),
         pause_out: AtomicU32::new(0),
@@ -372,6 +376,23 @@ impl Shared {
             return self.taken_frames().saturating_sub(self.heard_by_clock());
         }
         self.latency_frames.load(Ordering::Relaxed)
+    }
+
+    /// What the listener has got to. That is never before what has been
+    /// reported: whoever is told that a track plays finds it playing. Far
+    /// ahead it goes by a clock in any case, which may yet be put right.
+    pub(crate) fn heard_frames(&self) -> u64 {
+        let by_output = self.taken_frames().saturating_sub(self.latency_frames());
+        if self.is_far_ahead() {
+            return by_output;
+        }
+        by_output.max(self.reported.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn set_reported(&self, frame: u64) {
+        if !self.is_far_ahead() {
+            self.reported.fetch_max(frame, Ordering::AcqRel);
+        }
     }
 
     /// Audio is being handed over seconds ahead of what is heard.
