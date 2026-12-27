@@ -6,6 +6,7 @@ import 'package:audio_service/audio_service.dart';
 import 'package:finamp/l10n/app_localizations.dart';
 import 'package:finamp/components/PlayerScreen/player_buttons_more.dart';
 import 'package:finamp/components/PlayerScreen/player_screen_album_image.dart';
+import 'package:finamp/components/PlayerScreen/player_split_screen_scaffold.dart';
 import 'package:finamp/components/PlayerScreen/queue_button.dart';
 import 'package:finamp/components/PlayerScreen/queue_list.dart';
 import 'package:finamp/screens/player_screen.dart';
@@ -165,6 +166,7 @@ Future<RouteLog> mount(
   bool artworkMenu = false,
   bool openMenu = true,
   bool legacyCaller = false,
+  bool besideLibrary = false,
   SleepTimer? savedTimer,
   Size size = const Size(700, 1400),
   AsyncValue<MetadataProvider?>? metadata,
@@ -231,6 +233,12 @@ Future<RouteLog> mount(
     await GetIt.instance.reset();
   });
   final routeLog = RouteLog();
+  const player = PlayerScreen(key: ValueKey('player'));
+  setUsingPlayerSplitScreenForTesting(besideLibrary);
+  addTearDown(() {
+    setUsingPlayerSplitScreenForTesting(false);
+    minimizeSplitScreen.value = false;
+  });
   await tester.pumpWidget(
     UncontrolledProviderScope(
       container: container,
@@ -246,7 +254,15 @@ Future<RouteLog> mount(
           localizationsDelegates: AppLocalizations.localizationsDelegates,
           supportedLocales: AppLocalizations.supportedLocales,
           navigatorObservers: [routeLog],
-          routes: {PlayerScreen.routeName: (context) => const PlayerScreen(key: ValueKey('player'))},
+          routes: {
+            // Beside the library, the player is the only page of a navigator of its own.
+            PlayerScreen.routeName: (context) => besideLibrary
+                ? Navigator(
+                    pages: const [MaterialPage<void>(canPop: false, child: player)],
+                    onDidRemovePage: (_) {},
+                  )
+                : player,
+          },
           home: Scaffold(
             body: Builder(
               builder: (context) => TextButton(
@@ -323,7 +339,11 @@ void main() {
     await positionSubscription.cancel();
     VisibilityDetectorController.instance.updateInterval = const Duration(milliseconds: 500);
   });
-  final nativeTarget = TargetPlatformVariant.only(Platform.isMacOS ? TargetPlatform.macOS : TargetPlatform.android);
+  final nativeTarget = TargetPlatformVariant.only(switch (Platform.operatingSystem) {
+    "macos" => TargetPlatform.macOS,
+    "linux" => TargetPlatform.linux,
+    _ => TargetPlatform.android,
+  });
   late Directory directory;
   setUp(() async {
     if (Platform.isMacOS) {
@@ -564,5 +584,18 @@ void main() {
         expect(log.routes.length, disabled ? 2 : 1);
       }, variant: nativeTarget);
     }
+  }
+  for (final (way, putAway) in [
+    ('a swipe down', (WidgetTester tester) => tester.flingFrom(const Offset(350, 500), const Offset(0, 180), 1000)),
+    ('its arrow', (WidgetTester tester) => tester.tap(find.byIcon(TablerIcons.chevron_down))),
+  ]) {
+    testWidgets('$way minimizes the player beside the library', (tester) async {
+      await mount(tester, disableGestures: false, openMenu: false, besideLibrary: true);
+      await putAway(tester);
+      await tester.pumpAndSettle();
+      expect(minimizeSplitScreen.value, isTrue);
+      // Closed there, it would leave its half of the window empty.
+      expect(find.byType(PlayerScreen), findsOneWidget);
+    }, variant: nativeTarget);
   }
 }

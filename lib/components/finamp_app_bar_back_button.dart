@@ -5,6 +5,7 @@ import 'package:flutter_tabler_icons/flutter_tabler_icons.dart';
 class FinampAppBarBackButton extends StatelessWidget {
   const FinampAppBarBackButton({super.key, this.onPressed, this.dismissDirection = AxisDirection.left});
 
+  /// What the button does, instead of going back. With this it is shown where there is nothing to go back to as well.
   final VoidCallback? onPressed;
 
   /// The direction in which the screen will slide when the button is pressed.
@@ -25,7 +26,7 @@ class FinampAppBarBackButton extends StatelessWidget {
       }
     }
 
-    return Navigator.of(context).canPop()
+    return onPressed != null || Navigator.of(context).canPop()
         ? IconButtonWithSemantics(
             // padding: const EdgeInsets.symmetric(horizontal: 12.0, vertical: 6.0),
             label: MaterialLocalizations.of(context).backButtonTooltip,

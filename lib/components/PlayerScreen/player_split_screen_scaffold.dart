@@ -27,6 +27,16 @@ bool get usingPlayerSplitScreen => _inSplitScreen;
 @visibleForTesting
 void setUsingPlayerSplitScreenForTesting(bool value) => _inSplitScreen = value;
 
+/// Puts the player away: minimized where it is beside the library, closed where it covers it. Beside the library it is
+/// the only page of its navigator, and closing it would leave that half of the window empty.
+void dismissPlayer(BuildContext context) {
+  if (usingPlayerSplitScreen) {
+    minimizeSplitScreen.value = true;
+  } else {
+    Navigator.of(context).maybePop();
+  }
+}
+
 double _weight = 0.0;
 
 SplitViewController _controller = SplitViewController();

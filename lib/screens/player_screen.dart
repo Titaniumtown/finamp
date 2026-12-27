@@ -210,7 +210,7 @@ class _PlayerScreenContent extends ConsumerWidget {
         onVerticalSwipe: (direction) {
           if (direction == SwipeDirection.down) {
             if (!FinampSettingsHelper.finampSettings.disableGesture) {
-              Navigator.of(context).pop();
+              dismissPlayer(context);
             }
           } else if (direction == SwipeDirection.up) {
             if (!FinampSettingsHelper.finampSettings.disableGesture) {
@@ -235,17 +235,7 @@ class _PlayerScreenContent extends ConsumerWidget {
           valueListenable: splitScreenAvailable,
           builder: (context, allowSplitscreen, _) {
             final appbarActions = [
-              FinampAppBarBackButton(
-                dismissDirection: AxisDirection.down,
-                onPressed: () {
-                  if (usingPlayerSplitScreen) {
-                    minimizeSplitScreen.value = true;
-                  } else {
-                    assert(GlobalSnackbar.navigatorState == Navigator.of(context));
-                    GlobalSnackbar.navigatorState?.maybePop();
-                  }
-                },
-              ),
+              FinampAppBarBackButton(dismissDirection: AxisDirection.down, onPressed: () => dismissPlayer(context)),
               if (allowSplitscreen && usingPlayerSplitScreen)
                 IconButtonWithSemantics(
                   // padding: const EdgeInsets.symmetric(horizontal: 12.0, vertical: 6.0),
