@@ -278,6 +278,343 @@ fn pausing_in_the_middle_of_a_transition_resumes_it_where_it_was() {
     assert!((240_000 - 1_500..=240_000 + 1_500).contains(&frames), "{frames} frames sounded");
 }
 
+/// Tracks of `secs` seconds, each at a level of its own: the second at half
+/// of the first, and so on.
+fn told_apart(ids: &[u64], secs: u32) -> Vec<QueueItem> {
+    let frames = secs * RATE;
+    ids.iter().map(|&id| track(id, frames, u64::from(frames), MARK >> (id - 1))).collect()
+}
+
+/// How long the steady level of track `id` was heard by itself, in frames.
+fn alone(audio: &[f32], id: u64) -> usize {
+    const PIECE: usize = 480;
+    let level = f32::from(MARK >> (id - 1)) / 32768.0;
+    audio.chunks(PIECE * CHANNELS).filter(|piece| piece.iter().all(|s| (s - level).abs() < 1e-4)).count() * PIECE
+}
+
+/// The tracks reported as playing, in order.
+fn shown(played: &Played) -> Vec<u64> {
+    played.events.iter().filter_map(|e| if let PlayerEvent::NowPlaying { id, .. } = e { Some(*id) } else { None }).collect()
+}
+
+/// Plays two tracks of eight seconds that cross over four, and tells the
+/// player half a second into that, while the first is shown, what is to
+/// follow it. The second is shown two seconds in, and the engine is at most
+/// one ahead.
+fn cross_over_with_a_change(upcoming: &[Vec<QueueItem>]) -> Played {
+    let (player, out) = player(FadeMode::Crossfade, 4.0);
+    player.set_queue(told_apart(&[1, 2], 8), 0, 0);
+    let mut upcoming = Some(upcoming);
+    play_out(&player, &out, 60.0, |frames| {
+        if frames >= CHANGED {
+            for items in upcoming.take().into_iter().flatten() {
+                player.set_upcoming(Some(1), items.clone());
+                // An answer comes once what was asked before is done, and
+                // what is to come in then takes a moment to be ready.
+                player.signal();
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    })
+}
+
+/// 4.5 s, when that is.
+const CHANGED: u64 = 216_000;
+
+#[test]
+fn a_track_taken_out_while_it_comes_in_goes_again() {
+    // Once, and with the one that came in its place taken out as well.
+    for (changes, last) in [(vec![told_apart(&[3], 8)], 3), (vec![told_apart(&[3], 8), told_apart(&[4], 8)], 4)] {
+        let played = cross_over_with_a_change(&changes);
+        assert_eq!(shown(&played), [1, last], "{:?}", played.events);
+        let ended = ended(&played);
+        assert!(ended.starts_with(&[2]) && ended.ends_with(&[1, last]), "{:?}", played.events);
+        assert_eq!(alone(&played.audio, 2), 0, "{}", outline(&played.audio));
+        // The other begins soon after, and plays in full.
+        let begins = sounding(&played.audio) - 384_000;
+        assert!((216_000..216_000 + 96_000).contains(&begins), "{begins}: {}", outline(&played.audio));
+        assert!(peak(&played.audio) <= LEVEL * 1.5, "{}", outline(&played.audio));
+    }
+}
+
+#[test]
+fn a_track_put_before_the_one_coming_in_is_played_first() {
+    let played = cross_over_with_a_change(&[told_apart(&[3, 2], 8)]);
+    assert_eq!(shown(&played), [1, 3, 2], "{:?}", played.events);
+    assert!(alone(&played.audio, 2) > 0, "{}", outline(&played.audio));
+}
+
+#[test]
+fn the_playing_track_goes_on_as_it_was_when_the_next_one_is_dropped() {
+    let played = cross_over_with_a_change(&[Vec::new()]);
+    assert_eq!(shown(&played), [1], "{:?}", played.events);
+    assert_eq!(sounding(&played.audio).div_ceil(4_800), 384_000 / 4_800, "{}", outline(&played.audio));
+    // Its level goes on down from where it was: nothing jumps.
+    let step = played.audio.chunks(CHANNELS).skip(CHANGED as usize).map(|f| f[0]);
+    let worst = step.clone().zip(step.skip(1)).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+    assert!(worst < LEVEL / 1_000.0, "a step of {worst}");
+}
+
+#[test]
+fn the_track_coming_in_is_left_alone_by_a_change_behind_it() {
+    let played = cross_over_with_a_change(&[told_apart(&[2, 3], 8)]);
+    assert_each_once(&played, &[1, 2, 3]);
+    let frames = sounding(&played.audio);
+    let whole = 3 * 384_000 - 2 * 192_000;
+    assert!((whole - 500..=whole + 1_500).contains(&frames), "{frames}: {}", outline(&played.audio));
+}
+
+#[test]
+fn a_track_may_come_again_under_its_own_id() {
+    let again = [told_apart(&[3, 1], 8), told_apart(&[4], 8)];
+    assert_eq!(shown(&cross_over_with_a_change(&again[..1])), [1, 3, 1]);
+    assert_eq!(shown(&cross_over_with_a_change(&again)), [1, 4]);
+}
+
+#[test]
+fn a_change_is_after_the_track_that_is_heard_when_it_names_none_that_was() {
+    let (player, out) = crossfading_pair();
+    player.set_upcoming(Some(9), told_apart(&[3], 3));
+    assert_eq!(shown(&play_out(&player, &out, 30.0, |_| {})), [1, 3]);
+}
+
+#[test]
+fn a_short_track_that_comes_in_for_another_is_shown_while_it_plays() {
+    let (player, out) = player(FadeMode::Crossfade, 8.0);
+    player.set_queue(told_apart(&[1, 2], 20), 0, 0);
+    let (mut changed, mut shown_at) = (false, 0);
+    play_out(&player, &out, 60.0, |frames| {
+        // Half a second into the eight they overlap.
+        if frames >= 600_000 && !std::mem::replace(&mut changed, true) {
+            player.set_upcoming(Some(1), vec![track(3, 96_000, 96_000, MARK / 4)]);
+            player.signal();
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        if shown_at == 0 && player.position().is_some_and(|place| place.id == 3) {
+            shown_at = frames;
+        }
+    });
+    // It is through two seconds after it began, which it does within two.
+    assert!((600_000..600_000 + 96_000 + 96_000).contains(&shown_at), "{shown_at}");
+}
+
+#[test]
+fn an_item_that_keeps_its_id_keeps_its_analysis() {
+    let mut again = told_apart(&[2, 3], 3);
+    again[0].analysis = None;
+    let (player, out) = crossfading_pair();
+    player.set_upcoming(Some(1), again);
+    let played = play_out(&player, &out, 30.0, |_| {});
+    // They still cross over a second.
+    let frames = sounding(&played.audio);
+    assert!((3 * 144_000 - 2 * 48_000 - 500..=3 * 144_000 - 2 * 48_000 + 1_500).contains(&frames), "{frames}");
+}
+
+#[test]
+fn a_change_in_the_last_second_of_a_track_neither_cuts_nor_repeats() {
+    // Without an overlap the engine is in the second track by then. That
+    // one is played, and what is to follow it follows it.
+    for (last, upcoming, ids) in [
+        (3, vec![2, 3], vec![1, 2, 3]),
+        (3, vec![3], vec![1, 2, 3]),
+        (3, vec![], vec![1, 2]),
+        // So short that the engine is through with it as well.
+        (0, vec![2, 3], vec![1, 2, 3]),
+        (0, vec![3], vec![1, 2, 3]),
+    ] {
+        let (player, out) = player(FadeMode::Off, 1.0);
+        let mut queue = told_apart(&[1, 2], 3);
+        if last == 0 {
+            queue[1] = track(2, 14_400, 14_400, MARK / 2);
+        }
+        let whole = 144_000 * ids.len() - if last == 0 { 144_000 - 14_400 } else { 0 };
+        player.set_queue(queue, 0, 0);
+        let mut upcoming = Some(told_apart(&upcoming, 3));
+        let played = play_out(&player, &out, 30.0, |frames| {
+            if frames >= 139_200 {
+                if let Some(items) = upcoming.take() {
+                    // Into the second track, or through it.
+                    let ahead = if last == 0 { 158_400 } else { 150_000 };
+                    while player.stats().blocks * 1_024 < ahead {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    player.set_upcoming(Some(1), items);
+                    player.signal();
+                }
+            }
+        });
+        // The queue had run out then: the limiter was emptied for that.
+        let emptied = if last == 0 { 1_000 } else { 0 };
+        let frames = sounding(&played.audio);
+        assert!((whole..=whole + emptied).contains(&frames), "{ids:?}: {frames}: {}", outline(&played.audio));
+        assert_each_once(&played, &ids);
+    }
+}
+
+/// A player on an output that takes audio at the pace of the clock.
+fn paced(rate: u32) -> (Player, rustyamp::output::ManualPull) {
+    let (output, out) = ManualOutput::new(rate);
+    let fades = FadeSettings { mode: FadeMode::Crossfade, crossfade_secs: 4.0, max_fade_secs: 4.0, ..Default::default() };
+    let options = PlayerOptions { fades, ..Default::default() };
+    (Player::new(Box::new(output.paced()), options).expect("starts"), out)
+}
+
+/// Takes `secs` of audio at that pace.
+fn listen(out: &rustyamp::output::ManualPull, rate: u32, secs: f32) -> Vec<f32> {
+    let (begun, mut audio) = (std::time::Instant::now(), Vec::new());
+    let mut block = vec![0.0f32; rate as usize / 100 * CHANNELS];
+    for n in 1..=(secs * 100.0) as u32 {
+        out.fill(&mut block);
+        audio.extend_from_slice(&block);
+        std::thread::sleep((Duration::from_millis(10) * n).saturating_sub(begun.elapsed()));
+    }
+    audio
+}
+
+#[test]
+fn the_playing_track_does_not_wait_for_one_that_comes_in_for_another() {
+    let (player, out) = paced(RATE);
+    player.set_queue(told_apart(&[1, 2], 8), 0, 0);
+    // Half a second into the four in which they overlap.
+    player.seek(216_000);
+    std::thread::sleep(Duration::from_millis(300));
+    listen(&out, RATE, 0.3);
+    let mut third = told_apart(&[3], 8).remove(0);
+    let open = third.open.clone();
+    third.open = Arc::new(move |rate| {
+        std::thread::sleep(Duration::from_millis(1_500));
+        open(rate)
+    });
+    player.set_upcoming(Some(1), vec![third]);
+    let audio = listen(&out, RATE, 2.5);
+    assert!(audio.iter().all(|s| *s != 0.0), "{}", outline(&audio));
+    assert!(alone(&audio, 2) == 0 && peak(&audio[audio.len() - 960..]) > LEVEL / 4.0, "{}", outline(&audio));
+}
+
+/// A steady level that comes to an end nobody hears of.
+struct Stalls {
+    left: usize,
+    gone: std::sync::mpsc::Receiver<()>,
+}
+
+impl PcmSource for Stalls {
+    fn read(&mut self, out: &mut [f32]) -> usize {
+        if self.left < out.len() {
+            let _ = self.gone.recv();
+            return 0;
+        }
+        self.left -= out.len();
+        out.fill(0.1);
+        out.len() / CHANNELS
+    }
+}
+
+#[test]
+fn a_track_that_stalls_can_be_taken_out() {
+    const FAST: u32 = 96_000;
+    let (player, out) = paced(FAST);
+    let known = |id| {
+        let mut item = track(id, 8 * RATE, 8 * u64::from(RATE), MARK);
+        Arc::make_mut(item.analysis.as_mut().expect("made with one")).profile.rate = RATE;
+        item
+    };
+    let (goes, gone) = std::sync::mpsc::channel();
+    let stalls = std::sync::Mutex::new(Some(Stalls { left: FAST as usize / 2 * CHANNELS, gone }));
+    let mut second = known(2);
+    second.open = Arc::new(move |_| {
+        let source = stalls.lock().expect("held by nobody").take().ok_or("opened twice")?;
+        Ok(Box::new(source) as Box<dyn PcmSource>)
+    });
+    player.set_queue(vec![known(1), second], 0, 0);
+    player.seek(u64::from(FAST) * 4);
+    std::thread::sleep(Duration::from_millis(300));
+    listen(&out, FAST, 1.5);
+    assert!(player.events().try_iter().any(|e| e == PlayerEvent::Buffering { waiting: true }), "it waits for the second");
+    player.set_upcoming(Some(1), vec![known(3)]);
+    let audio = listen(&out, FAST, 1.5);
+    assert!(peak(&audio[audio.len() - 960..]) > 0.0, "{}", outline(&audio));
+    drop(goes);
+}
+
+#[test]
+fn a_track_that_was_taken_out_does_not_come_after_going_back() {
+    // A tenth of a second before the second is heard, which the engine has begun with.
+    for (mode, at) in [(FadeMode::Off, 235_200), (FadeMode::Crossfade, 211_200)] {
+        let (player, out) = player(mode, 0.5);
+        player.set_queue(told_apart(&[1, 2], 5), 0, 0);
+        let mut changed = false;
+        let played = play_out(&player, &out, 60.0, |frames| {
+            if frames >= at && !std::mem::replace(&mut changed, true) {
+                std::thread::sleep(Duration::from_millis(80));
+                player.set_upcoming(Some(1), told_apart(&[3], 5));
+                player.signal();
+                player.seek(24_000);
+            }
+        });
+        assert_eq!(shown(&played), [1, 1, 3], "{mode:?}");
+    }
+}
+
+#[test]
+fn going_back_after_a_track_was_added_at_the_end_and_taken_out_again() {
+    let (player, out) = player(FadeMode::Off, 1.0);
+    player.set_queue(told_apart(&[1], 5), 0, 0);
+    let mut changed = false;
+    let played = play_out(&player, &out, 60.0, |frames| {
+        // The engine has got to the end of the queue.
+        if frames >= 235_200 && !std::mem::replace(&mut changed, true) {
+            std::thread::sleep(Duration::from_millis(80));
+            let mut second = told_apart(&[2], 5).remove(0);
+            let open = second.open.clone();
+            second.open = Arc::new(move |rate| {
+                std::thread::sleep(Duration::from_millis(500));
+                open(rate)
+            });
+            player.set_upcoming(Some(1), vec![second]);
+            player.signal();
+            player.set_upcoming(Some(1), Vec::new());
+            player.signal();
+            player.seek(24_000);
+            assert!(player.signal().is_some(), "the engine is gone");
+        }
+    });
+    assert_eq!(shown(&played), [1, 1]);
+}
+
+#[test]
+fn a_track_added_whenever_the_last_one_ends_is_played() {
+    // At some of these lengths, the output's buffer is full as the engine
+    // gets to the end.
+    for frames in (75_000..78_000).step_by(300) {
+        let (player, out) = player(FadeMode::Off, 1.0);
+        player.set_queue(vec![track(1, frames, u64::from(frames), MARK)], 0, 0);
+        let mut added = false;
+        let played = play_out(&player, &out, 30.0, |at| {
+            if at >= 28_800 && !std::mem::replace(&mut added, true) {
+                std::thread::sleep(Duration::from_millis(60));
+                player.set_upcoming(Some(1), told_apart(&[2], 1));
+                player.signal();
+            }
+        });
+        assert_eq!(shown(&played), [1, 2], "{frames}: {:?}", played.events);
+    }
+}
+
+#[test]
+fn a_track_added_in_the_last_second_does_not_cut_it_short() {
+    let (player, out) = player(FadeMode::Off, 1.0);
+    player.set_queue(told_apart(&[1], 3), 0, 0);
+    let mut added = false;
+    let played = play_out(&player, &out, 30.0, |frames| {
+        if frames >= 139_200 && !std::mem::replace(&mut added, true) {
+            player.append(told_apart(&[2], 3));
+            player.signal();
+        }
+    });
+    assert_eq!(alone(&played.audio, 1), 144_000, "{}", outline(&played.audio));
+    assert_each_once(&played, &[1, 2]);
+}
+
 #[test]
 fn skipping_in_the_middle_of_a_transition_goes_to_the_incoming_track() {
     let (player, out) = crossfading_pair();

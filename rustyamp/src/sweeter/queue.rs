@@ -122,6 +122,10 @@ pub struct QueueMixer {
     current: Option<Deck>,
     /// Shaper applied to the current track on its way out.
     exit: Option<(PlannedTransition, Shaper)>,
+    /// The track it went out for was dropped since. It goes on as it began,
+    /// so that its level does not jump, and what is lined up now comes in
+    /// as soon as it is ready, and as it is.
+    going_out: bool,
     next: Option<Deck>,
     events: Vec<QueueEvent>,
     /// Frames rendered so far, and what that count was when each of
@@ -163,6 +167,7 @@ impl QueueMixer {
             rate,
             current: None,
             exit: None,
+            going_out: false,
             next: None,
             events: Vec::with_capacity(EVENT_ROOM),
             clock: 0,
@@ -182,7 +187,7 @@ impl QueueMixer {
         }
         self.end_next();
         self.current = Some(deck);
-        self.exit = None;
+        (self.exit, self.going_out) = (None, false);
         self.events.push(QueueEvent::Started { id });
         self.events.push(QueueEvent::NowPlaying { id });
     }
@@ -194,6 +199,10 @@ impl QueueMixer {
             return false;
         }
         let Some(current) = self.current.as_mut() else { return false };
+        if self.going_out {
+            self.next = Some(Deck::new(id, src, total_frames, self.rate));
+            return true;
+        }
         let transition = PlannedTransition::new(plan, self.rate, current.total);
         let mut deck = Deck::new(id, src, total_frames, self.rate);
         if let Ok(mut r) = deck.rates.lock() {
@@ -236,7 +245,7 @@ impl QueueMixer {
     }
 
     fn detach_exit(&mut self) {
-        self.exit = None;
+        (self.exit, self.going_out) = (None, false);
         if let Some(c) = self.current.as_ref() {
             if let Ok(mut r) = c.rates.lock() {
                 r.outgoing = None;
@@ -320,11 +329,33 @@ impl QueueMixer {
         current.pos = frame;
         current.sought_to = frame;
         current.done = false;
-        if next_audible {
-            if let Some(n) = self.next.take() {
+        if next_audible || self.going_out {
+            if let Some(n) = self.next.take().filter(|_| next_audible) {
                 self.events.push(QueueEvent::NextDropped { id: n.id });
             }
             self.detach_exit();
+        }
+        true
+    }
+
+    /// Drops the lined-up track, also if it is audible, unless it is the
+    /// one shown as playing by now. An audible one fades out in a moment and
+    /// is reported with [`QueueEvent::NextDropped`]; the current track goes
+    /// on as if it had stayed.
+    pub fn drop_next(&mut self) -> bool {
+        if self.clear_next() {
+            return true;
+        }
+        let Some(next) = self.next.take_if(|next| !next.announced) else { return false };
+        self.events.push(QueueEvent::NextDropped { id: next.id });
+        let total = ((CUT_FADE * self.rate as f64) as u32).max(1);
+        // Not one that would have to be waited for.
+        let there = !next.done && !next.src.lacks(u64::from(total));
+        self.dying = there.then_some(Dying { deck: next, left: total, total });
+        self.going_out = true;
+        if let Some(current) = self.current.as_mut() {
+            // Not for a seek long ago: the next one has not been heard.
+            current.sought_to = 0;
         }
         true
     }
@@ -343,11 +374,8 @@ impl QueueMixer {
             return false;
         }
         self.next = None;
-        self.exit = None;
-        if let Some(c) = self.current.as_ref() {
-            if let Ok(mut r) = c.rates.lock() {
-                r.outgoing = None;
-            }
+        if !self.going_out {
+            self.detach_exit();
         }
         true
     }
@@ -404,6 +432,7 @@ impl QueueMixer {
         let short = |deck: &Deck| !deck.done && deck.src.lacks(frames);
         // The next track counts once it is audible, or about to be.
         let next_soon = match (self.current.as_ref(), self.exit.as_ref()) {
+            (Some(c), Some(_)) if self.going_out => c.pos + frames >= c.total,
             (Some(c), Some((tr, _))) => c.pos + frames >= tr.incoming_start_frame(),
             _ => false,
         };
@@ -477,6 +506,7 @@ impl QueueMixer {
         if let Some(exit) = self.exit.take() {
             self.retire_later(Retired::Exit(exit));
         }
+        self.going_out = false;
         match self.next.take() {
             Some(next) => self.install(next),
             None => self.events.push(QueueEvent::Idle),
@@ -530,7 +560,9 @@ impl QueueMixer {
                 } else {
                     (start.saturating_sub(block_start) as usize).min(span)
                 };
-                if offset < span && !next.done {
+                // One that came for another had no time to get ready.
+                let opening = self.going_out && next.pos == 0 && next.src.lacks(u64::from(self.rate) / 4);
+                if offset < span && !next.done && !opening {
                     let n = (span - offset) * CHANNELS;
                     if self.scratch.len() < n {
                         self.scratch.resize(n, 0.0);
@@ -548,7 +580,9 @@ impl QueueMixer {
                         *d += *s;
                     }
                     next_reach = offset + got_next;
-                    if !next.announced && next.pos >= tr.handover_frames() {
+                    // In the middle at the latest: one that comes in for
+                    // another may be shorter than what was planned for that.
+                    if !next.announced && next.pos >= tr.handover_frames().min(next.total / 2) {
                         next.announced = true;
                         self.events.push(QueueEvent::NowPlaying { id: next.id });
                     }
@@ -887,5 +921,30 @@ mod tests {
         m.render(&mut buf);
         assert!(!m.clear_next());
         assert!(!m.set_next(3, Box::new(Const(0.5, 10)), 10, Plan::default()));
+    }
+
+    #[test]
+    fn a_seek_plans_the_way_into_a_track_that_came_for_another_anew() {
+        let mut m = QueueMixer::new(1000);
+        let plan = Plan { overlap: 4.0, ..Default::default() };
+        m.play_now(1, Box::new(Const(0.25, 8000)), 8000);
+        m.set_next(2, Box::new(Const(0.5, 8000)), 8000, plan.clone());
+        m.render(&mut vec![0.0; 4500 * CHANNELS]);
+        assert!(m.drop_next() && m.set_next(3, Box::new(Const(0.75, 8000)), 8000, plan));
+        m.current.as_mut().unwrap().src = Box::new(Seeks);
+        assert!(m.seek_current(1000));
+        assert!(!m.has_next(), "to be lined up again");
+    }
+
+    /// Silence that can be sought in.
+    struct Seeks;
+    impl PcmSource for Seeks {
+        fn read(&mut self, out: &mut [f32]) -> usize {
+            out.fill(0.0);
+            out.len() / CHANNELS
+        }
+        fn seek(&mut self, _frame: u64) -> bool {
+            true
+        }
     }
 }

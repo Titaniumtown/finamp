@@ -344,6 +344,12 @@ impl StreamTrack {
         Self { shared: Arc::new(shared) }
     }
 
+    /// Whether it is fetched over `net`, in the qualities of `spec`.
+    pub fn is_from(&self, net: &Net, spec: &StreamSpec) -> bool {
+        let keys = |spec: &StreamSpec| spec.variants.iter().map(|v| v.cache_key.clone()).collect::<Vec<_>>();
+        self.shared.net.is(net) && keys(&self.shared.spec) == keys(spec)
+    }
+
     /// The track as an entry for the player's queue.
     pub fn item(&self, id: u64) -> QueueItem {
         let track = self.clone();

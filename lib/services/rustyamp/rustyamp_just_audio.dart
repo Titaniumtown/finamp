@@ -301,13 +301,16 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
   bool _playing = false;
   ProcessingStateMessage _state = ProcessingStateMessage.idle;
 
-  /// The entry that plays, and the entries the engine was last told come
-  /// after it.
+  /// The entry that plays, the id the engine has it under, and the ids of
+  /// what the engine was last told comes after it.
   _Entry? _current;
-  List<_Entry> _upcoming = [];
+  int? _currentId;
+  List<int> _upcoming = [];
 
-  /// Which entry each id handed to the engine stands for. The engine is
-  /// given a fresh id every time, so that an entry may come up again.
+  /// Which entry each id handed to the engine stands for. An entry is given
+  /// a fresh one each time it comes up, and keeps it as long as it is still
+  /// what comes next: by that the engine tells a track that is coming in
+  /// already from another one put in its place.
   final Map<int, _Entry> _handedOver = {};
   int _nextId = 1;
 
@@ -413,6 +416,7 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
     _current = entry;
     _upcoming = [];
     _firstLiveId = _nextId;
+    _awaitingNewQueue = true;
     _parked = true;
     _playing = false;
     _engine.command({"op": "pause"});
@@ -467,19 +471,28 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
     return after.isEmpty && RustyAmpJustAudio._network["online"] != true ? passedOver : after;
   }
 
-  /// What the engine is told of [entry], with what is known of its
-  /// loudness.
-  List<Map<String, dynamic>> _describe(Iterable<_Entry> entries) {
+  /// What the engine is told of [entries], with what is known of their
+  /// loudness. As far as they are what it has under the ids [known], they
+  /// keep those.
+  List<Map<String, dynamic>> _describe(List<_Entry> entries, {List<int> known = const []}) {
     final order = _inOrder;
-    return [for (final entry in entries) _describeOne(entry, order)];
+    var same = 0;
+    while (same < min(known.length, entries.length) && _handedOver[known[same]] == entries[same]) {
+      same++;
+    }
+    return [for (final (i, entry) in entries.indexed) _describeOne(entry, i < same ? known[i] : _nextId++, order)];
   }
 
-  Map<String, dynamic> _describeOne(_Entry entry, _InOrder order) {
-    final described = _describeSource(entry);
+  static List<int> _idsOf(Iterable<Map<String, dynamic>> described) => [
+    for (final item in described) item["id"] as int,
+  ];
+
+  Map<String, dynamic> _describeOne(_Entry entry, int id, _InOrder order) {
+    final described = _describeSource(entry, id);
     final tag = entry.source is UriAudioSourceMessage ? (entry.source as UriAudioSourceMessage).tag : null;
     final level = _levelOf(entry, order);
     if (level != null) described["level"] = level;
-    _levels[described["id"] as int] = jsonEncode(level);
+    _levels[id] = jsonEncode(level);
     // The rate the track is stored at, for an output that follows it.
     final rate = tag is FinampQueueItem ? _rateOf(tag.item.extras?["itemJson"]) : null;
     if (rate != null) described["rate"] = rate;
@@ -523,7 +536,7 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
     if (_released) return;
     _levels.removeWhere((id, _) => !_handedOver.containsKey(id));
     final order = _inOrder;
-    final live = {_current, ..._upcoming};
+    final live = {_current, for (final id in _upcoming) _handedOver[id]};
     for (final MapEntry(key: id, value: entry) in _handedOver.entries) {
       if (id < _firstLiveId || !live.contains(entry)) continue;
       final level = _levelOf(entry, order);
@@ -550,11 +563,10 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
     return null;
   }
 
-  Map<String, dynamic> _describeSource(_Entry entry) {
-    final id = _nextId++;
+  Map<String, dynamic> _describeSource(_Entry entry, int id) {
     _handedOver[id] = entry;
     if (_handedOver.length > 1024) {
-      _handedOver.removeWhere((old, entry) => old < id - 512 && entry != _current);
+      _handedOver.removeWhere((old, entry) => old < _nextId - 512 && entry != _current && !_upcoming.contains(old));
     }
     final source = entry.source;
     if (source is! UriAudioSourceMessage) {
@@ -698,7 +710,7 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
     _parked = false;
     _handedAs.clear();
     _current = entry;
-    _upcoming = _after();
+    _upcoming = [];
     _firstLiveId = _nextId;
     _awaitingNewQueue = true;
     if (!_saidOutput) {
@@ -706,12 +718,11 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
       _saidOutput = true;
       scheduleMicrotask(() => RustyAmpJustAudio.outputChanged.value++);
     }
-    _engine.command({
-      "op": "set_queue",
-      "items": _describe([entry, ..._upcoming]),
-      "index": 0,
-      "position_ms": position.inMilliseconds,
-    });
+    final items = _describe([entry, ..._after()]);
+    final ids = _idsOf(items);
+    _currentId = ids.first;
+    _upcoming = ids.sublist(1);
+    _engine.command({"op": "set_queue", "items": items, "index": 0, "position_ms": position.inMilliseconds});
     _state = ProcessingStateMessage.ready;
     _errorCode = null;
     _errorMessage = null;
@@ -730,13 +741,14 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
         Iterable<int>.generate(
           _upcoming.length,
           (i) => i,
-        ).every((i) => after[i] == _upcoming[i] && _handedAs[after[i]] == _wayTo(after[i]))) {
+        ).every((i) => after[i] == _handedOver[_upcoming[i]] && _handedAs[after[i]] == _wayTo(after[i]))) {
       _syncLevels();
       return;
     }
-    _sendServer();
-    _upcoming = after;
-    _engine.command({"op": "set_upcoming", "items": _describe(after)});
+    final elsewhere = _sendServer();
+    final items = _describe(after, known: elsewhere ? const [] : _upcoming);
+    _upcoming = _idsOf(items);
+    _engine.command({"op": "set_upcoming", "after": _currentId, "items": items});
     _syncLevels();
   }
 
@@ -764,12 +776,25 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
     }
     switch (event["event"]) {
       case "now_playing":
-        final entry = _handedOver[event["id"]];
-        if (entry == null) return;
-        _current = entry;
-        // What the engine has left lined up is what followed this one.
-        final at = _upcoming.indexOf(entry);
-        _upcoming = at < 0 ? [] : _upcoming.sublist(at + 1);
+        final at = _upcoming.indexOf(id as int);
+        final next = _after().firstOrNull;
+        if (at < 0 && id != _currentId && (next == null || _handedOver[id] != next)) {
+          // The engine is up to a second ahead, and had begun with this one
+          // when another was put in its place. That one plays now.
+          if (next != null) {
+            _start(next, Duration.zero);
+          } else {
+            _engine.command({"op": "stop"});
+            _runOut();
+          }
+          _emit();
+          return;
+        }
+        // What the engine has left lined up is what followed this one. If
+        // that is lined up once more, it is told anew what follows.
+        if (at >= 0 || id != _currentId) _upcoming = at < 0 ? [] : _upcoming.sublist(at + 1);
+        _current = _handedOver[id];
+        _currentId = id;
         _jumpedTo = null;
         if (_state != ProcessingStateMessage.buffering) _state = ProcessingStateMessage.ready;
         _syncUpcoming(queueChanged: false);
@@ -784,16 +809,7 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
           _passOn();
         }
       case "queue_ended":
-        _upcoming = [];
-        final (place, entries) = (_place, _inOrder.entries);
-        final next = place == null
-            ? null
-            : entries.elementAtOrNull(_loopMode == LoopModeMessage.all ? (place + 1) % entries.length : place + 1);
-        if (next != null && !_isHere(next)) {
-          _park(next);
-        } else {
-          _state = ProcessingStateMessage.completed;
-        }
+        _runOut();
         _emit();
       case "error":
         _logger.warning("RustyAmp could not play a track: ${event["kind"]}: ${event["message"]}");
@@ -810,6 +826,20 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
         _logger.warning("RustyAmp lost its audio output: ${event["message"]}");
       case "output_restored":
         _logger.info("RustyAmp has an audio output again");
+    }
+  }
+
+  /// Nothing is left to play after [_current]: the queue is over, or all that follows is out of reach.
+  void _runOut() {
+    _upcoming = [];
+    final (place, entries) = (_place, _inOrder.entries);
+    final next = place == null
+        ? null
+        : entries.elementAtOrNull(_loopMode == LoopModeMessage.all ? (place + 1) % entries.length : place + 1);
+    if (next != null && !_isHere(next)) {
+      _park(next);
+    } else {
+      _state = ProcessingStateMessage.completed;
     }
   }
 

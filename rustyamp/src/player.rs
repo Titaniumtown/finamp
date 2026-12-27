@@ -6,6 +6,7 @@
 //! own, so the engine thread only mixes.
 
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -336,7 +337,7 @@ enum Command {
     SetPower(PowerUse),
     /// The volume was changed.
     Volume,
-    SetUpcoming(Vec<QueueItem>),
+    SetUpcoming(Option<u64>, Vec<QueueItem>),
     Shutdown,
 }
 
@@ -513,7 +514,7 @@ impl Player {
     fn send(&self, command: Command) {
         if matches!(
             command,
-            Command::SetQueue { .. } | Command::Append(_) | Command::Jump(_) | Command::Next | Command::SetUpcoming(_)
+            Command::SetQueue { .. } | Command::Append(_) | Command::Jump(_) | Command::Next | Command::SetUpcoming(..)
         ) {
             // Audio is likely on its way: an output that waits for it
             // should not take the silence until then for the end.
@@ -591,13 +592,21 @@ impl Player {
         self.send(Command::SetAnalysis(id, analysis));
     }
 
-    /// Replaces everything in the queue after the track that is playing:
-    /// for an application that keeps the queue itself (its order,
-    /// shuffling, repeating) and tells the engine only what comes next.
-    /// A transition that can already be heard is left to finish: then
-    /// the track coming in stays, and `items` follow it.
-    pub fn set_upcoming(&self, items: Vec<QueueItem>) {
-        self.send(Command::SetUpcoming(items));
+    /// Replaces what comes after the track `after`: for an application that
+    /// keeps the queue itself (its order, shuffling, repeating) and tells
+    /// the engine only what comes next. `after` is the track that was last
+    /// reported as playing; without it, that is the one heard now.
+    ///
+    /// The engine is up to a second ahead of what is heard, and some
+    /// seconds more where hardware is handed audio far ahead. By its id it
+    /// knows a track again that it has begun with, and that one goes on. If
+    /// another is to come now, one that is coming in over the playing track
+    /// goes again where the engine is, and the other comes in instead. What
+    /// has gone further, up to being the one shown as playing, is reported
+    /// when it is heard, unless playback goes back before that, and is then
+    /// the application's to end.
+    pub fn set_upcoming(&self, after: Option<u64>, items: Vec<QueueItem>) {
+        self.send(Command::SetUpcoming(after, items));
     }
 
     /// Sets the volume: 1.0 leaves the audio untouched, 0.0 is silence.
@@ -868,6 +877,9 @@ struct Engine {
     current: Option<Lined>,
     next: Option<Lined>,
     last_ended: Option<usize>,
+    /// The tracks in the queue that had begun when they were taken out of
+    /// it. They go when playback goes back to before them.
+    called_off: Range<usize>,
     /// Playback was stopped on purpose.
     halted: bool,
     paused: bool,
@@ -964,6 +976,7 @@ impl Engine {
             current: None,
             next: None,
             last_ended: None,
+            called_off: 0..0,
             halted: false,
             paused: false,
             starting: true,
@@ -1307,6 +1320,11 @@ impl Engine {
 
     /// Plays from `index` now, dropping what was buffered before.
     fn play(&mut self, index: usize, frame: u64) {
+        if index < self.called_off.start {
+            self.queue.drain(std::mem::take(&mut self.called_off));
+            self.generation += 1;
+            self.judge_queue();
+        }
         if index >= self.queue.len() {
             self.retire_counts();
             self.mixer.stop();
@@ -1359,6 +1377,89 @@ impl Engine {
             Ok(()) => {}
             Err(message) => self.lost(message),
         }
+    }
+
+    /// The last track of the queue that has begun on the mixer, which is
+    /// ahead of what is heard.
+    fn last_begun(&self) -> Option<usize> {
+        let coming_in = self.next.as_ref().filter(|_| self.mixer.next_position().is_some_and(|(_, at)| at > 0));
+        coming_in.or(self.current.as_ref()).map(|lined| lined.index).or(self.last_ended)
+    }
+
+    /// Where the track `id` is, which was the last to be reported as
+    /// playing. That may be a moment ago: it is the one heard, or before it.
+    /// It is after it only where an output has put its clock back since.
+    fn place_of(&self, id: Option<u64>) -> Option<usize> {
+        let (heard, _, _) = self.heard()?;
+        let begun = self.queue.get(..=self.last_begun().map_or(heard, |last| last.max(heard)))?;
+        let is = |item: &QueueItem| Some(item.id) == id;
+        begun[..=heard].iter().rposition(is).or_else(|| begun.iter().position(is)).or(Some(heard))
+    }
+
+    /// How many tracks have begun after the one at `after`, and how many of
+    /// `items`, which are to follow it, are those.
+    fn begun_of(&self, items: &[QueueItem], after: Option<usize>) -> (usize, usize) {
+        let Some((after, last)) = after.zip(self.last_begun()) else { return (0, 0) };
+        let begun = self.queue.get(after + 1..=last).unwrap_or(&[]);
+        let same = begun.iter().zip(items).take_while(|(begun, item)| begun.id == item.id).count();
+        (begun.len(), same)
+    }
+
+    /// Puts `items` after the track at `after`, as far as that can still
+    /// be: the engine is ahead of what is heard.
+    fn set_upcoming(&mut self, after: Option<usize>, mut items: Vec<QueueItem>) {
+        let (begun, same) = self.begun_of(&items, after);
+        // One that is only coming in goes again, if it is not to come now.
+        if self.next.is_some() && same < begun && self.mixer.drop_next() {
+            self.next = None;
+        }
+        // What else has begun stays, and is not to come again.
+        items.drain(..same);
+        let keep = match (self.current.as_ref(), self.next.as_ref()) {
+            (Some(current), Some(_)) if !self.mixer.clear_next() => current.index + 2,
+            (Some(current), _) => current.index + 1,
+            (None, _) => self.last_ended.map_or(0, |i| i + 1).min(self.queue.len()),
+        };
+        if self.next.as_ref().is_some_and(|n| n.index >= keep) {
+            self.next = None;
+        }
+        let was = self.queue.len();
+        self.queue.truncate(keep);
+        self.queue.extend(items);
+        self.called_off = after.map_or(0..0, |after| after + 1 + same..keep);
+        self.judge_queue();
+        if self.has_run_out()
+            && !self.halted
+            && keep < self.queue.len()
+            && keep == was
+            && !self.switch_pending()
+        {
+            self.carry_on(keep);
+        } else {
+            self.line_up();
+        }
+    }
+
+    /// Goes on with the track at `index` after the queue had run out. What
+    /// is still to be heard of the track before is heard.
+    fn carry_on(&mut self, index: usize) {
+        let end = |t: &Timed| matches!(t.event, PlayerEvent::QueueEnded);
+        if self.tail == 0 && !self.timed.iter().any(end) {
+            self.play(index, 0);
+        } else if self.rate_for(index).1 == self.rate {
+            self.timed.retain(|t| !end(t));
+            self.start(index, 0);
+        } else if let Some(ending) = self.timed.iter_mut().find(|t| end(t)) {
+            ending.switch = Some(index);
+        } else {
+            self.switch_after = Some(index);
+        }
+    }
+
+    /// Whether all of the queue has been rendered, if not to the last of
+    /// what the limiter holds.
+    fn has_run_out(&self) -> bool {
+        self.current.is_none() && (self.idle || self.tail > 0)
     }
 
     /// Puts the track at `index` on the mixer as the current one.
@@ -1452,6 +1553,7 @@ impl Engine {
         match command {
             Command::SetQueue { items, index, frame } => {
                 self.queue = items;
+                self.called_off = 0..0;
                 self.judge_queue();
                 self.generation += 1;
                 self.play(index, frame);
@@ -1462,8 +1564,8 @@ impl Engine {
                 // Carry on if the queue had run out; otherwise the new
                 // tracks may include the one to line up next.
                 let after = self.last_ended.map_or(0, |i| i + 1);
-                if self.idle && !self.halted && after < self.queue.len() && !self.switch_pending() {
-                    self.play(after, 0);
+                if self.has_run_out() && !self.halted && after < self.queue.len() && !self.switch_pending() {
+                    self.carry_on(after);
                 } else {
                     self.line_up();
                 }
@@ -1532,32 +1634,13 @@ impl Engine {
                 let end = self.queue.len();
                 self.play(end, 0);
             }
-            Command::SetUpcoming(items) => {
-                // What the engine has rendered up to may be ahead of what
-                // is heard; the queue is kept as far as the engine is.
-                let keep = match (self.current.as_ref(), self.next.as_ref()) {
-                    (Some(current), Some(_)) if !self.mixer.clear_next() => current.index + 2,
-                    (Some(current), _) => current.index + 1,
-                    (None, _) => self.last_ended.map_or(0, |i| i + 1).min(self.queue.len()),
-                };
-                if self.next.as_ref().is_some_and(|n| n.index >= keep) {
-                    self.next = None;
+            Command::SetUpcoming(after, mut items) => {
+                for item in items.iter_mut().filter(|item| item.analysis.is_none()) {
+                    // What was found out about it holds while it is to come.
+                    let known = self.queue.iter().rev().find(|known| known.id == item.id);
+                    item.analysis = known.and_then(|known| known.analysis.clone());
                 }
-                let was = self.queue.len();
-                self.queue.truncate(keep);
-                self.queue.extend(items);
-                self.judge_queue();
-                if self.idle
-                    && !self.halted
-                    && self.current.is_none()
-                    && keep < self.queue.len()
-                    && keep == was
-                    && !self.switch_pending()
-                {
-                    self.play(keep, 0);
-                } else {
-                    self.line_up();
-                }
+                self.set_upcoming(self.place_of(after), items);
             }
             Command::SetLeveling(leveling) => {
                 self.options.leveling = leveling;
@@ -1876,6 +1959,10 @@ impl Engine {
                     }
                 }
             }
+        }
+        if !self.mixer.has_next() {
+            // A seek may have let go of it, to be planned anew.
+            self.next = None;
         }
         if !self.idle {
             self.line_up();
@@ -2534,6 +2621,10 @@ impl Engine {
                 if index < self.queue.len() && !self.halted {
                     self.play(index, 0);
                     continue;
+                }
+                if !self.halted {
+                    // It was taken out of the queue while it waited.
+                    self.emit(PlayerEvent::QueueEnded);
                 }
             }
             let sleep = self.next_report().map_or(sleep, |until| sleep.min(until));

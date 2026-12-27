@@ -290,3 +290,21 @@ fn turned_off_the_output_goes_back_to_its_own_rate_from_the_same_moment() {
     let seconds = heard.len() as f64 / f64::from(OWN);
     assert!((seconds - 2.0).abs() < 0.05, "{seconds} s played after the change");
 }
+
+#[test]
+fn the_queue_ends_when_the_track_waiting_for_its_rate_is_taken_out() {
+    let (player, out) = player(FadeMode::Off, RateMatching::EachTrack);
+    let mut seen = Vec::new();
+    player.set_queue(vec![track(1, 44_100, 1, 1000, true), track(2, 96_000, 1, 2000, true)], 0, 0);
+    wait_for(&player, &mut seen, "change of rate", |e| matches!(e, PlayerEvent::RateChanged { .. }));
+    let mut block = vec![0.0f32; 480 * CHANNELS];
+    for _ in 0..46 {
+        out.pull(&mut block, PATIENCE);
+    }
+    player.signal();
+    player.set_upcoming(Some(1), Vec::new());
+    let heard = play_out(&player, &out, &mut seen);
+    let rest = heard.iter().filter(|f| f[1] == mark(1000)).count();
+    assert_eq!(rest, 44_100 - 46 * 480, "all of it is heard");
+    assert_eq!(order(&seen), ["rate 44100", "start 1", "end 1", "done"]);
+}

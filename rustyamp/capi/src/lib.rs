@@ -31,7 +31,10 @@
 //! `events` names those to be told of; without it, that is all of them.
 //!
 //! Commands: `{"op": "set_queue", "items": […], "index": 0,
-//! "position_ms": 0}`, `{"op": "set_upcoming", "items": […]}`,
+//! "position_ms": 0}`, `{"op": "set_upcoming", "after": 7, "items": […]}`
+//! (what comes after the track last reported as playing, by its `id`. An
+//! item that is to come already keeps its own: by that the engine knows a
+//! track again that it has begun with, and what was fetched of it),
 //! `{"op": "cache", "bytes": 2000000000}` (how much of what was streamed is
 //! kept, as `cache_bytes` of the configuration: without a number, a tenth
 //! of the room on the disk, up to 2 GB, and less when it is nearly full;
@@ -750,8 +753,14 @@ impl Handle {
         let id = item["id"].as_u64().ok_or("an item without an id")?;
         if let Some(path) = item["path"].as_str() {
             let item = QueueItem::file(id, path);
+            // It may have been streamed so far, and downloaded since.
+            let streamed = self.study.streams.lock().is_ok_and(|mut streams| streams.remove(&id).is_some());
             if let Ok(mut line_up) = self.study.line_up.lock() {
                 line_up.files.insert(id, (path.to_string(), item.open.clone()));
+                if streamed {
+                    line_up.stocked.remove(&id);
+                    line_up.looked_at.remove(&id);
+                }
             }
             return Ok(item);
         }
@@ -801,11 +810,19 @@ impl Handle {
             }
         }
         let cache = self.cache.clone();
+        let known = self.study.streams.lock().ok().and_then(|streams| streams.get(&id).cloned());
         let server = self.net()?;
+        if let Some(track) = known.filter(|track| track.is_from(&server.net, &spec)) {
+            // Still to come: it keeps what was fetched of it.
+            return Ok(track.item(id));
+        }
         let track = StreamTrack::new(&server.net, &cache, spec, options);
         let item = track.item(id);
         if let Ok(mut streams) = self.study.streams.lock() {
             streams.insert(id, track);
+        }
+        if let Ok(mut line_up) = self.study.line_up.lock() {
+            line_up.files.remove(&id);
         }
         Ok(item)
     }
@@ -987,7 +1004,7 @@ impl Handle {
             "set_upcoming" => {
                 let items = self.items(&command["items"])?;
                 let ids: Vec<u64> = items.iter().map(|item| item.id).collect();
-                self.player.set_upcoming(items);
+                self.player.set_upcoming(command["after"].as_u64(), items);
                 self.study.line_up(None, ids.into_iter());
             }
             "precache" => {
