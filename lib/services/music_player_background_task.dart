@@ -16,6 +16,7 @@ import 'package:finamp/services/current_track_metadata_provider.dart';
 import 'package:finamp/services/item_by_id_provider.dart';
 import 'package:finamp/services/favorite_provider.dart';
 import 'package:finamp/services/finamp_user_helper.dart';
+import 'package:finamp/services/interrupted_playback.dart';
 import 'package:finamp/services/playback_history_service.dart';
 import 'package:finamp/services/queue_service.dart';
 import 'package:finamp/services/radio_service_helper.dart' as radio_service_helper;
@@ -177,6 +178,25 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
   late final BehaviorSubject<FadeState> fadeState;
 
   final outputSwitcherChannel = MethodChannel('com.unicornsonlsd.finamp/output_switcher');
+
+  /// Whether interruptions are handled here, and not by the player: when the volume is not to be reduced for them, and on
+  /// Android, where the playback service has to know of them.
+  static bool get _handlesInterruptions =>
+      Platform.isAndroid || !FinampSettingsHelper.finampSettings.duckOnAudioInterruption;
+
+  late final InterruptedPlayback _interrupted = InterruptedPlayback(
+    isPlaying: () => _player.playing,
+    // The guard after a skip is there for the buttons of a headset.
+    pause: () {
+      _lastSkipCommandAt = null;
+      pause(disableFade: FinampSettingsHelper.finampSettings.duckOnAudioInterruption);
+    },
+    play: () {
+      _lastSkipCommandAt = null;
+      play(disableFade: FinampSettingsHelper.finampSettings.duckOnAudioInterruption);
+    },
+    onAndroid: Platform.isAndroid,
+  );
 
   /// Some Bluetooth headsets send skip and pause/play media button events in
   /// very quick succession for a double-tap skip gesture. This guard ignores a
@@ -440,51 +460,21 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
     );
 
     AudioSession.instance.then((session) {
-      bool wasPlayingBeforeInterruption = false;
       session.interruptionEventStream.listen((event) {
-        bool customInterruptionHandlingNeeded = !FinampSettingsHelper.finampSettings.duckOnAudioInterruption;
-        if (!customInterruptionHandlingNeeded) {
+        if (!_handlesInterruptions) return;
+        if (event.type == AudioInterruptionType.duck) {
+          // There is no beginning of one to handle: ducking is disabled then, or the system does it.
+          // Unducking won't hurt, and ensures we never become stuck in a ducked state.
+          if (!event.begin) _volume.unduck();
           return;
         }
-        if (event.begin) {
-          switch (event.type) {
-            case AudioInterruptionType.duck:
-              // if we are in here, then ducking should be disabled anyway, so this is a no-op
-              break;
-            case AudioInterruptionType.pause:
-            case AudioInterruptionType.unknown:
-              // Another app started playing audio and we should pause.
-              wasPlayingBeforeInterruption = _player.playing;
-              pause();
-              break;
-          }
-        } else {
-          switch (event.type) {
-            case AudioInterruptionType.duck:
-              // The interruption ended and we should unduck.
-              // keeping this in here won't hurt, and ensures we never become stuck in a ducked state
-              _volume.unduck();
-              break;
-            case AudioInterruptionType.pause:
-              // The interruption ended and we should resume.
-              if (wasPlayingBeforeInterruption) {
-                play();
-              }
-              break;
-            case AudioInterruptionType.unknown:
-              // The interruption ended but we should not resume.
-              break;
-          }
-        }
+        // Music that fades away already, for the sleep timer or a pause, does not come back after a call.
+        final fadesAway = (_sleepFade?.isActive ?? false) || fadeState.value.fadeDirection == FadeDirection.fadeOut;
+        _interrupted.onInterruption(event, goesOn: !fadesAway);
       });
       session.becomingNoisyEventStream.listen((_) {
         // The user unplugged/disconnected the headphones/speaker/car, so we should pause ~~or lower~~ the volume.
-        if (FinampSettingsHelper.finampSettings.duckOnAudioInterruption) {
-          // if this is enabled, we let the [AudioPlayer] handle this automatically, via [handleInterruptions]
-        } else {
-          // if ducking is disabled, the audio player doesn't handle interruptions on its own, so we need to make sure to pause
-          pause();
-        }
+        if (_handlesInterruptions) _interrupted.pause();
       });
       session.devicesChangedEventStream.listen((event) {
         _outputLogger.info('Devices added:   ${event.devicesAdded}');
@@ -494,7 +484,7 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
 
     _player = AudioPlayer(
       maxSkipsOnError: 0,
-      handleInterruptions: FinampSettingsHelper.finampSettings.duckOnAudioInterruption,
+      handleInterruptions: !_handlesInterruptions,
       androidAudioOffloadPreferences: AndroidAudioOffloadPreferences(
         audioOffloadMode: FinampSettingsHelper.finampSettings.forceAudioOffloadingOnAndroid
             ? AndroidAudioOffloadMode.enabled
@@ -755,6 +745,7 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
     if (_shouldIgnorePlayPauseAfterRecentSkip) {
       return;
     }
+    _interrupted.playedByRequest();
     if (RustyAmpJustAudio.isActive) {
       // The engine fades in by itself.
       if (_sleepFade != null) {
@@ -796,6 +787,7 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
     if (_shouldIgnorePlayPauseAfterRecentSkip) {
       return;
     }
+    _interrupted.pausedByRequest();
     if (RustyAmpJustAudio.isActive) {
       // And out. If it was fading for the sleep timer it stays where it got to until it plays again.
       _sleepFade?.cancel();
@@ -931,6 +923,7 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
       }
       clearSleepTimer();
 
+      _interrupted.pausedByRequest();
       await _player.stop();
     } catch (e) {
       _audioServiceBackgroundTaskLogger.severe(e);

@@ -272,6 +272,18 @@ public class AudioService extends MediaBrowserServiceCompat {
      * for, or that hands it to hardware which needs nobody awake, sets this to false.
      */
     static volatile boolean holdsWakeLock = true;
+    /**
+     * Finamp: whether playback comes out of this pause by itself, as after a call. The service then stays in the
+     * foreground: from the background it could not come back there, and Android 17 mutes an app that is not.
+     */
+    private static boolean resumesByItself;
+
+    static void setResumesByItself(boolean resumes) {
+        resumesByItself = resumes;
+        if (!resumes && instance != null && !instance.playing) {
+            instance.exitPlayingState();
+        }
+    }
     private MediaSessionCompat mediaSession;
     private MediaSessionCallback mediaSessionCallback;
     private List<MediaControl> controls = new ArrayList<>();
@@ -360,6 +372,7 @@ public class AudioService extends MediaBrowserServiceCompat {
     }
 
     public void stop() {
+        setResumesByItself(false);
         deactivateMediaSession();
         stopSelf();
     }
@@ -710,6 +723,7 @@ public class AudioService extends MediaBrowserServiceCompat {
     }
 
     private void enterPlayingState() {
+        resumesByItself = false;
         ContextCompat.startForegroundService(this, new Intent(AudioService.this, AudioService.class));
         if (!mediaSession.isActive())
             mediaSession.setActive(true);
@@ -721,7 +735,11 @@ public class AudioService extends MediaBrowserServiceCompat {
 
     private void exitPlayingState() {
         if (config.androidStopForegroundOnPause) {
-            exitForegroundState();
+            if (resumesByItself) {
+                releaseWakeLock();
+            } else {
+                exitForegroundState();
+            }
         }
     }
 

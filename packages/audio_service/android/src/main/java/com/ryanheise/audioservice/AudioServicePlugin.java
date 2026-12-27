@@ -277,6 +277,15 @@ public class AudioServicePlugin implements FlutterPlugin, ActivityAware {
                 result.notImplemented();
             }
         });
+        // Finamp: see AudioService.resumesByItself.
+        new MethodChannel(binding.getBinaryMessenger(), "com.unicornsonlsd.finamp/interrupted_playback").setMethodCallHandler((call, result) -> {
+            if (call.method.equals("setResumesByItself")) {
+                AudioService.setResumesByItself(Boolean.TRUE.equals(call.arguments));
+                result.success(null);
+            } else {
+                result.notImplemented();
+            }
+        });
         flutterPluginBinding = binding;
         clientInterface = new ClientInterface(flutterPluginBinding.getBinaryMessenger());
         clientInterface.setContext(flutterPluginBinding.getApplicationContext());

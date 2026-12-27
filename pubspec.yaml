@@ -73,7 +73,7 @@ dependencies:
   # Also added https://github.com/ryanheise/audio_service/pull/1177
   # - Attempts to fix media controls becooming unressponsive on Android 17
   # A copy of https://github.com/finamp-app/audio_service at cb680333867d7885602af41cbfe53ba12bf00f07, with a switch
-  # for the wake lock it holds while playing (search it for "Finamp:").
+  # for the wake lock it holds while playing, and which stays in the foreground during a call (search it for "Finamp:").
   audio_service:
     path: packages/audio_service
   audio_service_mpris: ^0.2.0
