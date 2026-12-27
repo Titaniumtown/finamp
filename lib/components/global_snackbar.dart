@@ -56,6 +56,10 @@ class GlobalSnackbar {
 
   static Timer? _timer;
 
+  /// How many messages wait for there to be a screen to show them on.
+  @visibleForTesting
+  static int get waiting => _queue.length;
+
   // Tracks currently displayed network error keys for dedup while any matching snackbar is visible.
   static final Set<String> _activeErrorKeys = <String>{};
 

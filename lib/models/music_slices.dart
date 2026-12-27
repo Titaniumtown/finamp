@@ -6,7 +6,6 @@
 
 import 'dart:math';
 
-import '../extensions/list.dart';
 import '../services/item_helper.dart';
 import 'finamp_models.dart';
 import 'jellyfin_models.dart';
@@ -47,21 +46,12 @@ final class BasePlayableSlice extends PlayableSlice {
     );
   }
 
-  BasePlayableSlice fromIndex(int newIndex, {int? limit}) {
-    newIndex = newIndex.clamp(0, max(0, items.length - 1));
-    if (limit == null) {
-      return BasePlayableSlice(items: items, startingIndex: newIndex, source: source, shuffleState: shuffleState);
-    }
-
-    final excess = limit - (items.length - newIndex);
-    final preTracks = excess.clamp(0, newIndex);
-
-    return BasePlayableSlice(
-      items: items.safeSliceByLength(newIndex - preTracks, min(newIndex + limit, items.length)),
-      startingIndex: preTracks,
-      source: source,
-      shuffleState: shuffleState,
-    );
+  /// Which [limit] of [length] tracks to take to play the one at [index] and what follows it: the first to take, and
+  /// where the one to play is among them. A few before it come along, to go back to, and more where not enough follow.
+  static (int start, int index) windowAround(int index, {required int length, required int limit}) {
+    final spare = limit - (length - index);
+    final before = min(index, max(spare, min(20, limit ~/ 10)));
+    return (index - before, before);
   }
 
   @override
@@ -171,7 +161,7 @@ class PreCachedPlayableSlice extends PlayableSlice {
     }
     return BasePlayableSlice(
       items: items,
-      startingIndex: 0,
+      startingIndex: shuffleState == SliceShuffleState.preShuffled ? 0 : startingOffset,
       source: source,
       shuffleState: shuffleState,
     ).resolve(preShuffle: preShuffle);

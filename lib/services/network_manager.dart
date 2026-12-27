@@ -48,7 +48,7 @@ Future<void> startNetworkAutomation() async {
 
     _networkAutomationLogger.info('Setting active server to ${isLocal ? 'local' : 'public'}');
     user.update(newIsLocal: isLocal);
-    // What comes next is fetched from there.
+    // All that is fetched from here on comes from there, what is on its way included.
     RustyAmpJustAudio.refresh(tracks: false);
     _schedulePlayOnReconnect();
   }, fireImmediately: true);

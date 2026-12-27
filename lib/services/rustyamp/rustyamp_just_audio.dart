@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
+import 'package:audio_service/audio_service.dart' show MediaItem;
 import 'package:finamp/models/finamp_models.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -38,10 +39,23 @@ class RustyAmpJustAudio extends JustAudioPlatform {
     final platform = JustAudioPlatform.instance;
     if (platform is RustyAmpJustAudio) {
       for (final player in platform._players.values) {
-        player._engine.command({"op": "network", ..._network});
+        void tell() => player._engine.command({"op": "network", ..._network});
+        player._ways.clear();
+        // What is to be waited for, and what is passed over, depends on it. What is not to be fetched has to be off its
+        // list by the time the engine can.
+        if (!online) tell();
+        if (player._current != null) player._syncUpcoming(queueChanged: false);
+        if (online) tell();
+        player._passOn();
       }
     }
   }
+
+  /// Whether there is a connection, as last said by [setNetwork]: null if nothing was said yet.
+  static bool? get online => _network["online"] as bool?;
+
+  /// Whether what is fetched is paid for by the byte.
+  static bool get metered => _network["metered"] == true;
 
   static Map<String, dynamic> _power = {"in_sight": true, "offload": false};
 
@@ -70,6 +84,24 @@ class RustyAmpJustAudio extends JustAudioPlatform {
   /// [syncLevels] is called or the queue changes.
   static Map<String, double>? Function(dynamic tag, dynamic before, dynamic after)? levelOf;
 
+  /// Where a track is to be had, given what the app attached to it: the file it has been downloaded to, and whether it
+  /// may be streamed otherwise. Asked when a track comes up, and again after [refresh] was told that this may have
+  /// changed. Null for a track the app knows nothing of: that is played from the address in the queue.
+  ///
+  /// Tracks that are neither downloaded nor in the engine's cache nor to be streamed stay in the queue and are passed
+  /// over until they can be had.
+  static ({String? path, bool mayStream})? Function(dynamic tag)? placeOf;
+
+  /// Called when what the listener asked for, or what comes next, cannot be had at the moment.
+  static void Function()? onOutOfReach;
+
+  /// Whether the engine has all of a track of the Jellyfin server in its cache.
+  static bool isKept(MediaItem item) {
+    final platform = JustAudioPlatform.instance;
+    if (platform is! RustyAmpJustAudio || platform._players.isEmpty) return false;
+    return platform._players.values.first._isKept(item);
+  }
+
   /// Asks [levelOf] again for the tracks the engine has, and tells it
   /// what has changed. The track that is playing glides to its new gain.
   static void syncLevels() {
@@ -86,18 +118,21 @@ class RustyAmpJustAudio extends JustAudioPlatform {
 
   /// Has the engine take up settings that have changed: what [server]
   /// gives and, with [tracks], what is said of the tracks that have not
-  /// started yet (their gains).
-  static void refresh({bool tracks = true}) {
+  /// started yet (their gains). With [places] it is looked at anew where
+  /// the tracks to come are to be had ([placeOf]). What plays goes on.
+  static void refresh({bool tracks = true, bool places = false}) {
     final platform = JustAudioPlatform.instance;
     if (platform is RustyAmpJustAudio) {
       for (final player in platform._players.values) {
         if (player._sent.isEmpty) continue;
         final elsewhere = player._sendServer();
         if (elsewhere) player._upcoming = [];
-        if (tracks || elsewhere) {
+        if (places) player._ways.clear();
+        if (tracks || elsewhere || places) {
           player._syncUpcoming();
           player._syncLevels();
         }
+        if (places) player._passOn();
       }
     }
   }
@@ -232,8 +267,14 @@ class _Entry {
   }();
 }
 
+/// How a track can be had: as a file, over the network, from what the engine keeps of earlier streams, or not at all
+/// at the moment.
+enum _Means { file, stream, kept, none }
+
+typedef _Way = ({_Means means, String? path});
+
 /// See [RustyAmpPlayer._inOrder].
-typedef _InOrder = ({List<_Entry> entries, Map<_Entry, int> places});
+typedef _InOrder = ({List<int> order, List<_Entry> entries, Map<_Entry, int> places});
 
 class RustyAmpPlayer extends AudioPlayerPlatform {
   RustyAmpPlayer(super.id, this._engine, this._server) {
@@ -312,18 +353,89 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
   // ---- The queue as it will play ----
 
   /// The indexes of [_playlist] in the order they play.
-  List<int> get _order => _shuffling && _shuffleOrder.length == _playlist.length
-      ? _shuffleOrder
-      : List.generate(_playlist.length, (i) => i);
+  List<int> get _order => _inOrder.order;
 
   /// Where [_current] is in [_order], or null if it is not in the queue.
-  int? get _place {
-    final current = _current;
-    if (current == null) return null;
-    final index = _playlist.indexOf(current);
-    if (index < 0) return null;
-    final place = _order.indexOf(index);
-    return place < 0 ? null : place;
+  int? get _place => _inOrder.places[_current];
+
+  final Map<_Entry, _Way> _ways = {};
+
+  /// The way each entry was last handed to the engine.
+  final Map<_Entry, _Way> _handedAs = Map.identity();
+
+  /// How [entry] can be had. Looked up once, and again when [RustyAmpJustAudio.refresh] says so.
+  _Way _wayTo(_Entry entry) => _ways[entry] ??= () {
+    final source = entry.source;
+    if (source is! UriAudioSourceMessage) return (means: _Means.file, path: "");
+    final place = RustyAmpJustAudio.placeOf?.call(source.tag);
+    final uri = Uri.parse(source.uri);
+    final path = place != null ? place.path : (uri.isScheme("file") ? uri.toFilePath() : null);
+    if (path != null) return (means: _Means.file, path: path);
+    if (place?.mayStream ?? true) return (means: _Means.stream, path: null);
+    final tag = source.tag;
+    return (means: tag is FinampQueueItem && _isKept(tag.item) ? _Means.kept : _Means.none, path: null);
+  }();
+
+  bool _isHere(_Entry entry) => _wayTo(entry).means != _Means.none;
+
+  bool _isKept(MediaItem item) {
+    final described = _jellyfin(item);
+    if (described == null) return false;
+    try {
+      _sendServer();
+      final answer = _engine.query({
+        "q": "here",
+        "items": [
+          {"jellyfin": described},
+        ],
+      });
+      return (answer["here"] as List).first as bool;
+    } on RustyAmpException {
+      return false;
+    }
+  }
+
+  /// The first entry that can be had from [place] in the order of play on, or with [step] -1 back.
+  _Entry? _nearest(int place, [int step = 1]) {
+    final entries = _inOrder.entries;
+    for (var i = place; i >= 0 && i < entries.length; i += step) {
+      if (_isHere(entries[i])) return entries[i];
+    }
+    return null;
+  }
+
+  /// It is the turn of [_current], and it cannot be had.
+  bool _parked = false;
+
+  /// Stops at [entry], which is out of reach, as is all that follows it.
+  void _park(_Entry entry) {
+    final wasPlaying = _playing;
+    _current = entry;
+    _upcoming = [];
+    _firstLiveId = _nextId;
+    _parked = true;
+    _playing = false;
+    _engine.command({"op": "pause"});
+    _state = ProcessingStateMessage.ready;
+    _jumpedTo = null;
+    _lastPosition = Duration.zero;
+    _dataController.add(PlayerDataMessage(playing: false));
+    if (wasPlaying) RustyAmpJustAudio.onOutOfReach?.call();
+  }
+
+  /// Goes on to the next track that is here when the playing one has come to a halt for want of a connection, and is
+  /// not to be waited for any longer.
+  void _passOn() {
+    final (current, place) = (_current, _place);
+    if (current == null || place == null || _parked || !_playing) return;
+    // It has run dry, or has not even begun.
+    if (_state != ProcessingStateMessage.buffering && !_awaitingNewQueue) return;
+    if (RustyAmpJustAudio._network["online"] == true) return;
+    if (_isHere(current)) return;
+    final next = _nearest(place + 1);
+    if (next == null) return;
+    _start(next, Duration.zero);
+    _emit();
   }
 
   /// What plays after [_current], as far as the engine is told.
@@ -334,18 +446,25 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
     if (_loopMode == LoopModeMessage.one) {
       return List.filled(_lookAhead, current);
     }
-    final order = _order;
+    final entries = _inOrder.entries;
     final after = <_Entry>[];
-    for (var step = 1; step <= _lookAhead && step <= order.length; step++) {
+    final passedOver = <_Entry>[];
+    for (var step = 1; after.length < _lookAhead && step <= entries.length; step++) {
       var next = place + step;
       if (_loopMode == LoopModeMessage.all) {
-        next %= order.length;
-      } else if (next >= order.length) {
+        next %= entries.length;
+      } else if (next >= entries.length) {
         break;
       }
-      after.add(_playlist[order[next]]);
+      final entry = entries[next];
+      if (_isHere(entry)) {
+        after.add(entry);
+      } else if (passedOver.length < _lookAhead) {
+        passedOver.add(entry);
+      }
     }
-    return after;
+    // With nothing else to play and no connection the engine waits for those: it goes on as soon as there is one.
+    return after.isEmpty && RustyAmpJustAudio._network["online"] != true ? passedOver : after;
   }
 
   /// What the engine is told of [entry], with what is known of its
@@ -376,11 +495,16 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
     return source is UriAudioSourceMessage ? source.tag : null;
   }
 
-  /// The queue in the order it plays, and where each entry stands in that: made once for all that is asked of it.
-  _InOrder get _inOrder {
-    final entries = [for (final index in _order) _playlist[index]];
-    return (entries: entries, places: {for (final (place, entry) in entries.indexed) entry: place});
-  }
+  /// The queue in the order it plays, and where each entry stands in that. Made once and kept until the queue changes:
+  /// it is looked at whenever anything happens, and the queue may be long.
+  _InOrder get _inOrder => _inOrderNow ??= () {
+    final order = _shuffling && _shuffleOrder.length == _playlist.length
+        ? _shuffleOrder
+        : List.generate(_playlist.length, (i) => i);
+    final entries = [for (final index in order) _playlist[index]];
+    return (order: order, entries: entries, places: {for (final (place, entry) in entries.indexed) entry: place});
+  }();
+  _InOrder? _inOrderNow;
 
   /// The loudness of [entry] where it stands in the queue.
   Map<String, double>? _levelOf(_Entry entry, _InOrder order) {
@@ -436,31 +560,36 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
     if (source is! UriAudioSourceMessage) {
       return {"id": id, "path": ""};
     }
-    final uri = Uri.parse(source.uri);
-    if (uri.isScheme("file")) {
-      return {"id": id, "path": uri.toFilePath()};
+    final way = _handedAs[entry] = _wayTo(entry);
+    if (way.path != null) {
+      return {"id": id, "path": way.path};
     }
     final tag = source.tag;
-    if (tag is FinampQueueItem && _fromJellyfin) {
-      final item = tag.item.extras?["itemJson"];
-      if (item is Map && item["Id"] is String) {
-        final sources = item["MediaSources"];
-        final file = sources is List && sources.isNotEmpty && sources.first is Map ? sources.first as Map : null;
-        final ticks = item["RunTimeTicks"];
-        return {
-          "id": id,
-          "jellyfin": {
-            "id": item["Id"],
-            "seconds": ticks is num ? ticks / 10000000 : tag.item.duration?.inMicroseconds.let((us) => us / 1000000),
-            "bits_per_second": file?["Bitrate"],
-            "container": file?["Container"] ?? item["Container"],
-            "revision": item["Etag"] ?? file?["ETag"],
-          },
-        };
-      }
+    final jellyfin = tag is FinampQueueItem && _fromJellyfin ? _jellyfin(tag.item) : null;
+    if (jellyfin != null) {
+      return {"id": id, "jellyfin": jellyfin, if (way.means == _Means.kept) "kept_only": true};
     }
     return {"id": id, "url": source.uri, "headers": source.headers ?? <String, String>{}};
   }
+
+  /// What the engine is told of a track of the Jellyfin server.
+  static Map<String, dynamic>? _jellyfin(MediaItem media) {
+    final item = media.extras?["itemJson"];
+    if (item is! Map || item["Id"] is! String) return null;
+    final sources = item["MediaSources"];
+    final file = sources is List && sources.isNotEmpty && sources.first is Map ? sources.first as Map : null;
+    final ticks = item["RunTimeTicks"];
+    return {
+      "id": item["Id"],
+      "seconds": ticks is num ? ticks / 10000000 : media.duration?.inMicroseconds.let((us) => us / 1000000),
+      "bits_per_second": file?["Bitrate"],
+      "container": file?["Container"] ?? item["Container"],
+      "revision": item["Etag"] ?? file?["ETag"],
+    };
+  }
+
+  /// Whose tracks they are, wherever the server is.
+  String? _account;
 
   bool _saidOutput = false;
 
@@ -478,8 +607,15 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
   /// they come from elsewhere now: what it was handed before is of no use then.
   bool _sendServer() {
     final server = _server();
-    _fromJellyfin = server["jellyfin"] is Map;
-    final elsewhere = _tell("configure", {"jellyfin": server["jellyfin"], "headers": server["headers"]});
+    final jellyfin = server["jellyfin"];
+    _fromJellyfin = jellyfin is Map;
+    // At another address it is still the same server: the engine carries on there with all it has.
+    final account = jsonEncode([
+      if (jellyfin is Map) {...jellyfin, "server": null},
+      server["headers"],
+    ]);
+    final elsewhere = _tell("configure", {"jellyfin": jellyfin, "headers": server["headers"]}) && account != _account;
+    _account = account;
     if (elsewhere) {
       // These are told to each server's connection.
       _sent.removeWhere((kind, _) => kind.startsWith("ceiling") || kind.startsWith("budget"));
@@ -559,6 +695,8 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
   void _start(_Entry entry, Duration position) {
     _sendServer();
     _sendAlbums();
+    _parked = false;
+    _handedAs.clear();
     _current = entry;
     _upcoming = _after();
     _firstLiveId = _nextId;
@@ -584,14 +722,15 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
   /// the queue, its order or a mode has changed.
   void _syncUpcoming({bool queueChanged = true}) {
     if (queueChanged) _sendAlbums();
-    if (_current != null && _place == null) {
-      // What was playing is no longer in the queue.
-      return;
-    }
+    // What was playing is no longer in the queue, or nothing is.
+    if (_parked || (_current != null && _place == null)) return;
     final after = _after();
     // What it has is still right, and all there is or enough for now.
     if ((_upcoming.length == after.length || (_upcoming.length >= _enough && _upcoming.length < after.length)) &&
-        Iterable<int>.generate(_upcoming.length, (i) => i).every((i) => after[i] == _upcoming[i])) {
+        Iterable<int>.generate(
+          _upcoming.length,
+          (i) => i,
+        ).every((i) => after[i] == _upcoming[i] && _handedAs[after[i]] == _wayTo(after[i]))) {
       _syncLevels();
       return;
     }
@@ -642,10 +781,19 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
         if (_state == ProcessingStateMessage.ready || _state == ProcessingStateMessage.buffering) {
           _state = event["waiting"] == true ? ProcessingStateMessage.buffering : ProcessingStateMessage.ready;
           _emit();
+          _passOn();
         }
       case "queue_ended":
         _upcoming = [];
-        _state = ProcessingStateMessage.completed;
+        final (place, entries) = (_place, _inOrder.entries);
+        final next = place == null
+            ? null
+            : entries.elementAtOrNull(_loopMode == LoopModeMessage.all ? (place + 1) % entries.length : place + 1);
+        if (next != null && !_isHere(next)) {
+          _park(next);
+        } else {
+          _state = ProcessingStateMessage.completed;
+        }
         _emit();
       case "error":
         _logger.warning("RustyAmp could not play a track: ${event["kind"]}: ${event["message"]}");
@@ -721,8 +869,8 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
 
   void _emit() {
     if (_released) return;
-    final current = _current;
-    final index = current == null ? -1 : _playlist.indexOf(current);
+    final place = _place;
+    final index = place == null ? -1 : _order[place];
     final duration = _duration;
     var position = _state == ProcessingStateMessage.completed && duration != null ? duration : _position;
     if (duration != null && position > duration) position = duration;
@@ -757,6 +905,9 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
       _playlist = [_Entry(message)];
       _shuffleOrder = [0];
     }
+    _inOrderNow = null;
+    _ways.clear();
+    _parked = false;
     _current = null;
     _upcoming = [];
     if (_playlist.isEmpty) {
@@ -766,17 +917,35 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
       return LoadResponse(duration: null);
     }
     final index = (request.initialIndex ?? (_shuffling ? _order.first : 0)).clamp(0, _playlist.length - 1);
-    _engine.command({"op": _playing ? "resume" : "pause"});
-    _start(_playlist[index], request.initialPosition ?? Duration.zero);
+    final wanted = _playlist[index];
+    final place = _inOrder.places[wanted]!;
+    final entry = _nearest(place) ?? _nearest(place, -1);
+    if (entry == null) {
+      _park(wanted);
+    } else {
+      _engine.command({"op": _playing ? "resume" : "pause"});
+      _start(entry, entry == wanted ? request.initialPosition ?? Duration.zero : Duration.zero);
+    }
     _emit();
     return LoadResponse(duration: _duration);
   }
 
   @override
   Future<PlayResponse> play(PlayRequest request) async {
+    if (_parked) {
+      final entry = _nearest(_place ?? 0);
+      if (entry == null) {
+        _dataController.add(PlayerDataMessage(playing: false));
+        RustyAmpJustAudio.onOutOfReach?.call();
+        _emit();
+        return PlayResponse();
+      }
+      _start(entry, Duration.zero);
+    }
     _playing = true;
     _engine.command({"op": "resume"});
     _emit();
+    _passOn();
     return PlayResponse();
   }
 
@@ -794,10 +963,23 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
   @override
   Future<SeekResponse> seek(SeekRequest request) async {
     final index = request.index;
-    final position = request.position ?? Duration.zero;
-    final target = index != null && index >= 0 && index < _playlist.length ? _playlist[index] : _current;
-    if (target == null) return SeekResponse();
-    if (target != _current || _state == ProcessingStateMessage.completed || _place == null) {
+    var position = request.position ?? Duration.zero;
+    final wanted = index != null && index >= 0 && index < _playlist.length ? _playlist[index] : _current;
+    if (wanted == null) return SeekResponse();
+    var target = wanted;
+    if ((_parked || wanted != _current) && !_isHere(wanted)) {
+      // The next one that is here, in the direction it went.
+      final place = _inOrder.places[wanted]!;
+      final near = _nearest(place, place < (_place ?? 0) ? -1 : 1);
+      if (near == null) {
+        RustyAmpJustAudio.onOutOfReach?.call();
+        _emit();
+        return SeekResponse();
+      }
+      target = near;
+      position = Duration.zero;
+    }
+    if (_parked || target != _current || _state == ProcessingStateMessage.completed || _place == null) {
       _start(target, position);
     } else {
       _engine.command({"op": "seek", "position_ms": position.inMilliseconds});
@@ -862,6 +1044,7 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
   @override
   Future<SetShuffleModeResponse> setShuffleMode(SetShuffleModeRequest request) async {
     _shuffling = request.shuffleMode != ShuffleModeMessage.none;
+    _inOrderNow = null;
     _dataController.add(PlayerDataMessage(shuffleMode: request.shuffleMode));
     _syncUpcoming();
     return SetShuffleModeResponse();
@@ -872,6 +1055,7 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
     final message = request.audioSourceMessage;
     if (message is ConcatenatingAudioSourceMessage) {
       _shuffleOrder = message.shuffleOrder;
+      _inOrderNow = null;
     }
     _syncUpcoming();
     return SetShuffleOrderResponse();
@@ -881,6 +1065,7 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
   Future<ConcatenatingInsertAllResponse> concatenatingInsertAll(ConcatenatingInsertAllRequest request) async {
     _playlist.insertAll(request.index, request.children.map(_Entry.new));
     _shuffleOrder = request.shuffleOrder;
+    _inOrderNow = null;
     _syncUpcoming();
     _emit();
     return ConcatenatingInsertAllResponse();
@@ -891,6 +1076,7 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
     final place = _place;
     _playlist.removeRange(request.startIndex, request.endIndex);
     _shuffleOrder = request.shuffleOrder;
+    _inOrderNow = null;
     if (_current != null && _place == null) {
       // The playing track was taken out: the one that took its place
       // plays, or the last one if there is none after it.
@@ -899,8 +1085,13 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
         _upcoming = [];
         _engine.command({"op": "stop"});
       } else {
-        final order = _order;
-        _start(_playlist[order[min(place ?? 0, order.length - 1)]], Duration.zero);
+        final to = min(place ?? 0, _playlist.length - 1);
+        final entry = _nearest(to) ?? _nearest(to, -1);
+        if (entry == null) {
+          _park(_inOrder.entries[to]);
+        } else {
+          _start(entry, Duration.zero);
+        }
       }
     } else {
       _syncUpcoming();
@@ -914,6 +1105,7 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
     final moved = _playlist.removeAt(request.currentIndex);
     _playlist.insert(request.newIndex, moved);
     _shuffleOrder = request.shuffleOrder;
+    _inOrderNow = null;
     _syncUpcoming();
     _emit();
     return ConcatenatingMoveResponse();

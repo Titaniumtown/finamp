@@ -5,6 +5,7 @@ import 'package:finamp/l10n/app_localizations.dart';
 import 'package:finamp/models/finamp_models.dart';
 import 'package:finamp/services/finamp_user_helper.dart';
 import 'package:finamp/services/queue_service.dart';
+import 'package:finamp/services/rustyamp/rustyamp_just_audio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:get_it/get_it.dart';
@@ -21,6 +22,9 @@ enum SourceChangeType { toLocalUrl, toRemoteUrl, toOffline, toOnline, toDirectPl
 enum NetworkQueueReloadAction { none, automatic, manualPrompt, manualLossLimitExceeded }
 
 NetworkQueueReloadAction decideNetworkQueueReloadAction(SourceChangeType event, FinampQueueInfo queueInfo) {
+  // RustyAmp takes each track from where it is to be had when its turn comes.
+  if (RustyAmpJustAudio.isActive) return NetworkQueueReloadAction.none;
+
   // Returning online does not alter the active queue: Finamp already prefers
   // downloaded tracks, so there is nothing to reload.
   if (event == SourceChangeType.toOnline) return NetworkQueueReloadAction.none;
@@ -166,6 +170,17 @@ class DataSourceService {
     _dataSourceServiceLogger.finest("Connectivity Change Triggered, event is '$event'");
 
     final queueInfo = queueService.getQueue();
+
+    if (RustyAmpJustAudio.isActive) {
+      // The queue stays as it is, and so does what plays. Only what comes next may come from elsewhere.
+      if (event == SourceChangeType.toDirectPlay || event == SourceChangeType.toTranscoding) {
+        for (final track in queueInfo.fullQueue) {
+          track.item.extras?["shouldTranscode"] = event == SourceChangeType.toTranscoding;
+        }
+      }
+      RustyAmpJustAudio.refresh(places: true);
+      return;
+    }
 
     switch (event) {
       case SourceChangeType.toLocalUrl:

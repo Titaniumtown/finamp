@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use rustyamp::error::ErrorKind;
 use rustyamp::net::stream::{Delivery, StreamEvent, StreamOptions, StreamSource, StreamSpec, StreamTrack, Variant, Why};
-use rustyamp::net::{Net, NetOptions, Request};
+use rustyamp::net::{Net, NetOptions, Network, Request};
 use rustyamp::source::PcmSource;
 use rustyamp::store::{Namespace, Store};
 use server::Server;
@@ -451,4 +451,23 @@ fn a_track_at_any_rate_comes_out_on_the_frame() {
             assert!(off < 0.001, "{rate} to {out}: off by {off}");
         }
     }
+}
+
+/// Away from every network, a track that is here in a lesser quality
+/// plays in that, and does not wait for the file.
+#[test]
+fn without_a_connection_what_is_here_is_played_whatever_its_quality() {
+    let rig = rig("offline-lesser", 8.0);
+    assert!(rig.cache.put("low", &wav(8_000, 0.0, 8.0)));
+    let mut spec = rig.spec();
+    spec.variants[2].cache_key = Some("low".into());
+    let track = StreamTrack::new(&rig.net, &rig.cache, spec, rig.options());
+    rig.net.set_network(Network { online: false, ..Network::default() });
+    let started = Instant::now();
+    let mut source = track.open(RATE).unwrap();
+    let mut audio = vec![0.0f32; 9600];
+    assert_eq!(source.read(&mut audio), 4800);
+    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    assert!(rig.server.hits().is_empty());
+    assert_eq!(rig.played()[0].0, "low");
 }

@@ -267,7 +267,9 @@ impl Feed {
         let control = Arc::new(Control::new(net.next_serial()));
         let wake = control.clone();
         filler.on_wait(move || wake.wake());
-        Ok(Self { filler: Arc::new(filler), bytes, control, net: net.clone() })
+        let filler = Arc::new(filler);
+        net.fills(&filler);
+        Ok(Self { filler, bytes, control, net: net.clone() })
     }
 
     /// The bytes, for a decoder. A reader that has to wait gets the
@@ -374,7 +376,7 @@ async fn begin(
     let patience = net.options().connect_timeout + net.options().quiet_timeout;
     // Over HTTP/3 where the server has been shown to answer over it.
     #[cfg(feature = "http3")]
-    let server = quic::server_of(&request.url);
+    let server = quic::server_of(&net.address(&request.url));
     #[cfg(feature = "http3")]
     let over_quic = server.as_deref().is_some_and(|server| net.quic(server) == Some(super::Quic::Works));
     #[cfg(feature = "http3")]
@@ -933,6 +935,8 @@ async fn fetch_ranges(net: Net, request: Request, filler: Arc<Filler>, control: 
                     moved = Box::pin(net.0.line.renewed.notified());
                     continue;
                 }
+                // Nothing has come from the old address yet, and nothing may.
+                () = net.readdressed() => continue,
             };
             match begun {
                 Ok(begun) => {
@@ -1082,7 +1086,11 @@ async fn timed(net: Net, request: Request, filler: Arc<Filler>, control: Arc<Con
             started = Instant::now();
             continue;
         }
-        match begin(&net, &request, None, None, &control).await {
+        let begun = tokio::select! {
+            begun = begin(&net, &request, None, None, &control) => begun,
+            () = net.readdressed() => continue,
+        };
+        match begun {
             Ok(begun) => break begun,
             Err(Stop::Fatal(error)) => {
                 filler.fail(error);
@@ -1692,6 +1700,55 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(1));
             assert!(feed.failed());
         }
+    }
+
+    #[test]
+    fn closing_leaves_nobody_waiting() {
+        let rig = rig("closing");
+        rig.server.file("/a", bytes(2_000_000));
+        rig.server.set_rate(100_000);
+        let fetch = |key| Feed::ranged(&rig.net, &rig.cache, key, true, Request::get(rig.server.url("/a"))).unwrap();
+        let feed = fetch("a");
+        let mut reader = feed.reader();
+        let waiting = std::thread::spawn(move || reader.read_at(1_900_000, &mut [0u8; 1000]).is_err());
+        until("it to wait", || feed.filler.awaited());
+        let since = Instant::now();
+        rig.net.close();
+        assert!(waiting.join().unwrap());
+        // And whoever comes later.
+        assert!(fetch("b").reader().read_at(1_900_000, &mut [0u8; 1000]).is_err());
+        assert!(since.elapsed() < Duration::from_secs(1), "{:?}", since.elapsed());
+    }
+
+    #[test]
+    fn a_fetch_carries_on_where_the_server_is_reached_now() {
+        let rig = rig("readdressed");
+        let data = bytes(2_000_000);
+        rig.server.file("/a", data.clone());
+        rig.server.set_rate(2_000_000);
+        let elsewhere = Server::start();
+        elsewhere.file("/jf/a", data.clone());
+        let feed = Feed::ranged(&rig.net, &rig.cache, "a", true, Request::get(rig.server.url("/a"))).unwrap();
+        until("some of it to be here", || feed.filler.have_bytes() > 300_000);
+        // Out of the house: that address is dead, and then there is another.
+        let route = rig.server.file("/a", data.clone());
+        route.faults.lock().unwrap().statuses.extend([503; 100]);
+        let home = rig.server.url("");
+        rig.net.network_changed(None);
+        rig.net.0.line.renewed.notify_waiters();
+        until("it to be tried in vain", || rig.server.hits().len() >= 2);
+        rig.net.readdress(&home, &elsewhere.url("/jf/"));
+        assert!(read_all(feed.reader(), 0).unwrap() == data[..]);
+        let first = elsewhere.hits()[0].range.unwrap().0;
+        assert!(first >= 300_000, "it went on from where it was, not from {first}");
+        let sent = rig.server.sent() + elsewhere.sent();
+        assert!(sent < 2_300_000, "{sent}: next to nothing is fetched twice");
+        // And back again, for what was asked for at either.
+        assert_eq!(rig.net.address(&home), elsewhere.url("/jf"));
+        rig.net.readdress(&elsewhere.url("/jf"), &home);
+        assert_eq!(rig.net.address(&elsewhere.url("/jf/a?b")), rig.server.url("/a?b"));
+        assert_eq!(rig.net.address(&rig.server.url("/a")), rig.server.url("/a"));
+        assert_eq!(rig.net.address(&elsewhere.url("/jfx")), elsewhere.url("/jfx"));
     }
 
     #[test]

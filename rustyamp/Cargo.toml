@@ -103,6 +103,14 @@ inherits = "release"
 lto = "fat"
 codegen-units = 1
 
+# For the tests between edits: as fast as a release, but only what has
+# changed is compiled again.
+#   cargo test --profile quick
+[profile.quick]
+inherits = "release"
+incremental = true
+codegen-units = 256
+
 [[bin]]
 name = "rustyamp-stream"
 path = "src/bin/rustyamp-stream.rs"

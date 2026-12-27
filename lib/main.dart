@@ -342,6 +342,7 @@ Future<void> setupHive() async {
   await Future.wait([
     Hive.openBox<FinampSettings>("FinampSettings", path: dir.path),
     Hive.openBox<FinampStorableQueueInfo>("Queues", path: dir.path),
+    Hive.openBox<String>("QueuePlace", path: dir.path),
     Hive.openBox<OfflineListen>("OfflineListens", path: dir.path),
     Hive.openBox<RawThemeResult>("CachedThemes", path: dir.path),
   ]);

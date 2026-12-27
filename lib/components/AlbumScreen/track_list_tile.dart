@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:finamp/services/rustyamp/rustyamp_just_audio.dart';
 import 'package:finamp/components/AddToPlaylistScreen/add_to_playlist_button.dart';
 import 'package:finamp/components/global_snackbar.dart';
 import 'package:finamp/extensions/string.dart';
@@ -532,6 +533,8 @@ class TrackListItem extends ConsumerWidget {
             .stateProvider(DownloadStub.fromItem(type: DownloadItemType.track, item: baseItem))
             .select((value) => value.value?.isComplete ?? false),
       );
+      // In the queue, what was streamed before and is still kept plays as well.
+      if (!playable && queueItem != null) playable = RustyAmpJustAudio.isKept(queueItem!.item);
     } else {
       playable = true;
     }

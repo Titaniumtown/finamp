@@ -778,6 +778,22 @@
     "@clearNextUp": {
         "description": "Label for the action that deletes all tracks added to Next Up"
     },
+    "queueStartEmpty": "There is nothing to play here",
+    "@queueStartEmpty": {
+        "description": "Shown when playback of something without any tracks was asked for"
+    },
+    "queueStartNotDownloaded": "None of these tracks are downloaded",
+    "@queueStartNotDownloaded": {
+        "description": "Shown in offline mode when none of the tracks that were to be played are downloaded"
+    },
+    "queueOutOfReach": "The next tracks aren't downloaded and can't be played offline",
+    "@queueOutOfReach": {
+        "description": "Shown when playback stops, or a track is asked for, in offline mode and no track from there on is downloaded"
+    },
+    "queueStartFailed": "These tracks can't be played",
+    "@queueStartFailed": {
+        "description": "Shown when playback was asked for and none of the tracks could be prepared"
+    },
     "stopAndClearQueue": "Stop playback and clear queue",
     "@stopAndClearQueue": {
         "description": "Label for a button that stops playback and removes all tracks from the queue."

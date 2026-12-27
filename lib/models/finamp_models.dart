@@ -4117,12 +4117,15 @@ class FinampStorableQueueInfo extends FinampStorableQueueInfoLegacy {
     FinampQueueInfo info,
     int? seek,
     FinampPlaybackOrder? order,
-    List<int> shuffleOrder,
-  ) {
+    List<int> shuffleOrder, {
+    int? creation,
+  }) {
     final List<QueueItemSource> sourceList = [];
     final List<int> sourceIndexes = [];
 
     int addSource(QueueItemSource source) {
+      // Neighbours mostly have the same one.
+      if (sourceIndexes.isNotEmpty && identical(sourceList[sourceIndexes.last], source)) return sourceIndexes.last;
       final index = sourceList.indexOf(source);
       if (index >= 0) return index;
       sourceList.add(source);
@@ -4172,11 +4175,40 @@ class FinampStorableQueueInfo extends FinampStorableQueueInfoLegacy {
       currentTrackSeek: seek,
       packedNextUp: packIds(info.nextUp.map<BaseItemId>((track) => track.baseItemId).toList()),
       packedQueue: packIds(info.queue.map<BaseItemId>((track) => track.baseItemId).toList()),
-      creation: DateTime.now().millisecondsSinceEpoch,
+      creation: creation ?? DateTime.now().millisecondsSinceEpoch,
       sourceList: sourceList,
       sourceIndex: queueSource,
       trackSourceIndexes: packedSources,
       packedShuffleOrder: order == FinampPlaybackOrder.shuffled ? packedOrder : null,
+    );
+  }
+
+  /// The same queue, played on to the track at [index] with [nextUpLength] tracks of Next Up left after it.
+  FinampStorableQueueInfo at({
+    required int index,
+    required int nextUpLength,
+    required int? seek,
+    required int creation,
+  }) {
+    final all =
+        (BytesBuilder(copy: false)
+              ..add(packedPreviousTracks)
+              ..add(packedCurrentTrack)
+              ..add(packedNextUp)
+              ..add(packedQueue))
+            .takeBytes();
+    Uint8List tracks(int from, int to) => Uint8List.sublistView(all, from * 16, to * 16);
+    return FinampStorableQueueInfo(
+      packedPreviousTracks: tracks(0, index),
+      packedCurrentTrack: tracks(index, index + 1),
+      currentTrackSeek: seek,
+      packedNextUp: tracks(index + 1, index + 1 + nextUpLength),
+      packedQueue: tracks(index + 1 + nextUpLength, trackCount),
+      creation: creation,
+      sourceList: sourceList,
+      sourceIndex: sourceIndex,
+      trackSourceIndexes: trackSourceIndexes,
+      packedShuffleOrder: packedShuffleOrder,
     );
   }
 
@@ -4277,7 +4309,7 @@ class FinampStorableQueueInfo extends FinampStorableQueueInfoLegacy {
 
   @override
   String toString() {
-    return "previous:${previousTracks.length} current:$currentTrack seek:$currentTrackSeek next:${nextUp.length} queue:${queue.length} order:${packedShuffleOrder == null ? "linear" : "shuffled"} sources $sourceList";
+    return "previous:${packedPreviousTracks.length ~/ 16} current:$currentTrack seek:$currentTrackSeek next:${packedNextUp.length ~/ 16} queue:${packedQueue.length ~/ 16} order:${packedShuffleOrder == null ? "linear" : "shuffled"} sources $sourceList";
   }
 }
 

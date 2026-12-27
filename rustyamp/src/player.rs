@@ -49,6 +49,9 @@ const RESUME_WITH_SECS: f32 = 1.0;
 const START_WITH_SECS: f32 = 0.25;
 /// A hold shorter than this is not reported.
 const REPORT_HOLD_AFTER: Duration = Duration::from_millis(250);
+/// The same for a track that has only just been started or moved about in,
+/// which takes a moment as a rule.
+const REPORT_START_AFTER: Duration = Duration::from_secs(1);
 
 /// Opens a track as a source at the given sample rate.
 pub type Opener = Arc<dyn Fn(u32) -> Result<Box<dyn PcmSource>, Error> + Send + Sync>;
@@ -880,6 +883,8 @@ struct Engine {
     tail: usize,
     held_since: Option<Instant>,
     hold_reported: bool,
+    /// Since when a track has not got going for want of its data.
+    slow_start: Option<Instant>,
     idle: bool,
     /// What is waiting to be reported, in order.
     timed: VecDeque<Timed>,
@@ -966,6 +971,7 @@ impl Engine {
             tail: 0,
             held_since: None,
             hold_reported: false,
+            slow_start: None,
             idle: true,
             timed: VecDeque::new(),
             end_due: 0,
@@ -1403,12 +1409,13 @@ impl Engine {
     }
 
     fn release_hold(&mut self) {
+        self.slow_start = None;
         if self.held_since.take().is_some() {
             self.feed.set_hold(false);
-            if self.hold_reported {
-                self.hold_reported = false;
-                self.emit(PlayerEvent::Buffering { waiting: false });
-            }
+        }
+        if self.hold_reported {
+            self.hold_reported = false;
+            self.emit(PlayerEvent::Buffering { waiting: false });
         }
     }
 
@@ -1920,6 +1927,13 @@ impl Engine {
                         self.emit(PlayerEvent::Buffering { waiting: true });
                     }
                 }
+                if self.realtime && self.starting && !self.paused {
+                    let since = *self.slow_start.get_or_insert_with(Instant::now);
+                    if !self.hold_reported && since.elapsed() >= REPORT_START_AFTER {
+                        self.hold_reported = true;
+                        self.emit(PlayerEvent::Buffering { waiting: true });
+                    }
+                }
                 return self.until_more_is_due(handed);
             }
             self.release_hold();
@@ -1986,6 +2000,9 @@ impl Engine {
         }
         if let Some(since) = self.held_since {
             return if self.hold_reported { AT_MOST } else { REPORT_HOLD_AFTER.saturating_sub(since.elapsed()) };
+        }
+        if let Some(since) = self.slow_start.filter(|_| !self.hold_reported && !self.paused) {
+            return REPORT_START_AFTER.saturating_sub(since.elapsed()).max(Duration::from_millis(1));
         }
         if self.starting || self.paused {
             return AT_MOST;

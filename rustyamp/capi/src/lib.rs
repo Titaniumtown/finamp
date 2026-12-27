@@ -96,6 +96,9 @@
 //! `{"op": "fades", "mode": "sweet"|"crossfade"|"off",
 //! "max_fade_secs": 8, "crossfade_secs": 4}`, `{"op": "configure", …}`
 //! with the fields of the configuration that have to do with the server.
+//! If only the `server` of `jellyfin` is another, it is taken to be the
+//! same server at another address, and all that is being fetched carries
+//! on there.
 //!
 //! Questions: `{"q": "signal"}` gives what is done to the audio between
 //! the track heard and the output, or `{}` when nothing plays:
@@ -118,6 +121,9 @@
 //! (`current` has a `through` as well when it follows the system's
 //! choice and the system says which output that is; the event
 //! `output_moved` says when to ask again);
+//! `{"q": "here", "items": […]}` gives `{"here": [true, false]}`:
+//! whether each of them can be played without a connection: a file that is there, or a track
+//! that is all in the cache in some quality;
 //! `{"q": "usage"}` gives `{"networks": [{"id": "wifi:home",
 //! "bytes": 123, "bits_per_second": 4.1e6}], "link_bits_per_second":
 //! 4.1e6, "cache_bytes": 456}`.
@@ -135,7 +141,9 @@
 //! "jellyfin": {"id": "…", "seconds": 201.3, "bits_per_second": 900000,
 //! "container": "flac", "revision": "…"}}`, or `{"id": 7, "url": "…",
 //! "headers": {…}, "seconds": 201.3, "extension": "flac", "cache_key":
-//! "…"}`. The id comes back in events and must not be used twice in a
+//! "…"}`. With `"kept_only": true` a streamed item that is in the cache
+//! is played from there and nothing is fetched for it, however good the
+//! connection. The id comes back in events and must not be used twice in a
 //! queue.
 //!
 //! Events: `{"event": "now_playing"|"started"|"ended", "id": 7}`,
@@ -785,9 +793,27 @@ impl Handle {
             })),
             ..StreamOptions::default()
         };
+        let mut spec = self.spec(item)?;
+        if item["kept_only"].as_bool().unwrap_or(false) {
+            let kept = |v: &Variant| v.cache_key.as_deref().is_some_and(|key| self.cache.contains(key));
+            if spec.variants.iter().any(kept) {
+                spec.variants.retain(kept);
+            }
+        }
         let cache = self.cache.clone();
         let server = self.net()?;
-        let spec = if let Some(track) = item.get("jellyfin").filter(|t| t.is_object()) {
+        let track = StreamTrack::new(&server.net, &cache, spec, options);
+        let item = track.item(id);
+        if let Ok(mut streams) = self.study.streams.lock() {
+            streams.insert(id, track);
+        }
+        Ok(item)
+    }
+
+    /// What a streamed item can be fetched as.
+    fn spec(&mut self, item: &Value) -> Result<StreamSpec, String> {
+        let server = self.net()?;
+        if let Some(track) = item.get("jellyfin").filter(|t| t.is_object()) {
             let jellyfin = server.jellyfin.as_ref().ok_or("a Jellyfin item, and no Jellyfin server configured")?;
             let track = JellyfinTrack {
                 id: text(&track["id"]).ok_or("a Jellyfin item without its id")?,
@@ -796,9 +822,9 @@ impl Handle {
                 container: text(&track["container"]),
                 revision: text(&track["revision"]),
             };
-            jellyfin.spec(&track, &server.ladder)
+            Ok(jellyfin.spec(&track, &server.ladder))
         } else if let Some(url) = item["url"].as_str() {
-            StreamSpec {
+            Ok(StreamSpec {
                 variants: vec![Variant {
                     name: "original".into(),
                     bits_per_second: item["bits_per_second"].as_u64().unwrap_or(1_000_000) as u32,
@@ -807,16 +833,10 @@ impl Handle {
                     cache_key: text(&item["cache_key"]),
                 }],
                 seconds: item["seconds"].as_f64(),
-            }
+            })
         } else {
-            return Err(format!("item {id} has neither a path, a Jellyfin id nor a URL"));
-        };
-        let track = StreamTrack::new(&server.net, &cache, spec, options);
-        let item = track.item(id);
-        if let Ok(mut streams) = self.study.streams.lock() {
-            streams.insert(id, track);
+            Err("an item with neither a path, a Jellyfin id nor a URL".to_string())
         }
-        Ok(item)
     }
 
     /// Answers a question about the engine, as JSON.
@@ -895,6 +915,19 @@ impl Handle {
                     answer["outputs"] = outputs.iter().map(told).collect();
                 }
                 Ok(answer)
+            }
+            "here" => {
+                let mut here = Vec::new();
+                for item in question["items"].as_array().ok_or("no items")? {
+                    here.push(match item["path"].as_str() {
+                        Some(path) => std::path::Path::new(path).is_file(),
+                        None => {
+                            let spec = self.spec(item)?;
+                            spec.variants.iter().any(|v| v.cache_key.as_deref().is_some_and(|key| self.cache.contains(key)))
+                        }
+                    });
+                }
+                Ok(json!({"here": here}))
             }
             "usage" => {
                 let (networks, link) = match self.server.as_ref() {
@@ -1133,6 +1166,25 @@ impl Handle {
                 if self.configured == *command {
                     return Ok(());
                 }
+                // The same server, reached at another address: everything
+                // stays as it is and carries on there.
+                let elsewhere = |mut config: Value| {
+                    let address = text(&config["jellyfin"]["server"]);
+                    if address.is_some() {
+                        config["jellyfin"]["server"] = Value::Null;
+                    }
+                    (config, address)
+                };
+                let (new, to) = elsewhere(command.clone());
+                let (old, from) = elsewhere(self.configured.clone());
+                if let (true, Some(from), Some(to), Some(server)) = (new == old, from, to, self.server.as_mut()) {
+                    if let Some(jellyfin) = server.jellyfin.as_mut() {
+                        jellyfin.server = to.clone();
+                    }
+                    server.net.readdress(&from, &to);
+                    self.configured = command.clone();
+                    return Ok(());
+                }
                 // What the old one counted is written down for the new.
                 if let Some(old) = self.server.as_ref() {
                     old.net.remember();
@@ -1255,6 +1307,11 @@ pub unsafe extern "C" fn rustyamp_free(handle: *mut Handle) {
     handle.ears.listener.store(0, Ordering::Release);
     let events = handle.events.take();
     let studied = handle.studied.take();
+    // The player, or what looks into the tracks to come, may be waiting
+    // for the server.
+    for net in handle.before.iter().chain(handle.server.as_ref().map(|server| &server.net)) {
+        net.close();
+    }
     if let Ok(mut streams) = handle.study.streams.lock() {
         streams.clear();
     }

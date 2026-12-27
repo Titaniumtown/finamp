@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:finamp/services/downloads_service.dart';
 import 'package:finamp/services/server_line.dart';
 import 'package:audio_service/audio_service.dart';
 import 'package:audio_session/audio_session.dart';
@@ -397,6 +398,9 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
       // The equalizer keeps its settings apart for each output, if asked to.
       RustyAmpOutputProfiles.start();
       RustyAmpJustAudio.levelOf = _rustyAmpLevelOf;
+      RustyAmpJustAudio.placeOf = _rustyAmpPlaceOf;
+      RustyAmpJustAudio.onOutOfReach = () =>
+          GlobalSnackbar.message((context) => AppLocalizations.of(context)!.queueOutOfReach);
       RustyAmpJustAudio.isSpeech = (tag) => tag is FinampQueueItem && _isSpeech(tag.baseItem);
     }
 
@@ -681,8 +685,8 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
       _audioServiceBackgroundTaskLogger.severe("Player error code ${e.code}: ${e.message}");
       GlobalSnackbar.error(e);
     } on PlayerInterruptedException catch (e) {
+      // Another queue took its place while it loaded, which is nothing to bother the listener with.
       _audioServiceBackgroundTaskLogger.warning("Player interrupted: ${e.message}");
-      GlobalSnackbar.error(e);
     } catch (e) {
       _audioServiceBackgroundTaskLogger.severe("Player error ${e.toString()}");
       GlobalSnackbar.error(e);
@@ -1581,6 +1585,37 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
     });
   }
 
+  /// Whether there is a way to play [item] at the moment: it is downloaded, may be streamed, or was before.
+  bool canPlay(MediaItem item) =>
+      item.extras!["downloadedTrackPath"] != null ||
+      !FinampSettingsHelper.finampSettings.isOffline ||
+      RustyAmpJustAudio.isKept(item);
+
+  /// Whether the server is to be left alone. Not once the connection for want of which offline mode turned itself on is
+  /// back: it is some seconds until that turns it off again, which the music is not to wait for.
+  static bool get _staysOffline {
+    final settings = FinampSettingsHelper.finampSettings;
+    if (!settings.isOffline) return false;
+    if (!settings.autoOfflineListenerActive || RustyAmpJustAudio.online != true) return true;
+    return switch (settings.autoOffline) {
+      AutoOfflineOption.disconnected => false,
+      AutoOfflineOption.network => RustyAmpJustAudio.metered,
+      AutoOfflineOption.unreachable || AutoOfflineOption.disabled => true,
+    };
+  }
+
+  /// Tells RustyAmp where to find a track as things are now: it may have been downloaded since it was queued.
+  static ({String? path, bool mayStream})? _rustyAmpPlaceOf(dynamic tag) {
+    if (tag is! FinampQueueItem) return null;
+    final path = GetIt.instance<DownloadsService>().getTrackDownload(id: tag.baseItemId)?.file?.path;
+    tag.item.extras!.addAll({
+      "downloadedTrackPath": path,
+      "isDownloaded": path != null,
+      "android.media.extra.DOWNLOAD_STATUS": path != null ? 2 : 0,
+    });
+    return (path: path, mayStream: !_staysOffline);
+  }
+
   /// Syncs the list of MediaItems (_queue) with the internal queue of the player.
   /// Called by onAddQueueItem and onUpdateQueue.
   Future<AudioSource> _queueItemToAudioSource(FinampQueueItem queueItem) async {
@@ -1591,7 +1626,8 @@ class MusicPlayerBackgroundTask extends BaseAudioHandler with SeekHandler, Queue
       // If offline, we throw an error so that we don't accidentally stream from
       // the internet. See the big comment in _trackUri() to see why this was
       // passed in extras.
-      if (queueItem.item.extras!["isOffline"] as bool) {
+      // RustyAmp keeps track of that itself, and passes over the item while it is so.
+      if (queueItem.item.extras!["isOffline"] as bool && !RustyAmpJustAudio.isActive) {
         return Future.error("Offline mode enabled but downloaded track not found.");
       } else {
         final headers = GetIt.instance<FinampUserHelper>().authorizationHeaders;

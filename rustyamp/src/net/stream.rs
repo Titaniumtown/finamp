@@ -239,7 +239,12 @@ impl Shared {
             .copied()
             .filter(|&i| order.first().is_none_or(|&f| i < f) && self.cached(i))
             .collect();
-        if let Some(&best) = cached.first() {
+        let mut best = cached.first().copied();
+        if best.is_none() && !self.net.online() {
+            // Any that is here is better than one that cannot come.
+            best = all.iter().copied().find(|&i| self.cached(i));
+        }
+        if let Some(best) = best {
             order.retain(|&i| i != best);
             order.insert(0, best);
         }

@@ -276,7 +276,12 @@ fn a_slow_track_makes_playback_wait_not_glitch() {
     let heard = player.position().expect("waiting").frame;
     assert!(heard > 300_000, "about eight seconds were buffered, heard {heard}");
     // While waiting, the output is silent and the position stays put.
-    assert!(pull(&out, 4_800)[2_000 * 2..].iter().all(|&s| s == 0.0));
+    // The output may be held, and then gives nothing to wait for.
+    let mut silent = vec![0.0f32; 4_800 * CHANNELS];
+    for block in silent.chunks_mut(480 * CHANNELS) {
+        out.pull(block, Duration::from_millis(50));
+    }
+    assert!(silent[2_000 * 2..].iter().all(|&s| s == 0.0));
     let waiting_at = player.position().expect("waiting").frame;
     // Let it go again: playback picks up where it stopped.
     gate.store(true, Ordering::Release);
@@ -292,6 +297,38 @@ fn a_slow_track_makes_playback_wait_not_glitch() {
     let last = audio[47_999 * 2];
     assert_eq!(last, left(p.frame as u32 - 1));
     assert_eq!(player.stats().output.underrun_frames, 0);
+}
+
+/// A track that does not get going says so as well, but not at once: a
+/// moment to start in is no wait.
+#[test]
+fn a_track_that_does_not_begin_is_reported_as_waited_for() {
+    let (output, out) = ManualOutput::new(RATE);
+    let player = Player::new(Box::new(output.paced()), PlayerOptions::default()).expect("starts");
+    let gate = Arc::new(AtomicBool::new(false));
+    let (bytes, for_open) = (wav(500_000, 0, 100), gate.clone());
+    let mut slow = item(1, wav(10, 0, 100));
+    slow.open = Arc::new(move |rate| {
+        let track = TrackDecoder::open(Box::new(MemoryBytes(bytes.clone())), Some("wav")).map_err(|e| e.to_string())?;
+        let inner = Box::new(FileSource::new(track, rate).map_err(|e| e.to_string())?);
+        Ok(Box::new(Gated { inner, open: for_open.clone() }) as Box<dyn PcmSource>)
+    });
+    let wait_for = |waiting: bool| {
+        let since = std::time::Instant::now();
+        let mut block = vec![0.0f32; 480 * CHANNELS];
+        while !events(&player).contains(&PlayerEvent::Buffering { waiting }) {
+            assert!(since.elapsed() < Duration::from_secs(10), "waiting: {waiting} never came");
+            out.pull(&mut block, Duration::from_millis(1));
+        }
+        since.elapsed()
+    };
+    player.set_queue(vec![slow], 0, 0);
+    assert!(wait_for(true) > Duration::from_millis(700), "too soon");
+    // Sent elsewhere it is another start, and as slow.
+    player.seek(50_000);
+    wait_for(true);
+    gate.store(true, Ordering::Release);
+    wait_for(false);
 }
 
 #[test]

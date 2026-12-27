@@ -240,6 +240,13 @@ struct Inner {
     #[allow(clippy::type_complexity)]
     on_budget: Mutex<Option<Box<dyn Fn(&str) + Send + Sync>>>,
     online_again: Notify,
+    /// What the addresses of the server began with before, and what
+    /// they begin with now: see [`Net::readdress`].
+    addresses: Mutex<(Vec<String>, String)>,
+    readdressed: Notify,
+    /// What is being fetched, and whether anybody is to wait for it:
+    /// see [`Net::close`].
+    fillers: Mutex<(Vec<std::sync::Weak<crate::growing::Filler>>, bool)>,
     serial: AtomicU64,
     since: std::time::Instant,
 }
@@ -272,6 +279,9 @@ impl Net {
             budget_left: std::sync::atomic::AtomicI64::new(i64::MAX),
             on_budget: Mutex::new(None),
             online_again: Notify::new(),
+            addresses: Mutex::default(),
+            readdressed: Notify::new(),
+            fillers: Mutex::default(),
             serial: AtomicU64::new(1),
             since: std::time::Instant::now(),
         }));
@@ -296,7 +306,69 @@ impl Net {
 
     /// `request`, to be finished and given to [`Line::send`].
     pub(crate) fn ask(&self, method: reqwest::Method, request: &Request) -> Result<reqwest::RequestBuilder, Error> {
-        Ok(self.0.line.client().request(method, &request.url).headers(self.headers_for(request)?))
+        Ok(self.0.line.client().request(method, &*self.address(&request.url)).headers(self.headers_for(request)?))
+    }
+
+    /// The same server is reached at another address now, as when the
+    /// device leaves the house it stands in: whatever began with `from`
+    /// begins with `to`. What is being fetched carries on there from
+    /// where it is. A connection to the old address that still delivers
+    /// is left alone.
+    pub fn readdress(&self, from: &str, to: &str) {
+        let (from, to) = (from.trim_end_matches('/'), to.trim_end_matches('/'));
+        {
+            let mut addresses = self.0.addresses.held();
+            let (before, now) = &mut *addresses;
+            before.push(from.to_string());
+            before.retain(|address| address != to);
+            before.sort();
+            before.dedup();
+            *now = to.to_string();
+        }
+        self.0.readdressed.notify_waiters();
+        self.nudge();
+    }
+
+    /// Nothing is waited for from here on: whoever waits for something to
+    /// arrive is told that it will not, and so is whoever asks later. For
+    /// before the threads that may be waiting are.
+    pub fn close(&self) {
+        let mut fillers = self.0.fillers.held();
+        fillers.1 = true;
+        for filler in fillers.0.drain(..).filter_map(|filler| filler.upgrade()) {
+            filler.cut(true);
+        }
+    }
+
+    /// `filler` is being fetched into.
+    pub(crate) fn fills(&self, filler: &Arc<crate::growing::Filler>) {
+        let mut fillers = self.0.fillers.held();
+        if fillers.1 {
+            filler.cut(true);
+            return;
+        }
+        fillers.0.retain(|filler| filler.strong_count() > 0);
+        fillers.0.push(Arc::downgrade(filler));
+    }
+
+    /// Where `url` is to be found now.
+    pub(crate) fn address<'a>(&self, url: &'a str) -> std::borrow::Cow<'a, str> {
+        let addresses = self.0.addresses.held();
+        let (before, now) = &*addresses;
+        let rest = before
+            .iter()
+            .filter_map(|address| url.strip_prefix(address.as_str()))
+            .filter(|rest| rest.is_empty() || rest.starts_with(['/', '?']))
+            .min_by_key(|rest| rest.len());
+        match rest {
+            Some(rest) => format!("{now}{rest}").into(),
+            None => url.into(),
+        }
+    }
+
+    /// Returns when the server has come to be at another address.
+    pub(crate) async fn readdressed(&self) {
+        self.0.readdressed.notified().await;
     }
 
     pub(crate) fn handle(&self) -> &tokio::runtime::Handle {
