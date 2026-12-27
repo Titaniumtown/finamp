@@ -86,6 +86,8 @@ struct Open {
     stream: AudioStream,
     delay: Delay,
     rate: u32,
+    /// Frames of the drain given to it, counted with the drain in hand.
+    given: Arc<AtomicU64>,
 }
 
 // SAFETY: AAudio's functions may be called from any thread; the callback's
@@ -99,9 +101,19 @@ unsafe impl Send for Open {}
 pub struct Timing(Arc<Mutex<Option<Open>>>);
 
 impl Timing {
+    /// See [`crate::offload::Behind`].
+    fn behind(&self) -> Option<f64> {
+        let open = self.0.held();
+        let Open { stream, rate, given, .. } = open.as_ref()?;
+        let stamp = stream.timestamp(Clockid::Monotonic).ok()?;
+        let since = clock(libc::CLOCK_MONOTONIC).as_nanos() as i128 - i128::from(stamp.time_nanoseconds);
+        let heard = stamp.frame_position as f64 + since as f64 * f64::from(*rate) / 1e9;
+        Some(given.load(Ordering::Acquire) as f64 - heard)
+    }
+
     pub fn look(&self) {
         let open = self.0.held();
-        let Some(Open { stream, delay, rate }) = open.as_ref() else { return };
+        let Some(Open { stream, delay, rate, .. }) = open.as_ref() else { return };
         if let Some(heard) = heard(stream, *rate) {
             delay.set((stream.frames_written().max(0) as u64).saturating_sub(heard));
         }
@@ -137,15 +149,19 @@ impl Mixed {
         delay.set(0);
         let (for_data, for_errors) = (drain.clone(), drain);
         let mut late = 0;
+        let given = Arc::new(AtomicU64::new(0));
+        let count = given.clone();
         let stream = builder
             .data_callback(Box::new(move |stream: &AudioStream, data: *mut c_void, frames: i32| {
                 // SAFETY: AAudio gives room for so many frames of the
                 // format and the channels asked for, checked below.
                 let out = unsafe { std::slice::from_raw_parts_mut(data.cast::<f32>(), frames.max(0) as usize * CHANNELS) };
-                match for_data.try_lock() {
-                    Ok(mut drain) => drain.fill(out),
-                    Err(_) => out.fill(0.0),
-                }
+                // Waited for: whoever else has it lets go of it at once,
+                // and this stream has tens of milliseconds in hand.
+                let mut drain = for_data.held();
+                drain.fill(out);
+                count.fetch_add(frames.max(0) as u64, Ordering::AcqRel);
+                drop(drain);
                 // Audio that came late asks for more of a buffer.
                 let count = stream.x_run_count();
                 if count > late {
@@ -163,7 +179,7 @@ impl Mixed {
         }
         stream.request_start().map_err(|e| e.to_string())?;
         let way = way(&stream);
-        Ok(Self { open: Timing(Arc::new(Mutex::new(Some(Open { stream, delay, rate })))), way })
+        Ok(Self { open: Timing(Arc::new(Mutex::new(Some(Open { stream, delay, rate, given })))), way })
     }
 
     pub fn way(&self) -> &'static str {
@@ -177,7 +193,10 @@ impl Mixed {
 
 impl Drop for Mixed {
     fn drop(&mut self) {
-        if let Some(open) = self.open.0.held().take() {
+        // Let go of at once: the last callbacks may wait for the drain, and
+        // who has that for this.
+        let open = self.open.0.held().take();
+        if let Some(open) = open {
             let _ = open.stream.request_stop();
             std::thread::sleep(BEFORE_CLOSING);
         }
@@ -418,6 +437,11 @@ pub fn number(id: &str) -> Option<i32> {
     id.rsplit(':').next()?.parse().ok().filter(|n| *n >= 0)
 }
 
+/// How far behind the drain a stream is, for one that is to take over.
+pub fn behind(timing: Timing) -> crate::offload::Behind {
+    Arc::new(move || timing.behind())
+}
+
 /// A handle that can be shared with the writer.
 pub fn shared(track: Ahead) -> Arc<dyn Track> {
     Arc::new(track)
@@ -487,6 +511,55 @@ mod tests {
             assert!(feed.taken_frames().abs_diff(heard) < 9_600);
             assert!(troubles.try_recv().is_err());
         }
+    }
+
+    /// Two real streams at once, the second without the hardware as well:
+    /// the times Android gives have to agree on where the music is.
+    #[test]
+    fn one_stream_takes_over_from_another_by_their_times() {
+        use crate::output::Handing;
+        const NO_MODE: i32 = 10;
+        let (feed, drain) = tone(12);
+        let (trouble, troubles) = channel();
+        let ordinary = Mixed::open(None, 48_000, None, drain.clone(), trouble.clone()).expect("opens");
+        std::thread::sleep(Duration::from_millis(700));
+        let behind = behind(ordinary.timing());
+        // How much the two differ from one time to the next.
+        let known: Vec<f64> = (0..12)
+            .filter_map(|_| {
+                std::thread::sleep(Duration::from_millis(60));
+                let drain = drain.held();
+                let at = drain.taken_frames() as f64 - behind()?;
+                Some(at - clock(libc::CLOCK_MONOTONIC).as_secs_f64() * 48_000.0)
+            })
+            .collect();
+        let (least, most) = known.iter().fold((f64::MAX, f64::MIN), |(a, b), x| (a.min(*x), b.max(*x)));
+        println!("{} times known, within {:.2} ms", known.len(), (most - least) / 48.0);
+        let track = Ahead::open_as(None, 48_000, sys::AAUDIO_FORMAT_PCM_FLOAT as i32, NO_MODE).expect("opens");
+        let since = std::time::Instant::now();
+        let teller = trouble_teller(drain.clone(), trouble);
+        let next = Offload::start_beside(shared(track), drain.clone(), 48_000, behind, teller).expect("starts");
+        let mut over = None;
+        while since.elapsed() < Duration::from_secs(7) {
+            let shared = feed.shared();
+            match shared.handing() {
+                Handing::Over if over.is_none() => over = Some(since.elapsed()),
+                Handing::Done | Handing::Failed => break,
+                _ => {}
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        println!("over after {over:?}, {:?} after {:?}; {:?}", feed.shared().handing(), since.elapsed(), feed.stats());
+        assert_eq!(feed.shared().handing(), Handing::Done);
+        drop(ordinary);
+        drain.held().all_handed_over();
+        let before = feed.taken_frames();
+        std::thread::sleep(Duration::from_secs(1));
+        let moved = feed.taken_frames() - before;
+        assert!((38_000..60_000).contains(&moved), "{moved}");
+        assert_eq!(feed.stats().underrun_frames, 0);
+        drop(next);
+        assert!(troubles.try_recv().is_err());
     }
 
     #[test]

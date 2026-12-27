@@ -153,6 +153,11 @@ enum Request {
     TakeBack(Sender<bool>),
     #[cfg(target_os = "android")]
     GoOn,
+    /// See [`Output::start_beside`] and [`Output::end_beside`].
+    #[cfg(target_os = "android")]
+    Beside(SharedDrain, Option<u32>, Sender<bool>),
+    #[cfg(target_os = "android")]
+    EndBeside(bool, Sender<()>),
     Quit,
 }
 
@@ -281,6 +286,17 @@ impl Output for DeviceOutput {
         let info = self.control.current()?;
         let real = info.through.as_deref().unwrap_or(&info);
         Some(format!("{} {} {} {}", real.system, real.connection, real.name, info.rate))
+    }
+
+    #[cfg(target_os = "android")]
+    fn start_beside(&mut self, drain: SharedDrain) -> bool {
+        let asked = self.asked;
+        self.ask(|tx| Request::Beside(drain, asked, tx)).unwrap_or(false)
+    }
+
+    #[cfg(target_os = "android")]
+    fn end_beside(&mut self, over: bool) {
+        let _ = self.ask(|tx| Request::EndBeside(over, tx));
     }
 
     #[cfg(target_os = "android")]
@@ -646,6 +662,8 @@ fn device_thread(inbox: Receiver<Request>, trouble: Sender<(ErrorKind, String)>,
     let mut in_sight = true;
     #[cfg(target_os = "android")]
     let mut ahead: Option<(crate::aaudio::Ahead, u32)> = None;
+    #[cfg(target_os = "android")]
+    let mut beside: Option<crate::offload::Offload> = None;
     while let Ok(request) = inbox.recv() {
         match request {
             Request::Probe(asked, route, reply) => {
@@ -663,6 +681,8 @@ fn device_thread(inbox: Receiver<Request>, trouble: Sender<(ErrorKind, String)>,
                 let _ = reply.send(found);
             }
             Request::Start(drain, asked, reply) => {
+                #[cfg(target_os = "android")]
+                drop(beside.take());
                 drop(stream.take());
                 control.plays("");
                 #[cfg(target_os = "android")]
@@ -708,6 +728,8 @@ fn device_thread(inbox: Receiver<Request>, trouble: Sender<(ErrorKind, String)>,
                 let _ = reply.send(started.map(|s| stream = Some(s)));
             }
             Request::Stop(reply) => {
+                #[cfg(target_os = "android")]
+                drop(beside.take());
                 drop(stream.take());
                 control.plays("");
                 let _ = reply.send(());
@@ -746,6 +768,30 @@ fn device_thread(inbox: Receiver<Request>, trouble: Sender<(ErrorKind, String)>,
                 }
                 #[cfg(not(target_os = "android"))]
                 let _ = reply.send(Err("not on this system".into()));
+            }
+            #[cfg(target_os = "android")]
+            Request::Beside(drain, asked, reply) => {
+                let started = matches!(stream, Some(Playing::Android(_)))
+                    .then(|| pick(&control.choice(), asked, &mut seen, in_sight).ok())
+                    .flatten()
+                    .and_then(|(_, config, _, info)| {
+                        let rate = config.sample_rate;
+                        let track = crate::aaudio::Ahead::open(crate::aaudio::number(&info.id), rate).ok()?;
+                        let behind = crate::aaudio::behind(control.timing.held().clone());
+                        let teller = crate::aaudio::trouble_teller(drain.clone(), trouble.clone());
+                        let track = crate::aaudio::shared(track);
+                        crate::offload::Offload::start_beside(track, drain, rate, behind, teller).ok()
+                    });
+                beside = started;
+                let _ = reply.send(beside.is_some());
+            }
+            #[cfg(target_os = "android")]
+            Request::EndBeside(over, reply) => {
+                if let (true, Some(playing)) = (over, beside.take()) {
+                    stream = Some(Playing::Ahead(playing));
+                    control.plays("offload");
+                }
+                let _ = reply.send(());
             }
             #[cfg(target_os = "android")]
             Request::TakeBack(reply) => {

@@ -43,6 +43,24 @@ const HELD_SECS: f32 = 0.12;
 /// room ends first, which takes about as long as a piece plays.
 const TAKEN_BACK_WITHIN: Duration = Duration::from_millis(400);
 
+/// Starting beside another output, this much silence is kept waiting to be
+/// played: less, and more if that turns out not to be enough.
+const SILENCE_SECS: [f64; 2] = [0.4, 0.75];
+/// How often the two are compared, how many times it has to come out the
+/// same, and how close that has to be.
+const COMPARED_EVERY: Duration = Duration::from_millis(60);
+const COMPARED: usize = 6;
+const COMPARED_WITHIN_SECS: f64 = 0.002;
+/// How long that may take, with each amount of silence.
+const FOUND_WITHIN: Duration = Duration::from_secs(3);
+/// Over how long one comes in and the other goes.
+const CROSS_SECS: f64 = 0.01;
+
+/// Says how many frames ago what an output has taken from the drain so far
+/// was, or will be, heard: how far it is behind. Called with the drain in
+/// hand, so that nothing is taken meanwhile.
+pub type Behind = Arc<dyn Fn() -> Option<f64> + Send + Sync>;
+
 /// What came of [`Track::drop_from`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dropped {
@@ -192,6 +210,10 @@ impl Ledger {
             self.points.pop_front();
         }
         let (at, taken) = self.begun;
+        if heard < at {
+            // Still by way of the output before.
+            return taken.saturating_sub(at - heard);
+        }
         let most = self.pieces.front().map_or(taken, |(_, end)| *end);
         (taken + heard.saturating_sub(at)).min(most)
     }
@@ -208,6 +230,8 @@ pub struct Offload {
     wanted_back: Arc<Mutex<Option<Sender<bool>>>>,
     /// It was, and the engine has not said yet that it is ready.
     held: Arc<AtomicBool>,
+    /// The music goes to it, and not only silence.
+    plays: Arc<AtomicBool>,
 }
 
 impl Offload {
@@ -219,16 +243,44 @@ impl Offload {
         rate: u32,
         trouble: impl Fn(String) + Send + 'static,
     ) -> Result<Self, String> {
+        Self::start_with(track, drain, rate, None, trouble)
+    }
+
+    /// The same beside an output that plays now and is `behind` the drain
+    /// by so much. Silent at first; it takes over from that one by itself,
+    /// in the middle of the music and with nothing to be heard of it.
+    pub fn start_beside(
+        track: Arc<dyn Track>,
+        drain: SharedDrain,
+        rate: u32,
+        behind: Behind,
+        trouble: impl Fn(String) + Send + 'static,
+    ) -> Result<Self, String> {
+        Self::start_with(track, drain, rate, Some(behind), trouble)
+    }
+
+    fn start_with(
+        track: Arc<dyn Track>,
+        drain: SharedDrain,
+        rate: u32,
+        behind: Option<Behind>,
+        trouble: impl Fn(String) + Send + 'static,
+    ) -> Result<Self, String> {
         let taken = {
             let mut drain = drain.lock().map_err(|_| "the engine's buffer is gone")?;
             drain.remember((MOST_AHEAD_SECS * 1.3 * rate as f32) as usize);
-            drain.set_clock(None);
+            if behind.is_none() {
+                drain.set_clock(None);
+            }
             drain.taken_frames()
         };
         let ledger = Arc::new(Mutex::new(Ledger { begun: (0, taken), ..Ledger::default() }));
         let stop = Arc::new(AtomicBool::new(false));
+        let plays = Arc::new(AtomicBool::new(behind.is_none()));
         let (wanted_back, held) = (Arc::new(Mutex::new(None)), Arc::new(AtomicBool::new(false)));
-        let writer = Writer {
+        let mut writer = Writer {
+            plays: plays.clone(),
+            coming_in: 0,
             wanted_back: wanted_back.clone(),
             held: held.clone(),
             track: track.clone(),
@@ -244,12 +296,22 @@ impl Offload {
         let thread = thread::Builder::new()
             .name("rustyamp-offload".into())
             .spawn(move || {
+                match behind.map_or(Ok(true), |behind| writer.take_over(&behind)) {
+                    Ok(true) => {}
+                    // What played before goes on as if nothing had been.
+                    Ok(false) | Err(_) => {
+                        if let Ok(drain) = writer.drain.lock() {
+                            drain.not_handed_over();
+                        }
+                        return;
+                    }
+                }
                 if let Err(message) = writer.run() {
                     trouble(message);
                 }
             })
             .map_err(|e| e.to_string())?;
-        Ok(Self { track, stop, ledger, drain, thread: Some(thread), wanted_back, held })
+        Ok(Self { track, stop, ledger, drain, thread: Some(thread), wanted_back, held, plays })
     }
 
     /// Gives everything back to the engine's buffer but the next moment,
@@ -283,15 +345,25 @@ impl Drop for Offload {
             thread.thread().unpark();
             let _ = thread.join();
         }
+        if !self.plays.load(Ordering::Acquire) {
+            if let Ok(mut drain) = self.drain.lock() {
+                drain.all_handed_over();
+            }
+            return;
+        }
         if let (Ok(mut ledger), Ok(mut drain)) = (self.ledger.lock(), self.drain.lock()) {
             // A device that has gone does not say: by the clock, then.
             let frame = heard.map_or_else(|| drain.heard_by_clock(), |heard| ledger.frame(heard));
+            drain.cut_last();
             drain.rewind_to(frame);
         }
     }
 }
 
 struct Writer {
+    plays: Arc<AtomicBool>,
+    /// How many frames of its coming in are left.
+    coming_in: usize,
     track: Arc<dyn Track>,
     stop: Arc<AtomicBool>,
     ledger: Arc<Mutex<Ledger>>,
@@ -309,6 +381,102 @@ struct Writer {
 }
 
 impl Writer {
+    /// Hands over `frames` of silence, as far as there is room.
+    fn write_silence(&mut self, frames: u64) -> Result<u64, String> {
+        let n = self.track.write(&vec![0.0; frames as usize * CHANNELS], false)? as u64;
+        self.handed += n;
+        Ok(n)
+    }
+
+    /// Plays silence beside the output that plays now until it is known
+    /// which moment of the music that output is at when this track is at
+    /// one of its own; then takes over in time. False if that is not to be
+    /// had, or this is stopped.
+    fn take_over(&mut self, behind: &Behind) -> Result<bool, String> {
+        let rate = f64::from(self.rate);
+        let cross = (CROSS_SECS * rate) as usize;
+        for silence in SILENCE_SECS {
+            let lead = (silence * rate) as u64;
+            if !self.started {
+                self.write_silence(lead)?;
+                self.begin()?;
+            }
+            // The frame of the music heard, less that of this track.
+            let mut apart: Vec<f64> = Vec::new();
+            let until = uptime() + FOUND_WITHIN;
+            while uptime() < until {
+                thread::park_timeout(COMPARED_EVERY);
+                if self.stop.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
+                let Some(heard) = self.track.heard_for_sure().filter(|heard| *heard > 0) else { continue };
+                let ahead = self.handed.saturating_sub(heard);
+                if ahead < lead {
+                    self.write_silence(lead - ahead)?;
+                }
+                let Ok(mut drain) = self.drain.lock() else { return Ok(false) };
+                if drain.wants_no_audio() {
+                    return Ok(false);
+                }
+                let (Some(behind), Some(heard)) = (behind(), self.track.heard_for_sure()) else {
+                    apart.clear();
+                    continue;
+                };
+                if heard >= self.handed {
+                    // It ran out of silence: where it is means nothing.
+                    apart.clear();
+                    continue;
+                }
+                apart.push(drain.taken_frames() as f64 - behind - heard as f64);
+                if apart.len() > COMPARED {
+                    apart.remove(0);
+                }
+                let mut sorted = apart.clone();
+                sorted.sort_by(f64::total_cmp);
+                let steady = apart.len() == COMPARED
+                    && sorted[COMPARED - 1] - sorted[0] < COMPARED_WITHIN_SECS * rate;
+                if !steady {
+                    continue;
+                }
+                // The music's frame that is due where the silence ends.
+                let due = (sorted[COMPARED / 2 - 1] + sorted[COMPARED / 2]) / 2.0 + self.handed as f64;
+                let taken = drain.taken_frames();
+                let ahead = due.round() as i64 - taken as i64;
+                if ahead < cross as i64 {
+                    // That is given to the other already: a little later.
+                    drop(drain);
+                    self.write_silence((2 * cross as i64 - ahead) as u64)?;
+                    continue;
+                }
+                if !drain.hand_over(ahead as usize, cross) {
+                    drain.wake_engine();
+                    continue;
+                }
+                let next = taken + ahead as u64;
+                let mut ledger = self.ledger.held();
+                *ledger = Ledger { begun: (self.handed, next), ..Ledger::default() };
+                drain.set_clock(Some((ledger.frame(heard), uptime())));
+                self.coming_in = cross;
+                self.asked = None;
+                self.plays.store(true, Ordering::Release);
+                drain.wake_engine();
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The first of the music comes in as the other output goes silent.
+    fn come_in(&mut self, piece: &mut [f32]) {
+        let whole = (CROSS_SECS * f64::from(self.rate)) as usize;
+        let left = self.coming_in;
+        for frame in piece.chunks_exact_mut(CHANNELS).take(left) {
+            let gain = ((whole - self.coming_in) as f32 + 0.5) / whole as f32;
+            frame.iter_mut().for_each(|s| *s *= gain);
+            self.coming_in -= 1;
+        }
+    }
+
     fn run(mut self) -> Result<(), String> {
         let rate = self.rate as f32;
         let frames = |secs: f32| (secs * rate) as u64;
@@ -363,9 +531,12 @@ impl Writer {
                 joining &= jump;
                 let length = if jump { drain.fade_frames() * CHANNELS } else { piece.len() };
                 let piece = &mut piece[..length];
-                drain.fill(piece);
+                drain.fill_next(piece);
                 let (taken, point) = (drain.taken_frames(), drain.point());
                 drop(drain);
+                if self.coming_in > 0 {
+                    self.come_in(piece);
+                }
                 self.handed += (piece.len() / CHANNELS) as u64;
                 if let Ok(mut ledger) = self.ledger.lock() {
                     ledger.pieces.push_back((self.handed, taken));

@@ -24,7 +24,7 @@ use crate::sparkle::{Sparkle, SparkleSettings};
 use crate::error::{Error, ErrorKind};
 use crate::fades::{plan_join, FadeSettings, JoinTrack};
 use crate::leveling::{GainSource, LevelFacts, LevelMode, Leveling};
-use crate::output::{self, Feed, Output, OutputChange, OutputStats, SharedDrain};
+use crate::output::{self, Feed, Output, OutputChange, OutputStats, SharedDrain, Handing};
 use crate::source::{Leveled, PcmSource};
 use crate::sweeter::policy::{is_consecutive_albums, TrackTag};
 use crate::sweeter::queue::{QueueEvent, QueueMixer};
@@ -822,6 +822,10 @@ struct Engine {
     /// How often the output broke while it was far ahead, and until when,
     /// by [`uptime`], that is not tried again.
     broke_ahead: u32,
+    /// Another way of playing was started beside the one there is: since
+    /// when. And whether that is not to be tried (again).
+    beside: Option<Instant>,
+    no_beside: bool,
     not_ahead_until: Duration,
     /// The output has audio handed over seconds ahead.
     far_ahead: bool,
@@ -983,6 +987,8 @@ impl Engine {
             sight_since: Instant::now(),
             resume_ahead: false,
             broke_ahead: 0,
+            beside: None,
+            no_beside: false,
             not_ahead_until: Duration::ZERO,
             far_ahead: false,
             calm_since: None,
@@ -2078,6 +2084,9 @@ impl Engine {
         }
         (self.resting, self.silent_since) = (false, None);
         (self.far_ahead, self.calm_since, self.ahead_ready) = (false, None, None);
+        if self.beside.take().is_some() {
+            self.drain.held().all_handed_over();
+        }
         self.feed.shared().seek_quiet(false);
     }
 
@@ -2107,7 +2116,7 @@ impl Engine {
     /// left alone for a while, and longer each time: going back to it at
     /// once could go on for ever.
     fn output_broke(&mut self) {
-        if self.far_ahead {
+        if self.far_ahead || self.beside.is_some() {
             let wait = AHEAD_AGAIN * 2u32.pow(self.broke_ahead.min(6));
             self.broke_ahead += 1;
             self.not_ahead_until = uptime() + wait;
@@ -2178,6 +2187,9 @@ impl Engine {
             && !(self.paused || self.idle || self.starting || self.resting || self.output_lost)
             && self.held_since.is_none()
             && self.fade.0 >= 1.0;
+        if self.beside.is_some() && self.go_over(calm) {
+            return;
+        }
         if !calm || self.far_ahead || self.ahead_ready == Some(false) {
             if self.calm_since.take().is_some() {
                 shared.seek_quiet(false);
@@ -2191,6 +2203,13 @@ impl Engine {
         if self.ahead_ready.is_none() {
             if uptime() < self.not_ahead_until {
                 return;
+            }
+            if !self.no_beside {
+                if self.output.start_beside(self.drain.clone()) {
+                    self.beside = Some(Instant::now());
+                    return;
+                }
+                self.no_beside = true;
             }
             self.ahead_ready = Some(self.output.ready_far_ahead());
             self.recall_beginning();
@@ -2268,6 +2287,37 @@ impl Engine {
         }
     }
 
+    /// Sees to what was started beside the way it plays now. False once
+    /// that has failed, so that it is done in a silence.
+    fn go_over(&mut self, calm: bool) -> bool {
+        let mut handing = self.feed.shared().handing();
+        if handing == Handing::Not && !calm {
+            handing = self.drain.held().no_handing_over();
+        }
+        let took = self.beside.map_or(Duration::ZERO, |since| since.elapsed());
+        match handing {
+            Handing::Not if calm => {}
+            Handing::Over => {}
+            Handing::Done => {
+                self.output.end_beside(true);
+                self.drain.held().all_handed_over();
+                self.beside = None;
+                self.far_ahead = true;
+                self.emit(PlayerEvent::Ahead { note: format!("begins: without a gap, after {took:?}") });
+            }
+            Handing::Not | Handing::Failed => {
+                self.output.end_beside(false);
+                self.beside = None;
+                if handing == Handing::Failed && calm {
+                    self.no_beside = true;
+                    self.emit(PlayerEvent::Ahead { note: format!("not without a gap: gave up after {took:?}") });
+                }
+                return false;
+            }
+        }
+        true
+    }
+
     /// Out of a pause and out of sight, hands audio over far ahead from the
     /// start: there is nothing playing that the change could interrupt, and
     /// none has to be made in the music later. Returns whether it did.
@@ -2290,7 +2340,16 @@ impl Engine {
     fn come_back(&mut self, to_pause: bool) {
         self.calm_since = None;
         if !self.far_ahead {
-            return;
+            if self.beside.is_none() {
+                return;
+            }
+            if matches!(self.drain.held().no_handing_over(), Handing::Not | Handing::Failed) {
+                // Only silence is played beside: that ends, and all is as
+                // it was.
+                self.output.end_beside(false);
+                self.beside = None;
+                return;
+            }
         }
         let shared = self.feed.shared();
         let was = (shared.taken_frames(), shared.latency_frames());

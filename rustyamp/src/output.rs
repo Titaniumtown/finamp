@@ -6,7 +6,7 @@
 //! done on the drain side, so they take effect within milliseconds however
 //! much audio is buffered.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
@@ -71,6 +71,8 @@ pub(crate) struct Shared {
     /// the last time, in microseconds.
     began_in: AtomicU64,
     began_known: AtomicBool,
+    /// See [`Handing`].
+    handing: AtomicU8,
 }
 
 /// The engine's end of the output buffer.
@@ -114,6 +116,9 @@ pub struct Drain {
     again: usize,
     /// Frames that have passed without anything to hear.
     quiet_for: usize,
+    /// What the output that plays now still gets, once another has taken
+    /// over behind it, and how much of that it has had.
+    last: Option<(Vec<f32>, usize)>,
 }
 
 /// How far a [`Drain`] had got, in samples, and how loud it was there.
@@ -197,6 +202,7 @@ pub fn buffer(rate: u32, buffer_secs: f32, wake_below_secs: f32, engine: Thread)
         quiet_now: AtomicBool::new(false),
         began_in: AtomicU64::new(100_000),
         began_known: AtomicBool::new(false),
+        handing: AtomicU8::new(0),
     });
     let feed = Feed { tx, shared: shared.clone(), fed: 0 };
     let steps = ((FADE_SECS * rate as f32) as u32).max(1);
@@ -220,6 +226,7 @@ pub fn buffer(rate: u32, buffer_secs: f32, wake_below_secs: f32, engine: Thread)
         past: Past::default(),
         again: 0,
         quiet_for: 0,
+        last: None,
     };
     (feed, drain)
 }
@@ -392,6 +399,19 @@ impl Shared {
         Duration::from_micros(self.began_in.load(Ordering::Relaxed))
     }
 
+    pub(crate) fn handing(&self) -> Handing {
+        match self.handing.load(Ordering::Acquire) {
+            1 => Handing::Over,
+            2 => Handing::Done,
+            3 => Handing::Failed,
+            _ => Handing::Not,
+        }
+    }
+
+    pub(crate) fn set_handing(&self, handing: Handing) {
+        self.handing.store(handing as u8, Ordering::Release);
+    }
+
     pub(crate) fn quiet_now(&self) -> bool {
         self.quiet_now.load(Ordering::Relaxed)
     }
@@ -403,6 +423,19 @@ impl Shared {
             latency_frames: self.latency_frames(),
         }
     }
+}
+
+/// How far one output is with taking over from another that still plays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Handing {
+    /// Nothing of the kind, or it still finds out where the other one is.
+    Not = 0,
+    /// What comes next goes to the new one; the old one plays its last.
+    Over = 1,
+    /// The old one has nothing more to play.
+    Done = 2,
+    /// It could not be done, and nothing has changed.
+    Failed = 3,
 }
 
 /// See [`Drain::set_latency_frames`].
@@ -644,6 +677,89 @@ impl Drain {
     /// where there is none. Safe to call from a real-time callback: it
     /// never waits, allocates or frees.
     pub fn fill(&mut self, out: &mut [f32]) {
+        let Some((last, at)) = self.last.as_mut() else { return self.fill_next(out) };
+        let from = (*at).min(last.len());
+        let n = out.len().min(last.len() - from);
+        out[..n].copy_from_slice(&last[from..from + n]);
+        out[n..].fill(0.0);
+        *at += out.len();
+        // Only ended once its last has surely been heard: some hardware
+        // drops what it still has when it is stopped.
+        let quiet = at.saturating_sub(last.len()) / CHANNELS;
+        if quiet >= self.shared.rate as usize / 2 && self.shared.handing() == Handing::Over {
+            self.shared.set_handing(Handing::Done);
+            self.engine.unpark();
+        }
+    }
+
+    /// Has another output take over `ahead` frames from here, while the
+    /// one that calls [`Drain::fill`] still plays: that one gets those
+    /// frames and then `fade` more in which it goes silent, and nothing
+    /// after. The other, by [`Drain::fill_next`], goes on after `ahead`,
+    /// and has to come in over the same `fade` frames. False if there is
+    /// not enough audio yet; nothing has changed then.
+    pub(crate) fn hand_over(&mut self, ahead: usize, fade: usize) -> bool {
+        let shared = &self.shared;
+        let undisturbed = self.level == self.steps
+            && !self.dropping
+            && self.to_be_dropped() == 0
+            && self.seen_flush == shared.flush_gen.load(Ordering::Acquire)
+            && !shared.paused.load(Ordering::Acquire)
+            && !shared.hold.load(Ordering::Acquire);
+        if !undisturbed || shared.handing() != Handing::Not || self.last.is_some() || self.available() < ahead + fade + 2 * self.fade_frames() {
+            return false;
+        }
+        let mut last = vec![0.0; (ahead + fade) * CHANNELS];
+        let (whole, going) = last.split_at_mut(ahead * CHANNELS);
+        self.fill_next(whole);
+        let point = self.point();
+        self.fill_next(going);
+        self.go_back_to(&point);
+        for (i, frame) in going.chunks_exact_mut(CHANNELS).enumerate() {
+            let gain = 1.0 - (i as f32 + 0.5) / fade as f32;
+            frame.iter_mut().for_each(|s| *s *= gain);
+        }
+        self.last = Some((last, 0));
+        self.shared.set_handing(Handing::Over);
+        true
+    }
+
+    /// The other output is the only one now, or there is none.
+    pub(crate) fn all_handed_over(&mut self) {
+        self.last = None;
+        self.shared.set_handing(Handing::Not);
+    }
+
+    /// Has the other output not take over any more, and says how far it had
+    /// come: with [`Handing::Over`] or [`Handing::Done`] it has already.
+    pub(crate) fn no_handing_over(&self) -> Handing {
+        let come = self.shared.handing();
+        if come == Handing::Not {
+            self.shared.set_handing(Handing::Failed);
+        }
+        come
+    }
+
+    /// The other output, that took over, has ended: what is left for this
+    /// one is not to be heard, nor is anything new until it has ended too.
+    pub(crate) fn cut_last(&mut self) {
+        if self.last.is_some() {
+            self.last = Some((Vec::new(), 0));
+        }
+    }
+
+    /// Could not take over: see [`Handing::Failed`].
+    pub(crate) fn not_handed_over(&self) {
+        self.shared.set_handing(Handing::Failed);
+        self.engine.unpark();
+    }
+
+    pub(crate) fn wants_no_audio(&self) -> bool {
+        self.shared.paused.load(Ordering::Acquire) || self.shared.hold.load(Ordering::Acquire) || self.finished()
+    }
+
+    /// [`Drain::fill`] for the output that has taken over.
+    pub(crate) fn fill_next(&mut self, out: &mut [f32]) {
         self.shared.pulls.fetch_add(1, Ordering::Relaxed);
         // A pause that ends within this call takes no more audio than
         // is heard of it, so that playback goes on from there.
@@ -885,6 +1001,18 @@ pub trait Output: Send {
     fn ready_far_ahead(&mut self) -> bool {
         false
     }
+
+    /// Has the hardware that takes audio far ahead start beside what plays
+    /// now, with silence, find out which moment of the music it would come
+    /// in at, and take over there by itself: nothing is heard of it. It
+    /// lets the drain know how that goes. False where it cannot be tried.
+    fn start_beside(&mut self, _drain: SharedDrain) -> bool {
+        false
+    }
+
+    /// Ends what is started beside: `over` says that it has taken over,
+    /// and then what played before is what ends.
+    fn end_beside(&mut self, _over: bool) {}
 
     /// Goes on in the way made ready. Stopping, by [`Output::stop`], gives
     /// back to the drain what has not been heard.
