@@ -93,7 +93,7 @@ fn fitting(held: u64, free: Option<u64>, quota: u64) -> u64 {
 }
 
 /// How much more can be written to the disk `path` is on.
-fn free_space(path: &Path) -> Option<u64> {
+pub(crate) fn free_space(path: &Path) -> Option<u64> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -660,6 +660,12 @@ impl Namespace {
 
     pub fn remove(&self, key: &str) -> bool {
         self.contains(key) && fs::remove_file(self.path(key)).is_ok()
+    }
+
+    /// Removes what was set aside of an entry that is not wanted after all.
+    #[cfg(feature = "net")]
+    pub(crate) fn remove_part(&self, key: &str) {
+        let _ = fs::remove_file(self.part_path(key));
     }
 
     /// Every file of ours in the namespace: path, size, last use, and

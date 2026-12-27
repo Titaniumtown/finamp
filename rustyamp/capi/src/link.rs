@@ -27,7 +27,9 @@
 //! `rustyamp_free_string` and `body` with `rustyamp_free_bytes`.
 //!
 //! A request: `{"method": "GET", "url": "https://…", "headers": {…},
-//! "follow": false, "remember": false, "fresh": false, "tag": "…"}`. With
+//! "follow": false, "remember": false, "fresh": false, "tag": "…",
+//! "along": 0}`. With `along`, it can wait that many seconds for something
+//! else to be fetched and goes with it, while the radio is on. With
 //! `remember`, the answer is kept: the next time it is given at once, while
 //! the server is asked behind the scenes whether it still holds. `fresh`
 //! asks the server first all the same. With `"keep": "a name"` the answer
@@ -49,7 +51,18 @@
 //! and `IsPaused`), `{"op": "remote", "path": "/socket", "greeting":
 //! {"path", "body"}, "again_after": 5}` (keeps a WebSocket open; without
 //! `path` it is closed), `{"op": "forget"}` (something was changed in
-//! another way: remembered answers are not given any more).
+//! another way: remembered answers are not given any more), `{"op":
+//! "hurry"}` (requests that wait to go along with something go now), `{"op":
+//! "download", "id": "…", "url": "https://…", "headers": {…}, "to":
+//! "/a/file", "ranged": true, "jellyfin": {"id", "revision"}, "leave_free":
+//! 0}` (fetches it into that file; `ranged` if the server has it as a file,
+//! and `jellyfin` if it is the track itself, which may be in the engine's
+//! cache), `{"op": "download_stop", "id": "…",
+//! "forget": false}` (with `forget`, what there is of it is removed), `{"op": "downloads",
+//! "unmetered": true}` (whether they wait while the network is metered).
+//! How each one ends is an event: `{"event": "downloaded", "id", "bytes",
+//! "mime", "from_cache"}` or `{"event": "download_failed", "id", "kind":
+//! "disk" or as the engine's errors, "message"}`.
 
 use std::ffi::{c_char, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -59,9 +72,11 @@ use std::time::Duration;
 
 use rustyamp::Held as _;
 use rustyamp::net::calls::{Call, Calls};
+use rustyamp::net::download::{Download, Downloaded, Downloads, Failure};
+use rustyamp::net::jellyfin::Jellyfin;
 use rustyamp::net::remote::{Remote, RemoteConnection, RemoteEvent};
 use rustyamp::net::reports::{Kind, Place, Report, Reports};
-use rustyamp::net::{Net, NetOptions, Network};
+use rustyamp::net::{Net, NetOptions, Network, Request};
 use rustyamp::store::Store;
 use serde_json::{json, Value};
 
@@ -74,6 +89,12 @@ pub type Answered = extern "C" fn(u64, i32, *mut c_char, *mut u8, usize);
 static VOICES: Mutex<Vec<Weak<Voice>>> = Mutex::new(Vec::new());
 /// Where the engine that plays is.
 static PLAYING: Mutex<(u64, Option<Place>)> = Mutex::new((0, None));
+/// What is left of downloads that were never finished is kept up to this.
+const DOWNLOADS_KEEP: u64 = 2 << 30;
+/// What it fetches the tracks over.
+static FETCHING: Mutex<(u64, Option<Net>)> = Mutex::new((0, None));
+/// The downloads of every link, to be told of that.
+static DOWNLOADS: Mutex<Vec<Weak<Downloads>>> = Mutex::new(Vec::new());
 /// Those who want to know when it pauses or goes on.
 static REPORTS: Mutex<Vec<Weak<Reports>>> = Mutex::new(Vec::new());
 
@@ -89,6 +110,36 @@ pub fn not_playing(token: u64) {
     if playing.0 == token {
         playing.1 = None;
     }
+}
+
+/// The player fetches over `net` for as long as this is kept: downloads go
+/// along with it, after what it plays.
+pub struct Fetching(u64);
+
+impl Fetching {
+    pub fn over(net: &Net) -> Self {
+        let mut fetching = FETCHING.held();
+        *fetching = (fetching.0 + 1, Some(net.clone()));
+        tell_downloads(Some(net));
+        Self(fetching.0)
+    }
+}
+
+impl Drop for Fetching {
+    fn drop(&mut self) {
+        let mut fetching = FETCHING.held();
+        // Unless another has taken over.
+        if fetching.0 == self.0 {
+            fetching.1 = None;
+            tell_downloads(None);
+        }
+    }
+}
+
+fn tell_downloads(net: Option<&Net>) {
+    let mut downloads = DOWNLOADS.held();
+    downloads.retain(|downloads| downloads.strong_count() > 0);
+    downloads.iter().filter_map(Weak::upgrade).for_each(|downloads| downloads.use_players(net));
 }
 
 pub fn playback_changed() {
@@ -120,6 +171,7 @@ pub struct Link {
     voice: Arc<Voice>,
     calls: Calls,
     reports: Arc<Reports>,
+    downloads: Arc<Downloads>,
     options: NetOptions,
     network: Network,
     net: Option<Net>,
@@ -169,10 +221,33 @@ impl Link {
             }));
         }));
         REPORTS.held().push(Arc::downgrade(&reports));
+        let telling = voice.clone();
+        let audio = Arc::new(store.namespace("audio", 1, None));
+        let parts = Arc::new(store.namespace("downloads", 1, Some(DOWNLOADS_KEEP)));
+        let downloads = Arc::new(Downloads::new(audio, parts, move |id, outcome| {
+            telling.event(match outcome {
+                Ok(Downloaded { bytes, mime, from_cache }) => json!({
+                    "event": "downloaded", "id": id, "bytes": bytes, "mime": mime, "from_cache": from_cache,
+                }),
+                Err(Failure::Disk(message)) => json!({
+                    "event": "download_failed", "id": id, "kind": "disk", "message": message,
+                }),
+                Err(Failure::Fetch(error)) => json!({
+                    "event": "download_failed", "id": id,
+                    "kind": format!("{:?}", error.kind).to_lowercase(), "message": error.message,
+                }),
+            });
+        }));
+        {
+            let fetching = FETCHING.held();
+            downloads.use_players(fetching.1.as_ref());
+            DOWNLOADS.held().push(Arc::downgrade(&downloads));
+        }
         Ok(Self {
             voice,
             calls,
             reports,
+            downloads,
             options,
             network: Network::default(),
             net: None,
@@ -209,6 +284,7 @@ impl Link {
                 let before = std::mem::take(&mut self.base);
                 self.base = text(&command["server"]).unwrap_or_default().trim_end_matches('/').to_string();
                 self.reports.use_net(&net, &self.base, &text(&command["account"]).unwrap_or_default());
+                self.downloads.use_net(&net);
                 self.net = Some(net);
                 self.configured = command.clone();
                 if let Some((mut remote, connection)) = self.remote.take() {
@@ -233,6 +309,7 @@ impl Link {
                     net.set_network(self.network.clone());
                 }
                 self.reports.nudge();
+                self.downloads.look_again();
             }
             "report" => {
                 let account = text(&self.configured["account"]).unwrap_or_default();
@@ -276,6 +353,28 @@ impl Link {
             }
             "cancel" => Calls::cancel_tag(&text(&command["tag"]).ok_or("cancel what?")?),
             "forget" => self.calls.forget(),
+            "hurry" => Calls::hurry(),
+            "download" => {
+                let track = command.get("jellyfin").filter(|track| track.is_object());
+                self.downloads.start(Download {
+                    id: text(&command["id"]).ok_or("a download without an id")?,
+                    request: Request {
+                        url: text(&command["url"]).ok_or("a download from nowhere")?,
+                        headers: headers(&command["headers"]),
+                    },
+                    to: text(&command["to"]).ok_or("a download to nowhere")?.into(),
+                    ranged: command["ranged"].as_bool().unwrap_or(false),
+                    cached_as: track.and_then(|track| {
+                        Some(Jellyfin::original_key(&text(&track["id"])?, &text(&track["revision"])?))
+                    }),
+                    leave_free: command["leave_free"].as_u64().unwrap_or(0),
+                })?;
+            }
+            "download_stop" => self.downloads.stop(
+                &text(&command["id"]).ok_or("stop which?")?,
+                command["forget"].as_bool().unwrap_or(false),
+            ),
+            "downloads" => self.downloads.set_only_free(command["unmetered"].as_bool().unwrap_or(false)),
             other => return Err(format!("no command called {other}")),
         }
         Ok(())
@@ -339,6 +438,9 @@ pub unsafe extern "C" fn rustyamp_link_send(link: *const Link, request: *const c
             fresh: flag("fresh"),
             tag: text(&request["tag"]).unwrap_or_default(),
             keep: text(&request["keep"]).unwrap_or_default(),
+            along: Duration::from_secs_f64(
+                request["along"].as_f64().filter(|s| s.is_finite()).unwrap_or(0.0).clamp(0.0, 3600.0),
+            ),
         };
         // The answer names the request by a number that is only known when
         // it has been sent: it waits for that.

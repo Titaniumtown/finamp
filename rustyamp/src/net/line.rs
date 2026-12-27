@@ -18,6 +18,9 @@ use crate::Held as _;
 use super::NetOptions;
 use crate::error::{Error, ErrorKind};
 
+/// For so many milliseconds after something came the radio is still on.
+const JUST_NOW: u64 = 1500;
+
 pub(crate) struct Line {
     pub handle: tokio::runtime::Handle,
     /// For HTTP/2 and before. Another one takes its place when the device
@@ -40,6 +43,9 @@ pub(crate) struct Line {
     /// Bytes are arriving: a moment to send what can wait, since the
     /// radio is on.
     pub stirred: Notify,
+    /// When that last was, in milliseconds since `since`; 0 for never.
+    stirred_at: AtomicU64,
+    since: std::time::Instant,
     /// By server ("host:port"): see [`super::Quic`].
     #[cfg(feature = "http3")]
     pub quic: Mutex<HashMap<String, super::Quic>>,
@@ -104,6 +110,8 @@ impl Line {
             led: AtomicBool::new(false),
             network: Mutex::default(),
             stirred: Notify::new(),
+            stirred_at: AtomicU64::new(0),
+            since: std::time::Instant::now(),
             #[cfg(feature = "http3")]
             quic: Mutex::default(),
             #[cfg(feature = "http3")]
@@ -113,6 +121,24 @@ impl Line {
             thread_id: thread.thread().id(),
             thread: Mutex::new(Some(thread)),
         })
+    }
+
+    /// Bytes have come in.
+    pub fn stir(&self) {
+        self.stirred_at.store(self.since.elapsed().as_millis() as u64 + 1, Ordering::Release);
+        self.stirred.notify_waiters();
+    }
+
+    /// Whether bytes came in just now, or else when they next do.
+    pub async fn while_stirred(&self) {
+        let stirred = self.stirred.notified();
+        tokio::pin!(stirred);
+        stirred.as_mut().enable();
+        let at = self.stirred_at.load(Ordering::Acquire);
+        if at > 0 && self.since.elapsed().as_millis() as u64 <= at + JUST_NOW {
+            return;
+        }
+        stirred.await;
     }
 
     pub fn client(&self) -> reqwest::Client {

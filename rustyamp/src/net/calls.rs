@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reqwest::Method;
+use tokio::sync::Notify;
 use tokio::task::AbortHandle;
 use tokio::time::timeout;
 
@@ -57,6 +58,9 @@ pub struct Call {
     /// The answer never changes, and is kept under this name: whatever
     /// address it is asked for at, it is fetched only once.
     pub keep: String,
+    /// It can wait this long for something else to be fetched, a track
+    /// above all, and goes along with that: the radio is on then anyway.
+    pub along: Duration,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -82,11 +86,21 @@ struct Going {
     begun: u64,
     /// The answer, while it is still being written to the disk.
     answer: Option<Answer>,
+    /// It is not to wait any longer: see [`Call::along`].
+    hurry: Arc<Notify>,
 }
 
 impl Going {
     fn new(waiting: Vec<(u64, String, Done)>) -> Self {
-        Self { waiting, task: None, behind: false, given: Vec::new(), begun: now(), answer: None }
+        Self {
+            waiting,
+            task: None,
+            behind: false,
+            given: Vec::new(),
+            begun: now(),
+            answer: None,
+            hurry: Arc::default(),
+        }
     }
 }
 
@@ -200,6 +214,9 @@ impl Calls {
                     return start(&shared, &mut going, format!("{id} {key}"), key, call, id, Box::new(done));
                 }
                 Some(there) => {
+                    if call.along.is_zero() {
+                        there.hurry.notify_one();
+                    }
                     if let Some(answer) = there.answer.clone() {
                         self.0.line.handle.spawn(async move { done(Ok(answer)) });
                         return id;
@@ -226,6 +243,15 @@ impl Calls {
             }
         });
         id
+    }
+
+    /// Whatever waits for something to go along with goes now.
+    /// Whoever sent it.
+    pub fn hurry() {
+        let all = ALL.held().clone();
+        for shared in all.iter().filter_map(Weak::upgrade) {
+            shared.going.held().values().for_each(|there| there.hurry.notify_one());
+        }
     }
 
     /// The device is on another network now: what was being asked over
@@ -297,6 +323,19 @@ impl Shared {
     fn give(&self, alike: &str, outcome: Result<Answer, Error>) {
         let there = self.going.held().remove(alike);
         hand_out(there.map(|there| there.waiting).unwrap_or_default(), outcome);
+    }
+
+    /// See [`Call::along`].
+    async fn wait_along(&self, alike: &str, call: &Call) {
+        if call.along.is_zero() {
+            return;
+        }
+        let Some(hurry) = self.going.held().get(alike).map(|there| there.hurry.clone()) else { return };
+        tokio::select! {
+            () = self.line.while_stirred() => {}
+            () = hurry.notified() => {}
+            () = tokio::time::sleep(call.along) => {}
+        }
     }
 
     fn confirmed_at(&self, key: &str) -> u64 {
@@ -373,6 +412,7 @@ async fn run(shared: Arc<Shared>, call: Call, key: String, alike: String) {
         let outcome = match there {
             Some((answer, _)) => Ok(answer),
             None => {
+                shared.wait_along(&alike, &call).await;
                 let outcome = ask(&shared.line, &call).await;
                 if let Some(answer) = outcome.as_ref().ok().filter(|answer| answer.status == 200) {
                     shared.give_early(&alike, answer);
@@ -408,6 +448,7 @@ async fn run(shared: Arc<Shared>, call: Call, key: String, alike: String) {
             given = Some((answer, written));
         }
     }
+    shared.wait_along(&alike, &call).await;
     let begun = now();
     if let Some(there) = shared.going.held().get_mut(&alike) {
         there.begun = begun;

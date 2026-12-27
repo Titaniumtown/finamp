@@ -235,6 +235,8 @@ struct Server {
     net: Net,
     jellyfin: Option<Jellyfin>,
     ladder: Vec<u32>,
+    /// Downloads go over the same.
+    _fetching: link::Fetching,
 }
 
 /// What analyses the tracks handed over, for the joins between them.
@@ -538,7 +540,8 @@ fn server(
         Some(rungs) => rungs.iter().filter_map(|r| r.as_u64()).map(|r| r as u32).collect(),
         None => LADDER.to_vec(),
     };
-    Ok(Server { net, jellyfin, ladder })
+    let fetching = link::Fetching::over(&net);
+    Ok(Server { net, jellyfin, ladder, _fetching: fetching })
 }
 
 fn why(why: Why) -> &'static str {

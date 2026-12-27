@@ -19,7 +19,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use reqwest::header::{HeaderValue, ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_RANGE};
+use reqwest::header::{
+    HeaderValue, ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_RANGE,
+};
 use reqwest::header::{LAST_MODIFIED, RANGE, RETRY_AFTER};
 use reqwest::{Response, StatusCode};
 use tokio::sync::Notify;
@@ -78,6 +80,9 @@ pub(crate) struct Control {
     pub bytes: AtomicU64,
     /// The task has ended.
     pub over: AtomicBool,
+    on_over: Notify,
+    /// The `Content-Type`, once there is an answer.
+    pub mime: Mutex<Option<String>>,
 }
 
 /// A track read from within this long is taken to be playing.
@@ -107,7 +112,27 @@ impl Control {
             retries: AtomicU32::new(0),
             bytes: AtomicU64::new(0),
             over: AtomicBool::new(false),
+            on_over: Notify::new(),
+            mime: Mutex::default(),
         }
+    }
+
+    /// Returns when the task has ended.
+    pub async fn ended(&self) {
+        loop {
+            let ended = self.on_over.notified();
+            tokio::pin!(ended);
+            ended.as_mut().enable();
+            if self.over.load(Ordering::Acquire) {
+                return;
+            }
+            ended.await;
+        }
+    }
+
+    /// Whether all of it is in the cache.
+    pub fn is_kept(&self) -> bool {
+        self.kept.held().0
     }
 
     pub fn wake(&self) {
@@ -387,6 +412,10 @@ async fn begin(
         .filter(|tag| !tag.as_bytes().starts_with(b"W/"))
         .or_else(|| headers.get(LAST_MODIFIED))
         .cloned();
+    if status.is_success() {
+        let mime = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok());
+        *control.mime.held() = mime.and_then(|v| v.split(';').next()).map(|v| v.trim().to_ascii_lowercase());
+    }
     let takes_ranges = headers.get(ACCEPT_RANGES).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"bytes"));
     let asked = range.map_or(0, |r| r.0);
     match status {
@@ -574,6 +603,7 @@ struct Over<'a>(&'a Control, &'a Net);
 impl Drop for Over<'_> {
     fn drop(&mut self) {
         self.0.over.store(true, Ordering::Release);
+        self.0.on_over.notify_waiters();
         // Whoever waited for this one's turn to end goes on.
         self.1.turns_changed();
     }
@@ -1041,7 +1071,7 @@ async fn timed(net: Net, request: Request, filler: Arc<Filler>, control: Arc<Con
     let mut started = Instant::now();
     let mut failures = 0u32;
     let begun = loop {
-        if control.orphan.load(Ordering::Acquire) {
+        if control.orphan.load(Ordering::Acquire) || control.stop.load(Ordering::Acquire) {
             return;
         }
         if !net.online() {
@@ -1077,13 +1107,16 @@ async fn timed(net: Net, request: Request, filler: Arc<Filler>, control: Arc<Con
             self.0.turns_changed();
         }
     }
-    net.0.timed_active.fetch_add(1, Ordering::AcqRel);
-    let _arriving = Arriving(&net);
+    // Nothing waits for one that nobody listens to.
+    let _arriving = (!control.background.load(Ordering::Acquire)).then(|| {
+        net.0.timed_active.fetch_add(1, Ordering::AcqRel);
+        Arriving(&net)
+    });
     loop {
         let chunk = tokio::select! {
             chunk = body.chunk() => chunk,
             () = control.wake.notified() => {
-                if control.orphan.load(Ordering::Acquire) {
+                if control.orphan.load(Ordering::Acquire) || control.stop.load(Ordering::Acquire) {
                     return;
                 }
                 continue;

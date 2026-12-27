@@ -685,29 +685,6 @@ class JellyfinInterceptor implements Interceptor {
   }
 }
 
-/// Interceptor for just the local address
-class JellyfinSpecificInterceptor implements Interceptor {
-  JellyfinSpecificInterceptor(this.url);
-
-  final String url;
-
-  @override
-  FutureOr<Response<BodyType>> intercept<BodyType>(Chain<BodyType> chain) async {
-    return await chain.proceed(updateRequest(chain.request));
-  }
-
-  Request updateRequest(Request request) {
-    final finampUserHelper = GetIt.instance<FinampUserHelper>();
-
-    Uri baseUri = Uri.parse(url);
-    baseUri = baseUri.replace(pathSegments: baseUri.pathSegments.followedBy(request.uri.pathSegments));
-
-    final out = request.copyWith(uri: baseUri, headers: {...request.headers, ...finampUserHelper.authorizationHeaders});
-    out.followRedirects = false;
-    return out;
-  }
-}
-
 /// Creates the Authorization header
 Future<String> getAuthHeader({required String deviceId}) async {
   final notAsciiRegex = RegExp(r'[^\x00-\x7F]+');

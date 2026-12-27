@@ -6,19 +6,18 @@ import 'dart:isolate';
 import 'package:finamp/services/rustyamp/rustyamp_just_audio.dart';
 import 'package:finamp/services/rustyamp/rustyamp_link.dart';
 import 'package:finamp/services/server_line.dart';
+import 'package:finamp/services/server_ping.dart';
 import 'package:chopper/chopper.dart' hide Level;
 import 'package:collection/collection.dart';
 import 'package:finamp/components/global_snackbar.dart';
 import 'package:finamp/services/client_certificate_installer.dart';
 import 'package:finamp/services/finamp_logs_helper.dart';
-import 'package:finamp/services/http_aggregate_logging_interceptor.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_user_certificates_android/flutter_user_certificates_android.dart';
 import 'package:get_it/get_it.dart';
 import 'package:http/http.dart' as http;
-import 'package:http/io_client.dart' as http;
 import 'package:isar/isar.dart';
 import 'package:logging/logging.dart';
 import 'package:path_provider/path_provider.dart';
@@ -1160,34 +1159,8 @@ class JellyfinApiHelper {
     }
   }
 
-  Future<bool> _pingSpecificServer(String url) async {
-    final client = ChopperClient(
-      baseUrl: Uri.tryParse(url),
-      client: http.IOClient(HttpClient()..connectionTimeout = const Duration(seconds: 3)),
-      interceptors: [jellyfin_api.JellyfinSpecificInterceptor(url), HttpAggregateLoggingInterceptor()],
-      converter: JsonConverter(),
-    );
-
-    final Request $request = Request('GET', Uri.parse("/System/Endpoint"), client.baseUrl);
-
-    try {
-      Response<dynamic> response = await client.send<dynamic, dynamic>($request);
-      if (response.statusCode != 200) return false;
-      final body = response.bodyOrThrow as Map<String, dynamic>;
-      // If IsInNetwork doesn't exist -> return false
-      // because then its not a jellyfin server
-      return body.containsKey("IsInNetwork");
-    } catch (e) {
-      _jellyfinApiHelperLogger.severe('Server reachability check failed', e);
-      return false;
-    } finally {
-      // This short-lived client is not part of JellyfinApiHelper's managed
-      // pool. Chopper does not close a custom IOClient, so release both
-      // layers after every probe.
-      client.dispose();
-      client.httpClient.close();
-    }
-  }
+  Future<bool> _pingSpecificServer(String url) =>
+      pingServer(url, headers: _finampUserHelper.authorizationHeaders, client: ServerLine.client());
 
   Future<bool> pingLocalServer() async {
     FinampUser? user = GetIt.instance<FinampUserHelper>().currentUser;

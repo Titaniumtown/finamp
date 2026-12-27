@@ -22,6 +22,7 @@ import '../models/finamp_models.dart';
 import '../models/jellyfin_models.dart';
 import 'downloads_service_backend.dart';
 import 'finamp_settings_helper.dart';
+import 'rustyamp/rustyamp_link.dart';
 
 const isarDatabaseName = "finamp_db.isar";
 const repairStepTrackingName = "repairStep";
@@ -189,101 +190,7 @@ class DownloadsService {
 
     FileDownloader().addTaskQueue(downloadTaskQueue);
 
-    // This handler is called every time background_downloader emits a status update.
-    // It updates the DownloadItem in isar to the matching DownloadItemState.
-    // Updates for items which are already complete/failed are assumed to be coming
-    // in out of order and are ignored.  Failed items may be moved to enqueued instead
-    // of failed depending on the exception.
-    FileDownloader().updates.listen((event) {
-      if (event is TaskStatusUpdate) {
-        _isar.writeTxnSync(() {
-          DownloadItem? listener = _isar.downloadItems.getSync(int.parse(event.task.taskId));
-          if (listener != null) {
-            var newState = DownloadItemState.fromTaskStatus(event.status);
-            if (!listener.state.isFinal) {
-              // Completed images have their extension updated if possible.  Tracks
-              // should already have extensions when enqueued.  Extensions only serve
-              // to help the user with viewing files stored in custom download locations, so
-              // it does not matter if this update does not take place.
-              if (event.status == TaskStatus.complete) {
-                resetConnectionErrors();
-                _downloadsLogger.fine("Downloaded ${listener.name}");
-                String? extension;
-                switch (event.mimeType) {
-                  case "image/jpeg":
-                    extension = ".jpg";
-                  case "image/bmp":
-                    extension = ".bmp";
-                  case "image/png":
-                    extension = ".png";
-                  case "image/gif":
-                    extension = ".gif";
-                  case "image/webp":
-                    extension = ".webp";
-                }
-                if (kDebugMode) {
-                  Future.sync(() async {
-                    // capture listener path before we await and it is potentially changed
-                    final listenerFile = listener.file;
-                    final listenerPath = listener.path;
-                    assert(
-                      listenerFile?.path == await event.task.filePath() ||
-                          (extension != null &&
-                              listenerFile?.path.replaceFirst(RegExp(r'\.image$'), extension) ==
-                                  await event.task.filePath()),
-                      "${listener.name} $listenerPath ${listener.fileDownloadLocation?.baseDirectory} ${listenerFile?.path} ${await event.task.filePath()} $extension",
-                    );
-                  });
-                }
-                if (extension != null && listener.file!.path.endsWith(".image")) {
-                  // Do not wait for file move to complete to prevent slowing isar write
-                  unawaited(
-                    File(listener.file!.path)
-                        .rename(listener.file!.path.replaceFirst(RegExp(r'\.image$'), extension))
-                        .then((_) => null, onError: (Object e) => GlobalSnackbar.error(e)),
-                  );
-                  listener.path = listener.path!.replaceFirst(RegExp(r'\.image$'), extension);
-                }
-              }
-
-              if (newState == DownloadItemState.failed) {
-                if (event.exception is TaskFileSystemException ||
-                    (event.exception?.description.contains(RegExp(r'No space left on device')) ?? false)) {
-                  // Retry items that failed from a full filesystem once the user
-                  // cleans it up and restarts/resyncs
-                  newState = DownloadItemState.enqueued;
-                  if (!_fileSystemFull) {
-                    _fileSystemFull = true;
-                    GlobalSnackbar.message((scaffold) => AppLocalizations.of(scaffold)!.filesystemFull);
-                  }
-                } else if (event.exception is TaskConnectionException) {
-                  // Retry items with connection errors
-                  newState = DownloadItemState.enqueued;
-                  incrementConnectionErrors(weight: 2);
-                } else if (event.exception != null) {
-                  _downloadsLogger.warning("Exception ${event.exception} when downloading ${listener.name}");
-                } else {
-                  _downloadsLogger.warning("Received failed download task ${event.toJson()}");
-                }
-              }
-
-              // Canceled items are expected to have their status updated by the
-              // canceling code.  Cancelled items not handled and left in downloading
-              // will be moved back to enqueued on next app restart or sync.
-              if (event.status != TaskStatus.canceled) {
-                updateItemState(listener, newState, alwaysPut: event.status == TaskStatus.complete);
-              }
-            } else {
-              _downloadsLogger.info(
-                "Received status event ${event.status} for finalized download ${listener.name}.  Ignoring.",
-              );
-            }
-          } else {
-            _downloadsLogger.severe("Could not determine item for id ${event.task.taskId}, event:${event.toString()}");
-          }
-        });
-      }
-    });
+    FileDownloader().updates.listen(onDownloadUpdate);
 
     // Sometimes we temporarily lose connection while the screen is locked.
     // Try to restart downloads when the user begins interacting again
@@ -314,9 +221,12 @@ class DownloadsService {
       },
     );
 
-    FileDownloader().requireWiFi(
-      FinampSettingsHelper.finampSettings.requireWifiForDownloads ? RequireWiFi.forAllTasks : RequireWiFi.forNoTasks,
-    );
+    void tellRequireWifi(bool required) {
+      FileDownloader().requireWiFi(required ? RequireWiFi.forAllTasks : RequireWiFi.forNoTasks);
+      RustyAmpLink.main?.command({"op": "downloads", "unmetered": required});
+    }
+
+    tellRequireWifi(FinampSettingsHelper.finampSettings.requireWifiForDownloads);
 
     bool oldOffline = FinampSettingsHelper.finampSettings.isOffline;
     bool oldRequireWifi = FinampSettingsHelper.finampSettings.requireWifiForDownloads;
@@ -327,11 +237,107 @@ class DownloadsService {
         restartDownloads();
       }
       if (oldRequireWifi != newRequireWifi) {
-        FileDownloader().requireWiFi(newRequireWifi ? RequireWiFi.forAllTasks : RequireWiFi.forNoTasks);
+        tellRequireWifi(newRequireWifi);
       }
       oldOffline = newOffline;
       oldRequireWifi = newRequireWifi;
     });
+  }
+
+  /// This handler is called every time background_downloader or RustyAmp emits a status update.
+  /// It updates the DownloadItem in isar to the matching DownloadItemState.
+  /// Updates for items which are already complete/failed are assumed to be coming
+  /// in out of order and are ignored.  Failed items may be moved to enqueued instead
+  /// of failed depending on the exception.
+  void onDownloadUpdate(TaskUpdate event) {
+    if (event is TaskStatusUpdate) {
+      _isar.writeTxnSync(() {
+        DownloadItem? listener = _isar.downloadItems.getSync(int.parse(event.task.taskId));
+        if (listener != null) {
+          var newState = DownloadItemState.fromTaskStatus(event.status);
+          if (!listener.state.isFinal) {
+            // Completed images have their extension updated if possible.  Tracks
+            // should already have extensions when enqueued.  Extensions only serve
+            // to help the user with viewing files stored in custom download locations, so
+            // it does not matter if this update does not take place.
+            if (event.status == TaskStatus.complete) {
+              resetConnectionErrors();
+              _downloadsLogger.fine("Downloaded ${listener.name}");
+              String? extension;
+              switch (event.mimeType) {
+                case "image/jpeg":
+                  extension = ".jpg";
+                case "image/bmp":
+                  extension = ".bmp";
+                case "image/png":
+                  extension = ".png";
+                case "image/gif":
+                  extension = ".gif";
+                case "image/webp":
+                  extension = ".webp";
+              }
+              if (kDebugMode) {
+                Future.sync(() async {
+                  // capture listener path before we await and it is potentially changed
+                  final listenerFile = listener.file;
+                  final listenerPath = listener.path;
+                  assert(
+                    listenerFile?.path == await event.task.filePath() ||
+                        (extension != null &&
+                            listenerFile?.path.replaceFirst(RegExp(r'\.image$'), extension) ==
+                                await event.task.filePath()),
+                    "${listener.name} $listenerPath ${listener.fileDownloadLocation?.baseDirectory} ${listenerFile?.path} ${await event.task.filePath()} $extension",
+                  );
+                });
+              }
+              if (extension != null && listener.file!.path.endsWith(".image")) {
+                // Do not wait for file move to complete to prevent slowing isar write
+                unawaited(
+                  File(listener.file!.path)
+                      .rename(listener.file!.path.replaceFirst(RegExp(r'\.image$'), extension))
+                      .then((_) => null, onError: (Object e) => GlobalSnackbar.error(e)),
+                );
+                listener.path = listener.path!.replaceFirst(RegExp(r'\.image$'), extension);
+              }
+            }
+
+            if (newState == DownloadItemState.failed) {
+              if (event.exception is TaskFileSystemException ||
+                  (event.exception?.description.contains(RegExp(r'No space left on device')) ?? false)) {
+                // Retry items that failed from a full filesystem once the user
+                // cleans it up and restarts/resyncs
+                newState = DownloadItemState.enqueued;
+                if (!_fileSystemFull) {
+                  _fileSystemFull = true;
+                  GlobalSnackbar.message((scaffold) => AppLocalizations.of(scaffold)!.filesystemFull);
+                }
+              } else if (event.exception is TaskConnectionException) {
+                // Retry items with connection errors
+                newState = DownloadItemState.enqueued;
+                incrementConnectionErrors(weight: 2);
+              } else if (event.exception != null) {
+                _downloadsLogger.warning("Exception ${event.exception} when downloading ${listener.name}");
+              } else {
+                _downloadsLogger.warning("Received failed download task ${event.toJson()}");
+              }
+            }
+
+            // Canceled items are expected to have their status updated by the
+            // canceling code.  Cancelled items not handled and left in downloading
+            // will be moved back to enqueued on next app restart or sync.
+            if (event.status != TaskStatus.canceled) {
+              updateItemState(listener, newState, alwaysPut: event.status == TaskStatus.complete);
+            }
+          } else {
+            _downloadsLogger.info(
+              "Received status event ${event.status} for finalized download ${listener.name}.  Ignoring.",
+            );
+          }
+        } else {
+          _downloadsLogger.severe("Could not determine item for id ${event.task.taskId}, event:${event.toString()}");
+        }
+      });
+    }
   }
 
   /// Should be called whenever a connection to the server succeeds.

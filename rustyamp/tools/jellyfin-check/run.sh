@@ -34,4 +34,6 @@ for track in session["tracks"][:2]:
                                  headers={"Authorization": "MediaBrowser Token=\"" + session["token"] + "\"", "Range": "bytes=0-65535"})
     urllib.request.urlopen(ask, timeout=20).read()
 WARM
+cargo build --release -p rustyamp-capi 2>&1 | grep -E "^(error|warning)" -A8 || true
+~/venv-train/bin/python tools/jellyfin-check/downloads.py target/release/librustyamp.so "$WORK/session.json"
 ~/venv-train/bin/python tools/jellyfin-check/check.py "$WORK/session.json" "$WORK/../jellyfin-tmp" '"${1:-quick}"

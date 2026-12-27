@@ -71,6 +71,12 @@ impl Jellyfin {
         vec![("Authorization".to_string(), value)]
     }
 
+    /// What the file of a track is kept under in the cache.
+    pub fn original_key(id: &str, revision: &str) -> String {
+        let id: String = id.chars().filter(char::is_ascii_alphanumeric).collect();
+        format!("jellyfin/{id}/{revision}/original")
+    }
+
     fn base(&self) -> &str {
         self.server.trim_end_matches('/')
     }
@@ -87,7 +93,7 @@ impl Jellyfin {
             bits_per_second: file_rate,
             delivery: Delivery::File(Request::get(format!("{}/Items/{id}/File", self.base()))),
             extension: track.container.as_deref().map(|c| c.split(',').next().unwrap_or(c).to_string()),
-            cache_key: Some(format!("jellyfin/{id}/{revision}/original")),
+            cache_key: Some(Self::original_key(&id, revision)),
         }];
         for &rate in ladder {
             // A transcode that saves little is not worth what it loses.

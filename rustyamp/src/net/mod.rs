@@ -20,6 +20,7 @@
 pub(crate) mod fetch;
 pub mod jellyfin;
 pub mod calls;
+pub mod download;
 pub(crate) mod line;
 pub mod meter;
 pub mod remote;
@@ -338,6 +339,18 @@ impl Net {
         Ok(feed)
     }
 
+    /// The fetch of that file, if one is going on that somebody reads.
+    pub(crate) fn feed_there(&self, cache: &crate::store::Namespace, key: &str) -> Option<Arc<fetch::Feed>> {
+        let feeds = self.0.feeds.held();
+        let (feed, _) = feeds.get(&format!("{}\0{key}", cache.dir().display()))?;
+        feed.upgrade().filter(|feed| !feed.failed())
+    }
+
+    /// Whether it is the same one.
+    pub(crate) fn is(&self, other: &Net) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub(crate) fn next_serial(&self) -> u64 {
         self.0.serial.fetch_add(1, Ordering::Relaxed)
     }
@@ -494,7 +507,7 @@ impl Net {
     /// Counts bytes fetched, for [`Net::usage`].
     pub(crate) fn count(&self, bytes: usize) {
         self.0.uncounted.fetch_add(bytes as u64, Ordering::Relaxed);
-        self.0.line.stirred.notify_waiters();
+        self.0.line.stir();
         if self.0.budget_left.load(Ordering::Relaxed) != i64::MAX {
             let before = self.0.budget_left.fetch_sub(bytes as i64, Ordering::AcqRel);
             if before > 0 && before <= bytes as i64 {

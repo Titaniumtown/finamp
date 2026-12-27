@@ -72,11 +72,13 @@ class ScreenRequests {
     );
   }
 
-  /// [body] as it can be sent to another isolate, with what [current] is
-  /// here.
+  /// [body] as it can be sent to another isolate, with what [current] and
+  /// [PatientRequests.current] are here.
   static Future<T> Function(A) carrying<A, T>(Future<T> Function(A) body) {
-    final asked = current;
-    return asked == null ? body : (argument) => runZoned(() => body(argument), zoneValues: {_zoneKey: asked});
+    final (asked, patience) = (current, PatientRequests.current);
+    if (asked == null && patience == null) return body;
+    return (argument) =>
+        runZoned(() => body(argument), zoneValues: {_zoneKey: asked, PatientRequests._zoneKey: patience});
   }
 
   static void _changed(List<dynamic> tags) {
@@ -84,6 +86,21 @@ class ScreenRequests {
       _waiting.remove(tag)?.call();
     }
   }
+}
+
+/// Requests that can wait: they go along with whatever is fetched next, a
+/// track above all, while the radio is on for that anyway.
+abstract final class PatientRequests {
+  static const _zoneKey = #rustyAmpPatientRequests;
+
+  /// How long those made here can wait, if they can.
+  static Duration? get current => Zone.current[_zoneKey] as Duration?;
+
+  /// Runs [body], whose requests can wait for [patience] at the longest.
+  static T run<T>(Duration patience, T Function() body) => runZoned(body, zoneValues: {_zoneKey: patience});
+
+  /// None of them waits any longer.
+  static void hurry() => RustyAmpLink.main?.command({"op": "hurry"});
 }
 
 /// The application's line to its server through RustyAmp: the same
@@ -187,6 +204,7 @@ class RustyAmpLink {
       "follow": follow,
       if (screen != null) ...{"tag": screen.tag, "remember": screen.remember && method == "GET"},
       if (keep case final kept?) "keep": kept,
+      if (PatientRequests.current case final patience?) "along": patience.inMilliseconds / 1000,
     }).toNativeUtf8();
     final bytes = body.isEmpty ? nullptr : malloc<Uint8>(body.length);
     if (bytes != nullptr) bytes.asTypedList(body.length).setAll(0, body);
