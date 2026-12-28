@@ -109,7 +109,8 @@ fn undrowned(wanted: f32, from: &JoinTrack, to: &JoinTrack, gains: (f32, f32)) -
 
 /// Sweet Fades: the tracks simply overlap, by as long as the outgoing one
 /// takes to die away plus as long as the incoming one takes to arrive, but
-/// not where that would drown what can still be heard of one of them.
+/// not where that would drown what can still be heard of one of them, nor
+/// by so little that they are apart.
 fn sweet(settings: &FadeSettings, from: &JoinTrack, to: &JoinTrack) -> Plan {
     let (a, b) = (&from.analysis.profile, &to.analysis.profile);
     if a.end_ramp.is_empty() || b.start_ramp.is_empty() {
@@ -118,12 +119,15 @@ fn sweet(settings: &FadeSettings, from: &JoinTrack, to: &JoinTrack) -> Plan {
     let (ga, gb) = if settings.leveling { (from.gain_db, to.gain_db) } else { (0.0, 0.0) };
     let out_secs = time_for_loudness(&a.end_ramp, CROSSING_DB - ga);
     let in_secs = time_for_loudness(&b.start_ramp, CROSSING_DB - gb);
-    let wanted = cap((out_secs + in_secs).min(settings.max_fade_secs), from.analysis, to.analysis);
-    let overlap = undrowned(wanted, from, to, (ga, gb));
+    let silent_end = silence(from.analysis.edges.tail.level.iter().rev(), ga);
+    let silent = silent_end + silence(to.analysis.edges.head.level.iter(), gb);
+    // The ramps have few points in a silence, and it can outlast the
+    // longest fade.
+    let secs = (out_secs + in_secs).min(settings.max_fade_secs).max(silent);
+    let overlap = undrowned(cap(secs, from.analysis, to.analysis), from, to, (ga, gb));
     if overlap <= 0.0 {
         return Plan::default();
     }
-    let silent_end = silence(from.analysis.edges.tail.level.iter().rev(), ga);
     Plan {
         overlap,
         // The incoming track counts as playing once it has arrived, or is
@@ -313,6 +317,31 @@ mod tests {
     }
 
     #[test]
+    fn no_silence_is_left_between_two_tracks() {
+        let loud = shaped(|_| -12.0, |_| -12.0);
+        let silent = |secs: f32| if secs < 10.0 { -90.0 } else { -12.0 };
+        let (silent_end, silent_start) = (shaped(|_| -12.0, silent), shaped(silent, |_| -12.0));
+        // The ramps have nothing between the two levels, and would have the
+        // tracks meet somewhere in the middle of the silence.
+        for (from, to, silence) in [(&silent_end, &loud, 10.0), (&loud, &silent_start, 10.0), (&silent_end, &silent_start, 20.0)] {
+            let overlap = sweet_overlap(from, to);
+            assert!((overlap - silence).abs() < 0.1, "{overlap}, not {silence}");
+        }
+    }
+
+    #[test]
+    fn a_silence_makes_no_more_of_two_tracks_sound_together() {
+        // A fade of 12 s and then 20 s of nothing, before a soft intro.
+        let faded = |left: f32| match left {
+            left if left < 20.0 => -90.0,
+            left if left < 32.0 => -12.0 - 2.5 * (32.0 - left),
+            _ => -12.0,
+        };
+        let overlap = sweet_overlap(&shaped(|_| -12.0, faded), &shaped(soft, |_| -12.0));
+        assert!((overlap - 20.0).abs() < 0.1, "{overlap}");
+    }
+
+    #[test]
     fn the_next_track_is_shown_once_nothing_is_heard_of_the_last() {
         // It takes 12 s to arrive, most of them in the other's silence.
         let silent_end = shaped(|_| -12.0, |left| if left < 10.0 { -90.0 } else { -12.0 });
@@ -320,6 +349,14 @@ mod tests {
         let p = plan_join(&s, false, &join(&silent_end, &tag), &join(&shaped(soft, |_| -12.0), &tag));
         assert!((p.overlap - 11.0).abs() < 0.1, "{}", p.overlap);
         assert!((p.handover_seconds() - 1.0).abs() < 0.1, "{}", p.handover_seconds());
+    }
+
+    #[test]
+    fn a_track_that_stays_very_quiet_is_not_skipped() {
+        let mut hushed = shaped(|_| -50.0, |_| -50.0);
+        hushed.edges.tail.level.fill(-50.0);
+        let overlap = sweet_overlap(&hushed, &shaped(|_| -12.0, |_| -12.0));
+        assert!(overlap <= FadeSettings::default().max_fade_secs, "{overlap}");
     }
 
     #[test]

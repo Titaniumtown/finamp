@@ -87,7 +87,7 @@ settings and what is known about both tracks it returns a `Plan`:
 | --- | --- |
 | `Off` | End to start. Gapless: the first sample of one follows the last of the other, and for tracks cut from one recording the join cannot be found in the output |
 | `Crossfade` | A timed, equal-power overlap |
-| `Sweet` | An overlap whose length comes from how each track's loudness falls and rises at its edges, and which drowns neither of them for more than a second where it could be heard |
+| `Sweet` | An overlap whose length comes from how each track's loudness falls and rises at its edges, which drowns neither of them for more than a second where it could be heard, and leaves no silence between them |
 | `Sweeter` | A planned transition: beat-matched where the tracks allow it, with tempo ramps and bass or mid hand-overs chosen from the analysis |
 
 Whatever the mode, `sweeter/policy.rs` leaves alone what should not be
