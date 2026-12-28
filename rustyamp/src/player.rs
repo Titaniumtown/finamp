@@ -1006,8 +1006,8 @@ impl Engine {
 
     /// Works out what kind of queue this is, after it has changed.
     fn judge_queue(&mut self) {
-        let tags: Vec<TrackTag> = self.queue.iter().map(|item| item.tag.clone()).collect();
-        self.queue_is_albums = self.albums.unwrap_or_else(|| is_consecutive_albums(&tags));
+        self.queue_is_albums =
+            self.albums.unwrap_or_else(|| is_consecutive_albums(self.queue.iter().map(|item| &item.tag)));
     }
 
     /// Tells the output how to fade: a new one knows nothing of it.

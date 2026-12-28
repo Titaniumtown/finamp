@@ -5,6 +5,9 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:audio_service/audio_service.dart';
+import 'package:finamp/models/finamp_models.dart';
+import 'package:finamp/models/jellyfin_models.dart';
 import 'package:finamp/services/rustyamp/equalizer_band.dart';
 import 'package:finamp/services/rustyamp/rustyamp_just_audio.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -20,6 +23,7 @@ void main() {
   late AudioPlayerPlatform player;
   final events = <PlaybackEventMessage>[];
   var players = 0;
+  var fades = "off";
 
   /// A short tone as a WAV file: something for the engine to play.
   String tone(int number, {double seconds = 2.0}) {
@@ -94,6 +98,7 @@ void main() {
       // The settings a program hands over, an output to choose among them: an engine that plays to nowhere has
       // none to choose, and carries on.
       server: () => <String, dynamic>{
+        "fades": fades,
         "rate_matching": {"mode": "track"},
         "output": {"device": null, "period_ms": 100},
         "sparkle": {"on": true, "shimmer": 51, "room": 17, "stage": 26, "depth": 68, "energy": 0},
@@ -196,6 +201,57 @@ void main() {
         ConcatenatingRemoveRangeRequest(id: "queue", startIndex: 0, endIndex: 1, shuffleOrder: [0, 1, 2]),
       );
       expect(asked, contains("null<t1>t2"));
+    });
+
+    test("fades from song to song, but not between tracks that follow on an album", () async {
+      fades = "crossfade";
+      addTearDown(() => fades = "off");
+      AudioSourceMessage onAlbum(int number, String album, int track) {
+        final item = BaseItemDto(
+          id: BaseItemId("t$number"),
+          name: "t$number",
+          albumId: BaseItemId(album),
+          indexNumber: track,
+        );
+        return ProgressiveAudioSourceMessage(
+          id: "source$number",
+          uri: Uri.file(tracks[number]).toString(),
+          tag: FinampQueueItem(
+            item: MediaItem(id: "t$number", title: "t$number", extras: {"itemJson": item.toJson()}),
+            source: QueueItemSource.fromBaseItem(item),
+          ),
+        );
+      }
+
+      await player.load(
+        LoadRequest(
+          audioSourceMessage: ConcatenatingAudioSourceMessage(
+            id: "queue",
+            children: [onAlbum(0, "other", 7), onAlbum(1, "album", 3), onAlbum(2, "album", 4)],
+            useLazyPreparation: true,
+            shuffleOrder: [0, 1, 2],
+          ),
+        ),
+      );
+      await player.play(PlayRequest());
+      await player.pause(PauseRequest());
+
+      /// The fade planned from the track that is on into the next, once there is one.
+      Future<String?> fade({required Duration within}) async {
+        final deadline = DateTime.now().add(within);
+        while (DateTime.now().isBefore(deadline)) {
+          final join = RustyAmpJustAudio.signal()?["join"] as Map?;
+          if (join != null) return join["kind"] as String;
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        }
+        return null;
+      }
+
+      final looking = Stopwatch()..start();
+      expect(await fade(within: const Duration(seconds: 30)), "crossfade", reason: "from another song into the album");
+      await player.seek(SeekRequest(position: Duration.zero, index: 1));
+      // A fade would be planned by then: it takes as long as the one before did.
+      expect(await fade(within: looking.elapsed * 2 + const Duration(seconds: 1)), isNull, reason: "within the album");
     });
 
     test("does not start until told to, and stays where it is when paused", () async {

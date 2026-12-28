@@ -484,6 +484,9 @@ class RustyAmpPlayer extends AudioPlayerPlatform {
     final rate = tag is FinampQueueItem ? _rateOf(tag.item.extras?["itemJson"]) : null;
     if (rate != null) described["rate"] = rate;
     if (tag != null && (RustyAmpJustAudio.isSpeech?.call(tag) ?? false)) described["speech"] = true;
+    // Tracks that follow one another on an album are not faded, whatever else is in the queue.
+    final (:album, :disc, :track) = entry.place;
+    described.addAll({"album": album, "disc": disc, "track": track});
     return described;
   }
 

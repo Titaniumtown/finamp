@@ -510,3 +510,23 @@ fn an_album_in_order_plays_gapless_and_a_mix_crossfades() {
     // An equal-power crossfade: both at 0.707 in the middle.
     assert!((mid - 212.13).abs() < 1.0, "both tracks sound: {mid}");
 }
+
+#[test]
+fn an_album_stays_gapless_with_other_tracks_in_the_queue() {
+    use rustyamp::fades::{FadeMode, FadeSettings};
+    let fades = FadeSettings { mode: FadeMode::Crossfade, crossfade_secs: 0.5, ..Default::default() };
+    let track = |id: u64, album: &str, number: u32| analysed(item(id, wav(96_000, 0, 100 * id as i16)), 96_000, album, number);
+    let (output, out) = ManualOutput::new(RATE);
+    let player = Player::new(Box::new(output), PlayerOptions { fades, ..Default::default() }).expect("starts");
+    // What an application says of such a queue.
+    player.set_albums(Some(false));
+    player.set_queue(
+        vec![track(1, "one", 1), track(2, "one", 2), track(3, "two", 7), track(4, "one", 3), track(5, "one", 4)],
+        0,
+        0,
+    );
+    let audio = pull(&out, 5 * 96_000);
+    assert_eq!(planned_overlaps(&player), [0.0, 0.5, 0.5, 0.0]);
+    assert_eq!(audio[(DELAY + 95_999) * 2 + 1], 100.0 / 32768.0);
+    assert_eq!(audio[(DELAY + 96_000) * 2 + 1], 200.0 / 32768.0);
+}

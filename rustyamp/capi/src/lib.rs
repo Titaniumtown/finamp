@@ -86,7 +86,9 @@
 //! `{"op": "fade", "to": 0, "ms": 30000}` (everything to silence, or
 //! back with 1, while playback goes on: for going to sleep),
 //! `{"op": "albums", "on": true}` (the application's whole queue is
-//! albums in order, which play without fades; false that it is not),
+//! albums in order, which play without fades; false that it is not, and
+//! then only items that follow one another on an album do: an item says
+//! where it is with `"album": "…", "disc": 1, "track": 4`),
 //! `{"op": "seek", "position_ms":
 //! 0}`, `{"op": "next"}`, `{"op": "stop"}`, `{"op": "ceiling", "bits":
 //! 128000}` (or null), `{"op": "network", "id": "wifi:home", "online":
@@ -728,6 +730,9 @@ impl Handle {
     fn item(&mut self, item: &Value) -> Result<QueueItem, String> {
         let mut made = self.item_unleveled(item)?;
         made.tag.long_form = item["speech"].as_bool().unwrap_or(false);
+        made.tag.album = text(&item["album"]);
+        made.tag.disc = item["disc"].as_u64().map(|disc| disc as u32);
+        made.tag.track = item["track"].as_u64().map(|track| track as u32);
         if let Ok(mut spoken) = self.spoken.lock() {
             if made.tag.long_form {
                 spoken.insert(made.id);

@@ -4,6 +4,8 @@
 //! The rules follow the reference player: a queue that is nothing but albums
 //! played in order is left gapless from end to end, and long-form items
 //! (audiobook chapters, podcast episodes) never take part in a transition.
+//! Going further, tracks that follow one another on an album are left gapless
+//! whatever else is in the queue.
 
 /// What the engine needs to know about a queue item to apply the rules.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -39,7 +41,7 @@ pub enum FadeMode {
 /// An album may begin anywhere only if it is the first thing in the queue;
 /// every later album must begin at its first track. Within an album each
 /// item must be the next track, or the first track of the next disc.
-pub fn is_consecutive_albums(queue: &[TrackTag]) -> bool {
+pub fn is_consecutive_albums<'a>(queue: impl IntoIterator<Item = &'a TrackTag>) -> bool {
     let mut album: Option<&str> = None;
     let mut track: Option<u32> = None;
     let mut disc: Option<u32> = None;
@@ -75,10 +77,12 @@ pub fn is_consecutive_albums(queue: &[TrackTag]) -> bool {
 
 /// The mode to use for the join between two neighbouring items.
 ///
+/// Tracks that follow one another on an album stay gapless in any queue.
 /// `queue_is_albums` is [`is_consecutive_albums`] for the queue as it
-/// stands; it has to be re-evaluated whenever the queue changes.
+/// stands, where one album goes gapless into the next as well; it has to
+/// be re-evaluated whenever the queue changes.
 pub fn mode_for_pair(mode: FadeMode, queue_is_albums: bool, from: &TrackTag, to: &TrackTag) -> FadeMode {
-    if queue_is_albums || from.long_form || to.long_form {
+    if queue_is_albums || from.long_form || to.long_form || is_consecutive_albums([from, to]) {
         FadeMode::Off
     } else {
         mode
@@ -136,5 +140,18 @@ mod tests {
         let chapter = TrackTag { long_form: true, ..a.clone() };
         assert_eq!(mode_for_pair(FadeMode::Sweet, false, &chapter, &b), FadeMode::Off);
         assert_eq!(mode_for_pair(FadeMode::Sweet, false, &a, &chapter), FadeMode::Off);
+    }
+
+    #[test]
+    fn what_follows_on_an_album_is_not_faded_in_any_queue() {
+        let sweet = |a: &TrackTag, b: &TrackTag| mode_for_pair(FadeMode::Sweet, false, a, b);
+        assert_eq!(sweet(&t("a", 1, 1), &t("a", 1, 2)), FadeMode::Off);
+        assert_eq!(sweet(&t("a", 1, 9), &t("a", 2, 1)), FadeMode::Off);
+        // Of one album, but not in its order.
+        assert_eq!(sweet(&t("a", 1, 2), &t("a", 1, 1)), FadeMode::Sweet);
+        assert_eq!(sweet(&t("a", 1, 1), &t("a", 1, 3)), FadeMode::Sweet);
+        // On to another album, or nothing is known of either.
+        assert_eq!(sweet(&t("a", 1, 9), &t("b", 1, 1)), FadeMode::Sweet);
+        assert_eq!(sweet(&TrackTag::default(), &TrackTag::default()), FadeMode::Sweet);
     }
 }
